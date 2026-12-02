@@ -1,67 +1,17 @@
 namespace CryptoDecision.Shared.Signals;
 
-/// <summary>
-/// Which rule turns market data into an entry.
-///
-/// Numbering starts at 2 on purpose: removed modes held 0 and 1, and renumbering would
-/// change what a stored integer or configured mode resolves to.
-/// </summary>
-public enum FlowEntryMode
-{
-    /// <summary>
-    /// Buy the dip: go long once price has fallen at least
-    /// <see cref="FlowSignalOptions.ReversalDropPct"/> over the last
-    /// <see cref="FlowSignalOptions.ReversalBars"/> closed candles. Price only; long only.
-    /// </summary>
-    CandleReversal = 2,
-
-    /// <summary>
-    /// Enter with the heavier side of a bucket whose notional reaches
-    /// <see cref="FlowSignalOptions.RatioHighVolumeUsd"/>. Price is not consulted.
-    /// </summary>
-    FlowRatio = 3,
-}
-
 /// <summary>Tunable thresholds for <see cref="CrossVenueFlowScorer"/>.</summary>
+/// <param name="RatioHighVolumeUsd">
+/// Bucket notional at or above which an entry is taken with whichever side traded more.
+/// This is the rule's only trigger; 0 disables it entirely.
+/// </param>
+/// <param name="RatioSettleMinutes">
+/// Minutes to wait after a bucket closes before trusting it, since late trades are still
+/// being folded in.
+/// </param>
 public sealed record FlowSignalOptions(
-
-    /// <summary>Which rule decides an entry.</summary>
-    FlowEntryMode EntryMode               = FlowEntryMode.FlowRatio,
-
-    /// <summary>
-    /// Minimum fall, in percent, over <see cref="ReversalBars"/> closed candles before
-    /// <see cref="FlowEntryMode.CandleReversal"/> goes long.
-    /// </summary>
-    double  ReversalDropPct               = 0.60,
-
-    /// <summary>Closed 15-minute candles the fall is measured over. 2 = 30 minutes.</summary>
-    int     ReversalBars                  = 2,
-
-    /// <summary>
-    /// Refuse a dip entry when the mean filled-trade size over the rolling 15 minutes is
-    /// below this many USD — a tape flooded with small orders. 0 disables it.
-    /// </summary>
-    decimal MinAvgTradeUsd                = 0m,
-
-    /// <summary>
-    /// For <see cref="FlowEntryMode.FlowRatio"/>: bucket notional at or above which an
-    /// entry is taken with whichever side traded more. This is the rule's only trigger;
-    /// 0 disables it entirely.
-    /// </summary>
     decimal RatioHighVolumeUsd            = 20_000_000m,
-
-    /// <summary>
-    /// For <see cref="FlowEntryMode.FlowRatio"/>: minutes to wait after a bucket closes
-    /// before trusting it, since late trades are still being folded in.
-    /// </summary>
-    int     RatioSettleMinutes            = 3,
-
-    /// <summary>
-    /// For <see cref="FlowEntryMode.CandleReversal"/>: rolling 15-minute notional at or
-    /// above which the dip rule will not open a position. It is a maximum: a fall in a
-    /// flush is the start of a move, not a dip. 0 disables the cap.
-    /// </summary>
-    decimal MaxEntryVolumeUsd             = 0m)
+    int     RatioSettleMinutes            = 3)
 {
     /// <summary>
     /// How many closed buckets to load. The OFI exit window and the readiness view in
@@ -105,6 +55,15 @@ public static class EntryPaths
 /// The scorer's answer for one decision. <see cref="AbstainCode"/> is always set when not
 /// actionable and comes from a small fixed vocabulary, so refusals can be counted.
 /// </summary>
+/// <param name="EntryPath">
+/// Which path produced an actionable verdict (<see cref="EntryPaths"/>), or empty when the
+/// rule has only one. Persisted to bot_trades.entry_path; callers branch on this, never on
+/// <see cref="Reason"/>.
+/// </param>
+/// <param name="TriggerValue">
+/// How strongly the rule fired, in that rule's own units (buy:sell ratio for the news-print
+/// rule, σ above baseline for the volume breakout). Never compare across strategies.
+/// </param>
 public sealed record FlowVerdict(
     bool     Actionable,
     string?  Side,
@@ -115,18 +74,7 @@ public sealed record FlowVerdict(
     double   DispersionBps,
     string   AbstainCode,
     string   Reason,
-
-    /// <summary>
-    /// Which path produced an actionable verdict (<see cref="EntryPaths"/>), or empty when
-    /// the mode has only one. Persisted to bot_trades.entry_path; callers branch on this,
-    /// never on <see cref="Reason"/>.
-    /// </summary>
     string   EntryPath = "",
-
-    /// <summary>
-    /// How strongly the rule fired, in that rule's own units: percent move for
-    /// CandleReversal, volume ratio for FlowRatio. Never compare across strategies.
-    /// </summary>
     double   TriggerValue = 0.0)
 {
     public static FlowVerdict Abstain(
@@ -142,68 +90,11 @@ public sealed record FlowVerdict(
 }
 
 /// <summary>
-/// Turns candles or per-venue 15-minute flow buckets into an entry verdict, or a named
-/// refusal. A pure function: no state, no clock, no I/O. Abstaining is the normal outcome.
+/// Turns per-venue 15-minute flow buckets into an entry verdict, or a named refusal. A pure
+/// function: no state, no clock, no I/O. Abstaining is the normal outcome.
 /// </summary>
 public static class CrossVenueFlowScorer
 {
-    /// <summary>
-    /// Scores the buy-the-dip rule. Flow fields on the verdict are zero because no flow is
-    /// read: AggregateZ = 0 here means "not measured".
-    /// </summary>
-    /// <param name="candles">1-minute candles, oldest first.</param>
-    /// <param name="nowUtc">Used to exclude the 15-minute bar still in progress.</param>
-    public static FlowVerdict ScoreReversal(
-        IReadOnlyList<Candle> candles, DateTime nowUtc, FlowSignalOptions options)
-    {
-        var dipBars = Math.Max(1, options.ReversalBars);
-        var needed  = dipBars + 1;
-
-        if (candles.Count == 0)
-            return FlowVerdict.Abstain("NO_CANDLES", "No 1-minute candles available.");
-
-        // Drop the bar still filling: a live bar's reading changes before it closes.
-        var openBar = Buckets.OpenBucketUtc(nowUtc);
-
-        var closed = Volatility.Resample(candles, 15).Where(c => c.OpenTime < openBar).ToList();
-
-        if (closed.Count < needed)
-            return FlowVerdict.Abstain(
-                "NOT_ENOUGH_CANDLES",
-                $"Only {closed.Count} closed 15-minute bar(s); {needed} needed to measure a " +
-                $"{dipBars}-bar fall.");
-
-        var now     = closed[^1].Close;
-        var thenDip = closed[^(dipBars + 1)].Close;
-
-        if (thenDip <= 0m)
-            return FlowVerdict.Abstain("NO_CANDLES", "Reference close is not positive.");
-
-        var dipMovePct = (double)((now - thenDip) / thenDip) * 100.0;
-
-        var isDip = dipMovePct <= -options.ReversalDropPct;
-
-        if (!isDip)
-            return FlowVerdict.Abstain(
-                "NO_SETUP",
-                $"Over {dipBars} closed bar(s) price moved {dipMovePct:+0.00;-0.00}% against a " +
-                $"-{options.ReversalDropPct:F2}% long threshold. Entering inside this band " +
-                "measured negative at every horizon in both sample halves.");
-
-        return new FlowVerdict(
-            Actionable:          true,
-            Side:                "LONG",
-            AggregateOfi:        0.0,
-            AggregateZ:          0.0,
-            AgreeingVenues:      0,
-            ParticipatingVenues: 0,
-            DispersionBps:       0.0,
-            AbstainCode:         "",
-            Reason:              $"Price fell {dipMovePct:F2}% over {dipBars} closed 15m bar(s), past the " +
-                                 $"{options.ReversalDropPct:F2}% threshold. Buying the dip; no order flow consulted.",
-            TriggerValue:        Math.Abs(dipMovePct));
-    }
-
     /// <summary>
     /// Aggregate OFI for each of the last <paramref name="count"/> CLOSED buckets,
     /// volume-weighted across venues, oldest first.
@@ -249,9 +140,8 @@ public static class CrossVenueFlowScorer
     }
 
     /// <summary>
-    /// The rule for <see cref="FlowEntryMode.FlowRatio"/>: once the last closed bucket has
-    /// settled and its notional reaches <see cref="FlowSignalOptions.RatioHighVolumeUsd"/>,
-    /// enter with the heavier side.
+    /// The news-print rule: once the last closed bucket has settled and its notional reaches
+    /// <see cref="FlowSignalOptions.RatioHighVolumeUsd"/>, enter with the heavier side.
     /// </summary>
     public static FlowVerdict ScoreFlowRatio(
         IReadOnlyDictionary<string, IReadOnlyList<FlowBar>> barsByVenue,

@@ -849,7 +849,7 @@ public sealed class OkxOrderEngine(
     private async Task ReconcileRealisedPnlAsync(
         BotTrade trade, OkxInstrument instrument, string positionSide, CancellationToken ct)
     {
-        OkxPositionHistory? history = null;
+        OkxPositionHistory? history;
         try
         {
             history = await trading.GetLastClosedPositionAsync(instrument.InstId, positionSide, ct);
@@ -901,8 +901,8 @@ public sealed class OkxOrderEngine(
         }
 
         // Check 2: a row that settled before this position closed is an earlier position.
-        // Price alone is not enough, since a dip rule often re-enters at nearly the same
-        // price. The tolerance is for clock skew only.
+        // Price alone is not enough, since a re-entry can land at nearly the same price.
+        // The tolerance is for clock skew only.
         if (trade.ClosedAt is { } closedAt && history.UpdatedAt is { } settledAt)
         {
             var skew = TimeSpan.FromSeconds(30);

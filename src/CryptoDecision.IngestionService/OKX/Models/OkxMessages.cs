@@ -6,13 +6,7 @@ namespace CryptoDecision.IngestionService.OKX.Models;
 // Docs: https://www.okx.com/docs-v5/en/#overview-websocket
 
 public sealed record OkxTradeEvent(
-    [property: JsonPropertyName("arg")]  OkxArg     Arg,
     [property: JsonPropertyName("data")] OkxTrade[]? Data
-);
-
-public sealed record OkxArg(
-    [property: JsonPropertyName("channel")] string Channel,
-    [property: JsonPropertyName("instId")]  string InstId
 );
 
 /// <summary>Single trade record from OKX trades channel.</summary>

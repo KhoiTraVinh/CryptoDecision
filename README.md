@@ -60,14 +60,16 @@ is not in.
 
 ## The strategies
 
-One class, `CrossVenueFlowStrategy`, registered **twice** — each instance bound to its own
-configuration section, each carrying its own name, entry mode and thresholds. Scoring lives
-in `CrossVenueFlowScorer`, a pure function over its inputs.
+Each strategy is an `ITradingStrategy` registered in `Program.cs` under a unique name.
+Scoring for the flow rule lives in `CrossVenueFlowScorer`, a pure function over its inputs.
 
 | name | section | rule | live? |
 |---|---|---|---|
-| `XVENUE_FLOW` | `FlowStrategy` | `FlowRatio` — order flow | yes, ~2/day |
-| `CANDLE_REVERSAL` | `DipStrategy` | `CandleReversal` — price | yes, ~7.6/day — the MAJORITY of trades |
+| `XVENUE_FLOW` | `FlowStrategy` | news print — order flow | yes, ~1/day |
+
+`CANDLE_REVERSAL` (buy a 0.60% dip) was removed on 2026-12-02: a 2-year backtest over
+2,438 trades lost −0.10% per trade in every period, and no filter, stop/target geometry or
+threshold made it positive.
 
 Which of them trade is `bot_config.active_strategies`, a database edit rather than a
 redeploy. A name there with no registration logs "Unknown strategy" every cycle and trades
@@ -159,30 +161,6 @@ If a model is ever wanted here again, the shape to use is a shadow verdict writt
 `signal_outcomes` and scored later without acting on it. That is how the entry gate was
 caught, and it is the only reason that failure is a measured number rather than an opinion.
 
-### CANDLE_REVERSAL — the dip rule, and the majority of the trade stream
-
-Buy after price has fallen `ReversalDropPct` (0.60%) over `ReversalBars` (2) closed
-15-minute bars; short after it has risen `ReversalRisePct` (1.00%) over
-`ReversalBarsShort` (1). Price only. The two thresholds are deliberately not mirror
-images — the dip pays from 0.60% and the rally does not pay until 1.00%.
-
-**It was measured negative in every pre-launch configuration** — −0.039R with ATR
-geometry, −0.068R with the range geometry that has since been deleted, negative in both
-halves and after discarding the best trade in all of them — and was enabled anyway as H13. Live it is the only rule in
-positive R: **17 closed at +0.211 mean** as of 2026-09-19. Read that with the outlier check
-applied, which is the whole point of the check: two trades from the 2026-09-18 rally carry
-it, and without them the same 17 trades are **−0.102**.
-
-It fires about 7.6 times a day against FlowRatio's 2, so it is most of what the account
-does. See H13, and the FATAL IN A TREND note — this is the rule that took 0 wins in 26
-trades across both trending stretches, by buying falling knives.
-
-`ZScore` and `OfiMagnitude` **were deleted from the code on 2026-09-18**, along with the
-~660 lines only reachable through a config typo. The enum numbering starts at 2 because
-renumbering would silently change what an existing `entry_mode` string resolves to. An
-unrecognised mode now abstains with `UNRECOGNISED_ENTRY_MODE` instead of falling through
-to the z-rule — which is the defect that got the backtester deleted. `git log` has them.
-
 ### Position limits
 
 Four nested caps sit between an actionable verdict and an order. All are checked **before
@@ -229,7 +207,7 @@ little, and nobody had measured the tail on its own.
     cap  12 hours
     OR   the aggregate imbalance over the last N closed buckets turns against the
          position, having favoured it earlier in the hold -> OFI_REVERSAL
-         N = 15 for XVENUE_FLOW (H15), 10 for CANDLE_REVERSAL
+         N = 15 for XVENUE_FLOW (H15)
 
 **The OFI reversal is the only exit that earns.** Over the 40 trades since the 2.00% stop
 floor shipped: OFI_REVERSAL 30 exits at **+4.647R**, SL 6 exits at **−6.615R**, TIMEOUT 3 at
@@ -500,7 +478,7 @@ is. Stop width: 2.00% is the best of six, 1.0% the worst — narrowing it takes 
 from 12 to 29 and OFI exits from 51 to 30, destroying the exit that earns. Entry timing:
 no pullback depth improves anything, because waiting shrinks losers and winners by the same
 factor and skips winners 11:1. Dynamic barriers: indistinguishable on XVENUE_FLOW,
-mildly better on CANDLE_REVERSAL.
+mildly better on the (since removed) dip rule.
 
 The fourth is the only one that separated anything. **Entries between 12:00 and 20:00 UTC
 total −10.745R over 32 trades; everything outside that window totals +9.923R over 36.** The

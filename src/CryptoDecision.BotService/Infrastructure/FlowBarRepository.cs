@@ -33,16 +33,9 @@ public sealed record LiveBucketVolume(
     DateTime BucketStart,
     decimal  BuyUsd,
     decimal  SellUsd,
-    double   ElapsedMinutes,
-    long     TradeCount = 0)
+    double   ElapsedMinutes)
 {
     public decimal TotalUsd => BuyUsd + SellUsd;
-
-    /// <summary>
-    /// Mean filled-trade size over the window, in USD; 0 when nothing traded. A tape flooded
-    /// with small orders has a low mean even when the count is high.
-    /// </summary>
-    public decimal AvgTradeUsd => TradeCount > 0 ? TotalUsd / TradeCount : 0m;
 
     /// <summary>Imbalance in [-1, +1], defined as in <see cref="FlowBar.Ofi"/>.</summary>
     public double Ofi => TotalUsd > 0m
@@ -160,8 +153,7 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
         // calibrated on.
         const string sql = """
             SELECT COALESCE(SUM(quote_qty) FILTER (WHERE NOT is_buyer_maker), 0),
-                   COALESCE(SUM(quote_qty) FILTER (WHERE     is_buyer_maker), 0),
-                   COUNT(*)
+                   COALESCE(SUM(quote_qty) FILTER (WHERE     is_buyer_maker), 0)
             FROM trades
             WHERE symbol = @symbol
               AND trade_time >= @since
@@ -183,8 +175,7 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
             BucketStart:    since,
             BuyUsd:         r.GetDecimal(0),
             SellUsd:        r.GetDecimal(1),
-            ElapsedMinutes: 15.0,
-            TradeCount:     r.GetInt64(2));
+            ElapsedMinutes: 15.0);
     }
 
     public async Task<IReadOnlyList<Candle>> GetRecentCandlesAsync(

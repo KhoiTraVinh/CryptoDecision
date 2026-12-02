@@ -97,10 +97,10 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         cmd.Parameters.AddWithValue("exchange",   t.Exchange);
         cmd.Parameters.AddWithValue("entryOrderId", t.EntryOrderId ?? (object)DBNull.Value);
         cmd.Parameters.AddWithValue("feeUsd",     NpgsqlDbType.Numeric,
-            t.FeeUsd.HasValue ? t.FeeUsd.Value : (object)DBNull.Value);
+            t.FeeUsd ?? (object)DBNull.Value);
         cmd.Parameters.AddWithValue("exitAlgoId", t.ExitAlgoId ?? (object)DBNull.Value);
         cmd.Parameters.AddWithValue("leverage",   NpgsqlDbType.Numeric,
-            t.Leverage.HasValue ? t.Leverage.Value : (object)DBNull.Value);
+            t.Leverage ?? (object)DBNull.Value);
         cmd.Parameters.AddWithValue("marginMode", t.MarginMode ?? (object)DBNull.Value);
 
         // On the INSERT, not a follow-up UPDATE: a row briefly carrying a NULL entry_path
@@ -139,7 +139,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         cmd.Parameters.AddWithValue("reason",    t.CloseReason ?? (object)DBNull.Value);
         cmd.Parameters.AddWithValue("exitOrderId", t.ExitOrderId ?? (object)DBNull.Value);
         cmd.Parameters.AddWithValue("feeUsd",    NpgsqlDbType.Numeric,
-            t.FeeUsd.HasValue ? t.FeeUsd.Value : (object)DBNull.Value);
+            t.FeeUsd ?? (object)DBNull.Value);
         cmd.Parameters.AddWithValue("id",        t.Id);
 
         await cmd.ExecuteNonQueryAsync(ct);

@@ -34,9 +34,8 @@ builder.Services.AddSingleton<IFlowBarRepository, FlowBarRepository>();
 builder.Services.AddSingleton<SignalOutcomeRepository>();
 
 // ─── Trading strategies ───────────────────────────────────────────────────────
-// Two CrossVenueFlowStrategy instances, each with its own options section and name:
-// XVENUE_FLOW reads order flow, CANDLE_REVERSAL reads price. Which ones trade is
-// bot_config.active_strategies. Names must differ — StrategyEvaluator indexes by name.
+// Which registered strategies trade is bot_config.active_strategies. Names must be
+// unique — StrategyEvaluator indexes by name.
 builder.Services.AddSingleton<FlowStrategyOptions>(sp =>
 {
     var options = new FlowStrategyOptions();
@@ -45,21 +44,17 @@ builder.Services.AddSingleton<FlowStrategyOptions>(sp =>
 });
 builder.Services.AddSingleton<ITradingStrategy, CrossVenueFlowStrategy>();
 
-builder.Services.AddSingleton<ITradingStrategy>(sp =>
+builder.Services.AddSingleton<VolumeBreakoutOptions>(sp =>
 {
-    var options = new FlowStrategyOptions
-    {
-        // Defaults that make this a dip rule even if only the name is configured.
-        Name   = "CANDLE_REVERSAL",
-        Signal = new FlowSignalOptions(EntryMode: FlowEntryMode.CandleReversal),
-    };
-    builder.Configuration.GetSection(FlowStrategyOptions.DipSection).Bind(options);
-
-    // Built by hand, so every dependency must be passed here explicitly.
-    return new CrossVenueFlowStrategy(
-        sp.GetRequiredService<IFlowBarRepository>(),
-        options,
-        sp.GetRequiredService<ILogger<CrossVenueFlowStrategy>>());
+    var options = new VolumeBreakoutOptions();
+    builder.Configuration.GetSection(VolumeBreakoutOptions.Section).Bind(options);
+    return options;
+});
+builder.Services.AddSingleton<ITradingStrategy, VolumeBreakoutStrategy>();
+builder.Services.AddHttpClient(VolumeBreakoutStrategy.HttpClientName, c =>
+{
+    c.BaseAddress = new Uri("https://fapi.binance.com");
+    c.Timeout = TimeSpan.FromSeconds(10);
 });
 
 // ─── Which account is this process? ───────────────────────────────────────────

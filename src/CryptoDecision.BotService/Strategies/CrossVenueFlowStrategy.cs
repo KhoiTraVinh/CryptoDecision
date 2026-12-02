@@ -6,8 +6,8 @@ using CryptoDecision.Shared.Signals;
 namespace CryptoDecision.BotService.Strategies;
 
 /// <summary>
-/// Entry on cross-venue order flow or a price dip, depending on <see cref="FlowEntryMode"/>;
-/// exit on volatility-scaled levels fixed at entry.
+/// Entry on a cross-venue news print (15-minute notional past a threshold, with the heavier
+/// side); exit on volatility-scaled levels fixed at entry.
 ///
 /// Entry conditions are conjunctive and each can veto with a named reason, so a strong
 /// reading on one input can never carry an entry past another that is absent or stale.
@@ -27,38 +27,14 @@ public sealed class CrossVenueFlowStrategy(
     public string Name => tuning.Name;
 
     /// <inheritdoc />
-    public string DescribeRule() => tuning.Signal.EntryMode switch
-    {
-        FlowEntryMode.FlowRatio =>
-            (tuning.Signal.RatioHighVolumeUsd > 0m
-                ? $"a closed 15m bucket, settled {tuning.Signal.RatioSettleMinutes} min, " +
-                  $"trading >= ${tuning.Signal.RatioHighVolumeUsd / 1_000_000m:F1}M at ANY " +
-                  "ratio -> enter WITH the heavier side (H11). There is no other entry: the " +
-                  "ratio path is GONE, not disabled. Expect ~0.9 signals/day."
-                : "RatioHighVolumeUsd is 0 and the ratio path was deleted, so THIS STRATEGY " +
-                  "CANNOT ENTER AT ALL.") +
-            " " + DescribeExitPolicy() +
-            "PRICE IS NOT READ, so every price and z threshold is inert.",
-
-        FlowEntryMode.CandleReversal =>
-            DescribeExitPolicy() +
-            $"LONG when price has fallen at least {tuning.Signal.ReversalDropPct:F2}% over " +
-            $"{tuning.Signal.ReversalBars} closed 15m bar(s)" +
-            ". PRICE ONLY for the signal — no order flow is read. signal_outcomes records " +
-            "AggregateZ = 0 meaning 'not measured', not 'measured as nothing'. " +
-            (tuning.Signal.MaxEntryVolumeUsd > 0m
-                ? $"VETOED when the rolling 15 minutes have traded >= " +
-                  $"${tuning.Signal.MaxEntryVolumeUsd / 1_000_000m:F1}M (H40): this rule buys " +
-                  "falls in QUIET tape and loses in a flush, and the veto is the only thing " +
-                  "here that reads volume at all."
-                : "NO VOLUME CAP: MaxEntryVolumeUsd is 0, so a 0.60% fall is taken the same " +
-                  "way in a dead hour and in a liquidation cascade (see H40)."),
-
-        // An unrecognised mode says so instead of borrowing the nearest description.
-        _ => $"UNRECOGNISED EntryMode '{tuning.Signal.EntryMode}'. Only FlowRatio and " +
-             "CandleReversal have scorers in this build, and the evaluator will refuse " +
-             "rather than score. Fix the config; do not trust anything below this line.",
-    };
+    public string DescribeRule() =>
+        (tuning.Signal.RatioHighVolumeUsd > 0m
+            ? $"a closed 15m bucket, settled {tuning.Signal.RatioSettleMinutes} min, " +
+              $"trading >= ${tuning.Signal.RatioHighVolumeUsd / 1_000_000m:F1}M at ANY " +
+              "ratio -> enter WITH the heavier side. Expect ~0.9 signals/day."
+            : "RatioHighVolumeUsd is 0, so THIS STRATEGY CANNOT ENTER AT ALL.") +
+        " " + DescribeExitPolicy() +
+        "PRICE IS NOT READ, so every price and z threshold is inert.";
 
     /// <summary>States at startup which mechanisms can close a position early.</summary>
     private string DescribeExitPolicy() =>
@@ -151,59 +127,7 @@ public sealed class CrossVenueFlowStrategy(
             var candles = await flowRepo.GetRecentCandlesAsync(
                 opts.Symbol, tuning.AtrLookbackMinutes, ct);
 
-            var verdict = tuning.Signal.EntryMode switch
-            {
-                FlowEntryMode.CandleReversal =>
-                    CrossVenueFlowScorer.ScoreReversal(candles, DateTime.UtcNow, tuning.Signal),
-
-                FlowEntryMode.FlowRatio =>
-                    await ScoreFlowRatioLiveFirstAsync(opts.Symbol, set, ct),
-
-                // Never fall through to another rule's scorer.
-                _ => FlowVerdict.Abstain(
-                    "UNRECOGNISED_ENTRY_MODE",
-                    $"EntryMode '{tuning.Signal.EntryMode}' has no scorer in this build. " +
-                    "FlowRatio and CandleReversal are the only rules that exist; fix the " +
-                    "config rather than trusting anything downstream of this."),
-            };
-
-            // Tape vetoes for the dip rule. Applied here rather than in the scorer because
-            // they need a database read; they veto an actionable verdict without changing
-            // the signal, so "fired and vetoed" stays distinct from "never fired".
-            if (verdict.Actionable
-                && tuning.Signal.EntryMode == FlowEntryMode.CandleReversal
-                && tuning.Signal.MaxEntryVolumeUsd > 0m)
-            {
-                var tape = await flowRepo.GetLiveBucketVolumeAsync(opts.Symbol, ct);
-
-                if (tuning.Signal.MinAvgTradeUsd > 0m
-                    && tape.TradeCount > 0
-                    && tape.AvgTradeUsd < tuning.Signal.MinAvgTradeUsd)
-                {
-                    verdict = FlowVerdict.Abstain(
-                        "TAPE_TOO_FINE",
-                        $"The rolling 15 minutes traded ${tape.TotalUsd / 1_000_000m:F2}M across " +
-                        $"{tape.TradeCount:N0} fills, a mean of ${tape.AvgTradeUsd:F0} against the " +
-                        $"${tuning.Signal.MinAvgTradeUsd:F0} floor. The price signal fired and is " +
-                        "unchanged; what is refused is taking it into a tape cut this fine. " +
-                        "Measured worst-in-both-halves on 8,853 windows, and 3 of 4 stop-outs.",
-                        verdict.AggregateOfi, verdict.AggregateZ, verdict.AgreeingVenues,
-                        verdict.ParticipatingVenues, verdict.DispersionBps);
-                }
-                else if (tape.TotalUsd >= tuning.Signal.MaxEntryVolumeUsd)
-                {
-                    verdict = FlowVerdict.Abstain(
-                        "TAPE_TOO_HEAVY",
-                        $"The rolling 15 minutes have traded ${tape.TotalUsd / 1_000_000m:F2}M, " +
-                        $"at or above the ${tuning.Signal.MaxEntryVolumeUsd / 1_000_000m:F1}M cap " +
-                        "this rule will not buy a fall into. The price signal fired and is " +
-                        "unchanged; what is refused is taking it in a flush, where the same " +
-                        "0.60% drop stops being a dip and starts being the start of a move " +
-                        "(H40). Quiet tape is where this rule earns.",
-                        verdict.AggregateOfi, verdict.AggregateZ, verdict.AgreeingVenues,
-                        verdict.ParticipatingVenues, verdict.DispersionBps);
-                }
-            }
+            var verdict = await ScoreFlowRatioLiveFirstAsync(opts.Symbol, set, ct);
 
             if (!verdict.Actionable)
             {
@@ -339,9 +263,9 @@ public sealed class CrossVenueFlowStrategy(
                 "{Sl:P2}/{Tp:P2}. That is not the geometry this entry was sized against.",
                 trade.Id, opts.StopLossPct, opts.TakeProfitPct);
 
-            if (changePct >= opts.TakeProfitPct) return Exit("TP", currentPrice, changePct);
-            if (changePct <= -opts.StopLossPct)  return Exit("SL", currentPrice, changePct);
-            return new ExitDecision(false, null, currentPrice, changePct);
+            if (changePct >= opts.TakeProfitPct) return Exit("TP", currentPrice);
+            if (changePct <= -opts.StopLossPct)  return Exit("SL", currentPrice);
+            return new ExitDecision(false, null, currentPrice);
         }
 
         var isLong    = trade.Side != "SHORT";
@@ -390,10 +314,10 @@ public sealed class CrossVenueFlowStrategy(
 
         // Stop before target when one reading clears both: the conservative resolution.
         var hitStop = isLong ? currentPrice <= stopPrice : currentPrice >= stopPrice;
-        if (hitStop) return Exit("SL", currentPrice, changePct, dynamicStop, dynamicTarget);
+        if (hitStop) return Exit("SL", currentPrice, dynamicStop, dynamicTarget);
 
         var hitTarget = isLong ? currentPrice >= tgtPrice : currentPrice <= tgtPrice;
-        if (hitTarget) return Exit("TP", currentPrice, changePct, dynamicStop, dynamicTarget);
+        if (hitTarget) return Exit("TP", currentPrice, dynamicStop, dynamicTarget);
 
         // Ratchet: close a position that gives back RatchetGivebackPct of its peak
         // excursion once that peak has reached RatchetArmR.
@@ -427,7 +351,7 @@ public sealed class CrossVenueFlowStrategy(
                             tuning.RatchetGivebackPct, tuning.RatchetArmR,
                             trade.EntryPrice, trade.PeakPrice.Value, currentPrice);
 
-                        return Exit("RATCHET", currentPrice, changePct, dynamicStop, dynamicTarget);
+                        return Exit("RATCHET", currentPrice, dynamicStop, dynamicTarget);
                     }
                 }
             }
@@ -436,7 +360,7 @@ public sealed class CrossVenueFlowStrategy(
         // OFI exit: close when the aggregate imbalance over the last FlowOfiBars closed
         // buckets turns against the position.
         if (!tuning.UseFlowOfiExit)
-            return new ExitDecision(false, null, currentPrice, changePct, dynamicStop, dynamicTarget);
+            return new ExitDecision(false, null, currentPrice, dynamicStop, dynamicTarget);
 
         var reversal = await OfiTurnedAgainstAsync(trade, ct);
 
@@ -446,10 +370,10 @@ public sealed class CrossVenueFlowStrategy(
                 "[XFlow] Trade {Id} {Side} closing on OFI reversal at {Change:P2}: {Why}",
                 trade.Id, trade.Side, changePct, reversal);
 
-            return Exit("OFI_REVERSAL", currentPrice, changePct, dynamicStop, dynamicTarget);
+            return Exit("OFI_REVERSAL", currentPrice, dynamicStop, dynamicTarget);
         }
 
-        return new ExitDecision(false, null, currentPrice, changePct, dynamicStop, dynamicTarget);
+        return new ExitDecision(false, null, currentPrice, dynamicStop, dynamicTarget);
     }
 
     /// <summary>
@@ -601,9 +525,9 @@ public sealed class CrossVenueFlowStrategy(
     }
 
     private static ExitDecision Exit(
-        string reason, decimal price, decimal changePct,
+        string reason, decimal price,
         decimal? dynamicStop = null, decimal? dynamicTarget = null) =>
-        new(true, reason, price, changePct, dynamicStop, dynamicTarget);
+        new(true, reason, price, dynamicStop, dynamicTarget);
 }
 
 /// <summary>
@@ -613,9 +537,6 @@ public sealed class CrossVenueFlowStrategy(
 public sealed class FlowStrategyOptions
 {
     public const string Section = "FlowStrategy";
-
-    /// <summary>Configuration section for the dip-rule instance.</summary>
-    public const string DipSection = "DipStrategy";
 
     /// <summary>
     /// Strategy name. Must match an entry in bot_config.active_strategies and is written to

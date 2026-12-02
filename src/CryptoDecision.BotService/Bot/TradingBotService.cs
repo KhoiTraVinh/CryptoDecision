@@ -476,17 +476,14 @@ public sealed class TradingBotService(
         foreach (var trade in openTrades)
         {
             var suspended = hvHolder is not null
-                && !string.Equals(trade.Strategy, hvHolder.Strategy, StringComparison.OrdinalIgnoreCase);
+                && !string.Equals(trade.Strategy, hvHolder.Strategy, StringComparison.OrdinalIgnoreCase)
+                && !strategy.TradesHighVolume(trade.Strategy);
 
             ExitDecision decision;
 
             if (suspended)
             {
-                var raw = (currentPrice.Value - trade.EntryPrice) / trade.EntryPrice;
-
-                decision = new ExitDecision(
-                    true, "HV_REGIME", currentPrice.Value,
-                    trade.Side == "SHORT" ? -raw : raw);
+                decision = new ExitDecision(true, "HV_REGIME", currentPrice.Value);
 
                 log.LogInformation(
                     "[TradingBot] Trade {Id} ({Strat} {Side}) is closed as HV_REGIME: trade {HvId} " +
@@ -588,7 +585,7 @@ public sealed class TradingBotService(
         {
             // All counts below read live state, not the cycle-start snapshot: the exit loop
             // and earlier strategies in this loop may have changed it.
-            if (opts.SuspendOnHighVolume)
+            if (opts.SuspendOnHighVolume && !strategy.TradesHighVolume(strat))
             {
                 var hvLive = state.GetOpenTrades().FirstOrDefault(t =>
                     string.Equals(t.Symbol, opts.Symbol, StringComparison.OrdinalIgnoreCase)

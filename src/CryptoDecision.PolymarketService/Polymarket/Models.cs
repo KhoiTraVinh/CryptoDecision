@@ -6,12 +6,10 @@ namespace CryptoDecision.PolymarketService.Polymarket;
 public sealed record EsportsMarket(
     string ConditionId,
     string Question,
-    string Slug,
     string Game,
     IReadOnlyList<string> Outcomes,
     IReadOnlyList<string> TokenIds,
     bool NegRisk,
-    DateTimeOffset? EndDate,
     decimal VolumeUsd);
 
 /// <summary>One side of the book, best price first.</summary>

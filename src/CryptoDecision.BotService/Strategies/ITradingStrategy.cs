@@ -22,6 +22,20 @@ public interface ITradingStrategy
     /// </summary>
     StrategyRiskProfile? DescribeRisk(BotOptions opts);
 
+    /// <summary>
+    /// This strategy's own hold limit in minutes, or null to use bot_config's
+    /// max_hold_minutes. A rule measured on a 72-hour hold must not be cut at the 3-hour
+    /// account default.
+    /// </summary>
+    int? MaxHoldMinutes => null;
+
+    /// <summary>
+    /// True for a strategy that enters ON high volume by design. Its positions are then not
+    /// closed, and its entries not blocked, while a news-print position from another
+    /// strategy is open (the HV_REGIME suspension).
+    /// </summary>
+    bool TradesHighVolume => false;
+
     /// <summary>Evaluate whether to open a new position.</summary>
     Task<EntryDecision> EvaluateEntryAsync(StrategyContext ctx, CancellationToken ct);
 

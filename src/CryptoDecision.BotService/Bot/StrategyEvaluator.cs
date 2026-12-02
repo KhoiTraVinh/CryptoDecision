@@ -45,6 +45,10 @@ public sealed class StrategyEvaluator
     public StrategyRiskProfile? DescribeRisk(string strategy, BotOptions opts) =>
         _strategies.TryGetValue(strategy, out var impl) ? impl.DescribeRisk(opts) : null;
 
+    /// <summary>Whether a named strategy is exempt from the HV_REGIME suspension.</summary>
+    public bool TradesHighVolume(string strategy) =>
+        _strategies.TryGetValue(strategy, out var impl) && impl.TradesHighVolume;
+
     public Task<decimal?> GetCurrentPriceAsync(BotOptions opts, CancellationToken ct)
         => _prices.GetPriceAsync(opts, ct);
 
@@ -87,13 +91,14 @@ public sealed class StrategyEvaluator
         BotTrade trade, decimal currentPrice, BotOptions opts, bool clockTrusted = true,
         CancellationToken ct = default)
     {
-        var rawChange = (currentPrice - trade.EntryPrice) / trade.EntryPrice;
-        var changePct = trade.Side == "SHORT" ? -rawChange : rawChange;
         var held = DateTime.UtcNow - trade.OpenedAt;
 
-        // Hold limit, keyed on the entry path: news-print entries get HighVolumeMaxHoldMinutes
-        // (reversal legs HighVolumeReversalMaxHoldMinutes) and close as HV_TIMEOUT; everything
-        // else gets MaxHoldMinutes. A 0 on either news-print knob falls back to the next one.
+        // Hold limit. A strategy's own limit wins. Otherwise keyed on the entry path:
+        // news-print entries get HighVolumeMaxHoldMinutes (reversal legs
+        // HighVolumeReversalMaxHoldMinutes) and close as HV_TIMEOUT; everything else gets
+        // MaxHoldMinutes. A 0 on either news-print knob falls back to the next one.
+        _strategies.TryGetValue(trade.Strategy, out var impl);
+
         var isWave  = EntryPaths.IsWaiver(trade.EntryPath);
 
         var isReversal = string.Equals(trade.EntryPath, EntryPaths.HighVolumeReversal, StringComparison.Ordinal);
@@ -102,9 +107,11 @@ public sealed class StrategyEvaluator
             ? opts.HighVolumeReversalMaxHoldMinutes
             : opts.HighVolumeMaxHoldMinutes;
 
-        var maxHold = isWave && waveHold > 0
-            ? waveHold
-            : opts.MaxHoldMinutes;
+        var maxHold = impl?.MaxHoldMinutes is > 0 and var own
+            ? own
+            : isWave && waveHold > 0
+                ? waveHold
+                : opts.MaxHoldMinutes;
 
         // A negative hold means the clock or the row is wrong; neither is a reason to close.
         if (held < TimeSpan.Zero)
@@ -118,8 +125,7 @@ public sealed class StrategyEvaluator
         else if (held.TotalMinutes >= maxHold)
         {
             if (clockTrusted)
-                return new ExitDecision(
-                    true, isWave ? "HV_TIMEOUT" : "TIMEOUT", currentPrice, changePct);
+                return new ExitDecision(true, isWave ? "HV_TIMEOUT" : "TIMEOUT", currentPrice);
 
             _log.LogError(
                 "[Exit] Trade {Id} would time out at {Held:F1} min against a {Max} min limit, but " +
@@ -130,7 +136,7 @@ public sealed class StrategyEvaluator
 
         // A position whose strategy is not registered has no stop or target evaluated, since
         // those live in the strategy. Reported once per name, at Error.
-        if (!_strategies.TryGetValue(trade.Strategy, out var impl))
+        if (impl is null)
         {
             if (_orphanedStrategiesReported.Add(trade.Strategy))
                 _log.LogError(
@@ -141,7 +147,7 @@ public sealed class StrategyEvaluator
                     trade.Id, trade.Strategy, trade.StopPrice, trade.TargetPrice,
                     string.Join(", ", _strategies.Keys));
 
-            return new ExitDecision(false, null, currentPrice, changePct);
+            return new ExitDecision(false, null, currentPrice);
         }
 
         return await impl.EvaluateExitAsync(trade, currentPrice, opts, ct);
@@ -157,6 +163,5 @@ public sealed record ExitDecision(
     bool     ShouldExit,
     string?  Reason,
     decimal  CurrentPrice,
-    decimal  ChangePct,
     decimal? DynamicStopPrice   = null,
     decimal? DynamicTargetPrice = null);

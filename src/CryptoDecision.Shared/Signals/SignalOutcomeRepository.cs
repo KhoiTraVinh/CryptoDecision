@@ -88,7 +88,7 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
             cmd.Parameters.AddWithValue("rr",       geo.RewardRisk);
             // 0 is written as NULL: no rule fires at zero strength, so 0 means "not recorded".
             cmd.Parameters.AddWithValue("trigger",
-                flow.TriggerValue != 0.0 ? (decimal)flow.TriggerValue : (object)DBNull.Value);
+                flow.TriggerValue != 0.0 ? (decimal)flow.TriggerValue : DBNull.Value);
             // NULL: no current rule produces a per-venue breakdown.
             cmd.Parameters.Add(new NpgsqlParameter("votes", NpgsqlDbType.Jsonb)
             {

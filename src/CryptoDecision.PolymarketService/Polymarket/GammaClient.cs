@@ -206,10 +206,10 @@ public sealed class GammaClient(
         }
 
         return new EsportsMarket(
-            conditionId, question, Str(m, "slug") ?? "", game,
+            conditionId, question, game,
             outcomes, tokenIds,
             Bool(m, "negRisk") ?? Bool(m, "neg_risk") ?? false,
-            endDate, volume);
+            volume);
     }
 
     /// <summary>

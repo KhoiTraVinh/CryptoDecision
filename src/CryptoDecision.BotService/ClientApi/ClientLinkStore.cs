@@ -10,7 +10,6 @@ public sealed record ClientLink(
     int AccountId,
     string ApiKeyMasked,
     string Permissions,
-    string? OkxUid,
     DateTime LinkedAt);
 
 /// <summary>
@@ -179,7 +178,7 @@ public sealed class ClientLinkStore
         const string sql = """
             UPDATE client_link SET last_seen_at = now()
             WHERE token_hash = @th
-            RETURNING id, api_key, permissions, okx_uid, linked_at
+            RETURNING id, api_key, permissions, linked_at
             """;
 
         await using var conn = await _db.OpenConnectionAsync(ct);
@@ -193,8 +192,7 @@ public sealed class ClientLinkStore
             r.GetInt32(0),
             Mask(r.GetString(1)),
             r.GetString(2),
-            r.IsDBNull(3) ? null : r.GetString(3),
-            r.GetDateTime(4));
+            r.GetDateTime(3));
     }
 
     /// <summary>
