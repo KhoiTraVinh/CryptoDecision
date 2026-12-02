@@ -31,10 +31,8 @@ public sealed record ApiCreds(string Key, string Secret, string Passphrase);
 /// are read from the contract with ERC-5267 rather than assumed: the live exchanges
 /// report version "2" while every published client still signs "1".
 ///
-/// <paramref name="Modern"/> says which Order struct the contract verifies. The two are
-/// different types, not two versions of one, and the typehash of each was found in the
-/// bytecode of exactly the contracts that use it. ERC-5267 support is the discriminator:
-/// only the new contracts implement it.
+/// <paramref name="Modern"/> says which Order struct the contract verifies. ERC-5267
+/// support is the discriminator: only the modern contracts implement it.
 /// </summary>
 public sealed record ExchangeDomain(string Address, string Name, string Version, bool Modern);
 

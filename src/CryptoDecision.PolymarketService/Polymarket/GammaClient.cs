@@ -4,9 +4,8 @@ using Microsoft.Extensions.Options;
 namespace CryptoDecision.PolymarketService.Polymarket;
 
 /// <summary>
-/// Gamma is Polymarket's public catalogue - no key, no auth. It answers the only
-/// question this bot asks of it: which esports match markets are open right now, and
-/// how much has traded through them.
+/// Gamma is Polymarket's public catalogue - no key, no auth. This bot asks it which esports
+/// match markets are open right now and how much has traded through them.
 /// </summary>
 public sealed class GammaClient(
     HttpClient http,
@@ -16,17 +15,15 @@ public sealed class GammaClient(
     private readonly PolymarketOptions _opt = options.Value;
 
     /// <summary>
-    /// Market kinds that are not a match/map/series winner. The measured sample never
-    /// touched one of these - 2169 markets, every single one a winner market - and their
-    /// prices mean something entirely different, so a 1c ask on a handicap line is not
-    /// the same bet at all.
+    /// Market kinds that are not a match/map/series winner. Their prices mean something else,
+    /// so a 1c ask on a handicap line is not the same bet.
     /// </summary>
     private static readonly string[] ExcludedKinds =
         ["handicap", "over/under", "total rounds", "total maps", "games total", "correct score", "o/u", "spread"];
 
     /// <summary>
-    /// Whether an outcome label is a Yes/No or Over/Under leg rather than a team name.
-    /// This is what separates a match winner from every side market in the catalogue.
+    /// Whether an outcome label is a Yes/No or Over/Under leg rather than a team name — what
+    /// separates a match winner from a side market.
     /// </summary>
     private static bool IsBinaryLabel(string outcome) =>
         outcome.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
@@ -34,11 +31,7 @@ public sealed class GammaClient(
         outcome.Equals("over", StringComparison.OrdinalIgnoreCase) ||
         outcome.Equals("under", StringComparison.OrdinalIgnoreCase);
 
-
-    /// <summary>
-    /// Tags on an event, which is where Gamma records the competition. Both halves are
-    /// needed: the id is what gets matched, the label is what goes in the log.
-    /// </summary>
+    /// <summary>Canonical game names and the prefixes/tag labels that map to them.</summary>
     private static readonly (string Game, string[] Aliases)[] GameAliases =
     [
         ("Counter-Strike", ["counter-strike", "counter strike", "counter strike 2", "cs", "cs2", "csgo"]),
@@ -48,15 +41,9 @@ public sealed class GammaClient(
     ];
 
     /// <summary>
-    /// The canonical game for a market: question prefix first, event tags second, raw
-    /// prefix if neither says anything.
-    ///
-    /// The order matters. The prefix is the more trustworthy of the two - events carry the
-    /// wrong game tag often enough to notice, with five LoL markets tagged
-    /// "counter-strike" and "Valorant: Paper Rex vs G2 Esports" tagged counter-strike as
-    /// well - while a question beginning "LoL:" is never a CS2 match. Tags are only there
-    /// for the tournament-named markets ("IEM Dallas: Liquid vs. FaZe"), where the
-    /// question says nothing about the game at all.
+    /// The canonical game for a market: question prefix first, event tags second, raw prefix
+    /// if neither matches. The prefix wins because events are sometimes mis-tagged; tags only
+    /// matter for tournament-named markets whose question does not name the game.
     /// </summary>
     private static string ResolveGame(string question, IReadOnlyList<(int Id, string Label)> tags)
     {
@@ -73,7 +60,7 @@ public sealed class GammaClient(
         return prefix;
     }
 
-    /// <summary>
+    /// <summary>The tags on an event (id and label), where Gamma records the competition.</summary>
     private static IReadOnlyList<(int Id, string Label)> EventTags(JsonElement ev)
     {
         if (!ev.TryGetProperty("tags", out var tags) || tags.ValueKind != JsonValueKind.Array) return [];
@@ -109,15 +96,8 @@ public sealed class GammaClient(
     }
 
     /// <summary>
-    /// Every open esports market worth watching. related_tags=true pulls the children of
-    /// the Esports tag - CS2, LoL, Dota 2, Valorant - without having to enumerate them.
-    ///
-    /// Football lived here too for a week and was removed on 2026-10-20 after it measured
-    /// negative at every entry level. The git history has the whole thing if it is ever
-    /// worth revisiting: the competition tag ids (several per competition, and never the
-    /// ones their names suggest), the Yes-leg-only rule, and the three separate bugs that
-    /// kept it silently dead - a parent tag that does not return its children, an endDate
-    /// that is kick-off rather than the whistle, and league matching by label.
+    /// Every open esports market worth watching. related_tags=true pulls the children of the
+    /// Esports tag without enumerating them.
     /// </summary>
     public async Task<IReadOnlyList<EsportsMarket>> FetchMarketsAsync(CancellationToken ct)
     {
@@ -167,35 +147,20 @@ public sealed class GammaClient(
         var question = Str(m, "question") ?? "";
         if (string.IsNullOrEmpty(conditionId) || string.IsNullOrEmpty(question)) return null;
 
-        // Parsed before the filter below, because the only reliable way to tell a match
-        // winner from a side market is the shape of its outcomes.
         var outcomes = JsonArrayOfStrings(m, "outcomes");
         var tokenIds = JsonArrayOfStrings(m, "clobTokenIds");
 
-        // A mismatch means we cannot say which token is which outcome. Never guess that.
+        // A mismatch means we cannot say which token is which outcome. Never guess.
         if (tokenIds.Count == 0 || tokenIds.Count != outcomes.Count) return null;
 
-        // Two-outcome only. One side per match is only a meaningful rule when there are
-        // exactly two sides and the other one is the complement.
+        // Two outcomes only, so the other side is the complement.
         if (tokenIds.Count != 2) return null;
 
         string? game;
 
         {
-            // Not a prefix whitelist any more. Polymarket names the same kind of market
-            // several ways and matching the game name only caught 164 of the 611 eligible
-            // winner markets in the catalogue. What it missed, by prefix: "League of
-            // Legends" (209 markets, $36.2M of volume), "IEM Cologne" (44), "BLAST.tv
-            // Austin Major" (31), "CS" (28), "BLAST Bounty" (26), "BLAST Open" (25), "MSI
-            // Playoffs" (13), "IEM Dallas" (11) and more - the config said "LoL" and
-            // "Counter-Strike", and a great many matches are titled after the tournament
-            // instead of the game.
-            //
-            // What every winner market has in common is the shape of its outcomes: two
-            // TEAM NAMES. Side markets carry Yes/No or Over/Under instead. Checked against
-            // the whole esports catalogue this keeps all 611 and admits nothing that is
-            // not a match - every question kept contains "vs", none is a handicap, total
-            // or spread.
+            // A winner market's outcomes are two team names; side markets carry Yes/No or
+            // Over/Under. This catches tournament-named matches a prefix list would miss.
             if (IsBinaryLabel(outcomes[0]) || IsBinaryLabel(outcomes[1]))
             {
                 skippedKind++;
@@ -212,22 +177,9 @@ public sealed class GammaClient(
             game = ResolveGame(question, leagues);
         }
 
-        // Games is a gate again, as of 2026-11-14. The Esports tag on its own admits every
-        // title Polymarket lists under it - a StarCraft II market was entered at 1c on
-        // 2026-11-08, and Rainbow Six Siege is one scan away from the same - while the
-        // arming thresholds, the volume floor and every measurement behind them were
-        // derived from these four games only.
-        //
-        // This is NOT the prefix whitelist that was removed for keeping 164 of 611
-        // markets. That one matched the question text alone, so a market titled after its
-        // tournament ("IEM Cologne: Liquid vs. FaZe") had nothing to match. ResolveGame
-        // reads the event tags second precisely so those resolve, and the gate is applied
-        // to its answer rather than to the raw prefix.
-        //
-        // A market that resolves to neither - no alias in the prefix, no game in the tags -
-        // is dropped. That is the intended direction: unrecognised means the per-game
-        // arming threshold would silently fall back, and an unknown game is exactly what
-        // this gate exists to refuse.
+        // The Esports tag admits every title Polymarket lists; only configured games are
+        // played. Applied to the resolved game (prefix or tags), not the raw prefix, so an
+        // unrecognised game is dropped rather than silently using fallback thresholds.
         if (_opt.Games.Length > 0 && !_opt.Games.Contains(game, StringComparer.OrdinalIgnoreCase))
         {
             skippedGame++;
@@ -261,14 +213,9 @@ public sealed class GammaClient(
     }
 
     /// <summary>
-    /// Reads one page of events and maps it in place, returning how many events were on it.
-    ///
-    /// Mapping happens INSIDE the JsonDocument's scope on purpose. The previous version
-    /// returned <c>doc.RootElement.Clone()</c>, which copies the whole page onto the managed
-    /// heap - and a page of 100 football events carries about fifty markets each, six to
-    /// eight megabytes of JSON. That was survivable while there was one tag to scan; with
-    /// seventeen competition tags it threw OutOfMemoryException against the container's
-    /// 256 MB limit and every football page after the first was silently dropped.
+    /// Reads one page of events and maps it in place, returning how many events it held.
+    /// Mapping happens inside the JsonDocument's scope so the page is never cloned onto the
+    /// heap — large pages can exceed the container's memory limit.
     /// </summary>
     private async Task<int> ReadPageAsync(
         string url, List<EsportsMarket> results, DateTimeOffset now, Skipped skipped, CancellationToken ct)
@@ -318,7 +265,7 @@ public sealed class GammaClient(
             }
             catch (JsonException)
             {
-                // Fall through to empty - a market we cannot map is a market we skip.
+                // A market we cannot map is a market we skip.
             }
         }
 

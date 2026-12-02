@@ -1,21 +1,13 @@
 using CryptoDecision.BotService.Exchanges;
-using CryptoDecision.BotService.Strategies;
 using CryptoDecision.Shared.Bot;
 using CryptoDecision.Shared.Signals;
 
 namespace CryptoDecision.BotService.Bot;
 
 /// <summary>
-/// BackgroundService that drives the trading bot evaluation loop.
-///
-/// Polls bot_config from PostgreSQL for start/stop. That row used to be written by
-/// an API on behalf of a dashboard; both are gone, so it is written by hand:
-/// <c>UPDATE bot_config SET enabled = true WHERE id = &lt;this process's account&gt;;</c>
-///
-/// The heartbeat and stats still go back to bot_config. They were put there so a
-/// second process could display them, but the reason that outlives the dashboard is
-/// the one that mattered anyway — they survive a container restart, and a container
-/// log does not.
+/// The trading loop for one account. Polls this account's bot_config row for
+/// start/stop and writes its heartbeat and stats back there, so they survive a restart.
+/// Start with <c>UPDATE bot_config SET enabled = true WHERE id = &lt;account&gt;;</c>
 /// </summary>
 public sealed class TradingBotService(
     BotStateService       state,
@@ -24,18 +16,12 @@ public sealed class TradingBotService(
     BotRepository         repo,
     BotConfigRepository   configRepo,
     SignalOutcomeRepository signals,
-    // For the per-order notional ceiling, applied when the order is sized.
     OkxOptions            okxOptions,
     BotAccount            account,
     ILogger<TradingBotService> log) : BackgroundService
 {
-    /// <summary>
-    /// Whether the "there is no configuration for this account" warning has been
-    /// said. Logged once rather than every five seconds, and reset when a row
-    /// appears, so the message is a state change instead of a wall of text.
-    /// </summary>
+    // The "no bot_config row" warning is logged once, then reset when a row appears.
     private bool _warnedMissingConfig;
-
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -43,13 +29,8 @@ public sealed class TradingBotService(
             "[TradingBot] Worker Service started for {Account}. Polling its bot_config row for commands...",
             account);
 
-        // ── Seed in-memory stats from the DB ──
-        //
-        // Narrowed to the configured instrument and execution mode, because these
-        // counters are the bot's record of this account. Unfiltered they
-        // blend simulated results into a live P&L figure, which is the one number an
-        // operator is most likely to act on. Reading the config first is what makes
-        // the narrowing possible at all — Options is still at its defaults here.
+        // Seed stats from this symbol and execution mode only, so paper results never
+        // blend into a live P&L figure.
         var seedConfig = await configRepo.GetConfigAsync(stoppingToken);
         var history    = await repo.GetRecentTradesAsync(500, stoppingToken);
 
@@ -73,15 +54,10 @@ public sealed class TradingBotService(
         {
             try
             {
-                // ── Poll config from DB (an operator writes enabled here) ─────
                 var dbConfig = await configRepo.GetConfigAsync(stoppingToken);
                 if (dbConfig is null)
                 {
-                    // Idle, not broken -- and the difference is invisible without this.
-                    // A container started for an account that has no bot_config row does
-                    // nothing at all: it polls, finds nothing, and sleeps. That is the
-                    // correct behaviour and the most confusing possible symptom, so it
-                    // says so once and names the fix.
+                    // Idle is correct here but looks like a fault, so say why once.
                     if (!_warnedMissingConfig)
                     {
                         _warnedMissingConfig = true;
@@ -102,9 +78,7 @@ public sealed class TradingBotService(
 
                 if (dbConfig.Enabled && !state.IsRunning)
                 {
-                    // bot_config.enabled went true → validate the risk profile before
-                    // committing capital to it. A configuration that cannot profit
-                    // arithmetically will not be rescued by a good entry signal.
+                    // A configuration that cannot profit arithmetically does not start.
                     if (!PassesRiskGate(dbConfig))
                     {
                         await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
@@ -117,13 +91,12 @@ public sealed class TradingBotService(
                 }
                 else if (!dbConfig.Enabled && state.IsRunning)
                 {
-                    // bot_config.enabled went false → stop bot
                     state.Stop();
                     log.LogInformation("[TradingBot] bot_config.enabled is false — stopping.");
                 }
                 else if (dbConfig.Enabled && state.IsRunning)
                 {
-                    // Update options if changed while running
+                    // Pick up config edits made while running.
                     state.Start(dbConfig);
                 }
 
@@ -132,26 +105,9 @@ public sealed class TradingBotService(
 
                 if (!state.IsRunning) continue;
 
-                // ── A cycle gets a deadline ────────────────────────────────────
-                //
-                // Without one, any single await that never completes stops the loop
-                // forever while the process stays alive and the health endpoint keeps
-                // answering. That is not hypothetical: trading halted for 64 minutes
-                // on 2026-08-22 with the container reporting healthy the whole time and
-                // the cause never established, and it happened again on 2026-08-23 —
-                // the loop completed a cycle, wrote its heartbeat, and never started
-                // another, with every managed thread parked in futex_wait and the
-                // database showing no query in flight.
-                //
-                // Guessing which await hangs has now failed twice. A deadline does not
-                // need to know: it cancels whatever is stuck, says how long it had run,
-                // and lets the next cycle try again. The two candidates found so far —
-                // a misconfigured GC and an exchange call — are both fixed elsewhere,
-                // and this is what makes the third one survivable.
-                //
-                // Half the liveness window, so the loop recovers on its own before the
-                // health check would call it dead. Both derive from the same function,
-                // so they cannot drift into disagreeing.
+                // Every cycle gets a deadline, so one await that never completes cannot
+                // stop the loop while the process stays healthy. Half the liveness
+                // window, so the loop recovers before the health check calls it dead.
                 var cycleBudget = BotLiveness.StaleAfter(opts.EvalIntervalSeconds) / 2;
 
                 using var cycleCts =
@@ -168,26 +124,11 @@ public sealed class TradingBotService(
                 {
                     var elapsed = (DateTime.UtcNow - cycleStarted).TotalSeconds;
 
-                    // Which cancellation was it? This handler used to assume there was
-                    // only one kind and say so in the log, which was wrong in the way
-                    // that costs the most: it named an innocent mechanism.
-                    //
-                    // On 2026-09-24 at 21:51:13 an OKX ticker call hit its own 10-second
-                    // HttpClient timeout. That raises TaskCanceledException, an
-                    // OperationCanceledException, so it landed here and was reported as
-                    // "cycle exceeded its 00:02:00 budget and was cancelled after 10s" --
-                    // ten seconds against a budget of a hundred and twenty. The sentence
-                    // contradicted itself and still read, at a glance, as the thing H28
-                    // rejects on.
-                    //
-                    // cycleCts is only cancelled by CancelAfter(cycleBudget) or by the
-                    // stopping token, and the stopping token is excluded by the filter
-                    // above, so its state is exactly the discriminator.
+                    // cycleCts is cancelled only by the budget (shutdown is filtered out
+                    // above), so its state tells a blown budget from a call that hit its
+                    // own timeout, e.g. an HttpClient timeout.
                     if (cycleCts.IsCancellationRequested)
                     {
-                        // The real thing. Error, not Warning: a cycle that cannot finish
-                        // inside half its liveness window means something is wrong, and
-                        // open positions went un-evaluated for that whole stretch.
                         log.LogError(
                             "[TradingBot] Evaluation cycle exceeded its {Budget} budget and was " +
                             "cancelled after {Elapsed:F0}s. Open positions were not evaluated this " +
@@ -196,10 +137,7 @@ public sealed class TradingBotService(
                     }
                     else
                     {
-                        // Something inside cancelled itself. Warning, and deliberately
-                        // worded so it cannot be mistaken for the line above -- no
-                        // "not evaluated this cycle", because the operator and H28's
-                        // decision rule both grep for exactly that phrase.
+                        // Worded so it cannot be grepped as the budget error above.
                         log.LogWarning(
                             "[TradingBot] A call inside the evaluation cycle cancelled itself after " +
                             "{Elapsed:F0}s; the {Budget} cycle deadline was NOT reached. Usually an " +
@@ -210,14 +148,8 @@ public sealed class TradingBotService(
                 }
                 finally
                 {
-                    // ── Heartbeat ─────────────────────────────────────────────
-                    // Written in a finally block because it answers "is the worker
-                    // alive", not "did this cycle do anything". EvalCycleAsync
-                    // returns early on perfectly normal conditions — a failed price
-                    // fetch, a tripped circuit breaker — and skipping the heartbeat
-                    // on those made a healthy bot read as STOPPED to anything watching
-                    // bot_config, after 60 seconds — exactly when an operator most needs
-                    // to trust the status.
+                    // In finally: the heartbeat means "the worker is alive", and a cycle
+                    // can return early for perfectly normal reasons.
                     if (state.IsRunning)
                     {
                         var status = state.GetStatus();
@@ -242,13 +174,8 @@ public sealed class TradingBotService(
     }
 
     /// <summary>
-    /// Adopt every position the database still shows as open.
-    ///
-    /// Deliberately fatal on failure. A worker that cannot read its open positions
-    /// but starts anyway will happily open new ones while the existing holdings sit
-    /// unmanaged — no stop loss, no take profit, no timeout — and on a live account
-    /// those are real coins. Crashing lets the container restart and try again,
-    /// which is the safe failure; trading blind is not.
+    /// Adopts every position the database still shows as open. Fatal on failure: a bot
+    /// that cannot see its open positions must not start opening new ones.
     /// </summary>
     private async Task RecoverOpenPositionsAsync(CancellationToken ct)
     {
@@ -291,13 +218,9 @@ public sealed class TradingBotService(
     }
 
     /// <summary>
-    /// Ask the venue whether it closed any position on its own — an OCO that fired
-    /// while the bot was down, or between cycles — and settle those rows from the
-    /// exchange's fill. Returns the trades that are genuinely still open.
-    ///
-    /// Runs before exits are evaluated, because evaluating a stop for a position
-    /// that no longer exists ends in a sell order against a zero balance, retried
-    /// every cycle forever. Paper trades short-circuit without any network call.
+    /// Settles positions the venue closed on its own (an OCO that fired between cycles or
+    /// while the bot was down) and returns the ones still open. Runs before exits, so no
+    /// exit is attempted on a position that no longer exists.
     /// </summary>
     private async Task<IReadOnlyList<BotTrade>> ReconcileVenueClosuresAsync(
         IReadOnlyList<BotTrade> openTrades, CancellationToken ct)
@@ -320,9 +243,8 @@ public sealed class TradingBotService(
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // Cannot establish what the venue did — assume the position is still
-                // ours. Treating an unreachable exchange as "position closed" would
-                // drop a real holding from management.
+                // Unknown means still ours: treating an unreachable exchange as "closed"
+                // would drop a real holding from management.
                 log.LogWarning(ex,
                     "[TradingBot] Could not reconcile trade {Id} with the exchange; " +
                     "treating it as still open.", trade.Id);
@@ -334,25 +256,14 @@ public sealed class TradingBotService(
     }
 
     /// <summary>
-    /// Refuse to start on a configuration that cannot make money.
-    ///
-    /// Warnings are logged and trading proceeds; a critical finding (fees exceeding
-    /// the target, an inverted reward:risk, exposure beyond the account) blocks the
-    /// start. The config stays Enabled in the database, so this re-evaluates every
-    /// 30 seconds and the bot starts on its own once the operator fixes the setup.
-    ///
-    /// Synchronous now that the volatility read is gone — every check here is
-    /// arithmetic over the configuration and a question to the order engine, neither
-    /// of which touches the network.
+    /// Refuses to start on a configuration that cannot honour its execution mode or cannot
+    /// make money. The row stays enabled, so this re-runs every 30 seconds and the bot
+    /// starts on its own once the setup is fixed.
     /// </summary>
     private bool PassesRiskGate(BotOptions opts)
     {
-        // ── Can the configured execution mode actually be honoured? ──
-        //
-        // Checked before the expectancy arithmetic because it is the more dangerous
-        // failure. A bad TP/SL loses money slowly; a request for live trading that
-        // silently falls back to simulation reports fictional P&L as real, and an
-        // operator acting on those numbers has no way to tell.
+        // Checked first: live trading silently falling back to simulation would report
+        // fictional P&L as real.
         var executionRefusal = orderEngine.DescribeRefusal(opts);
         if (executionRefusal is not null)
         {
@@ -369,24 +280,10 @@ public sealed class TradingBotService(
                 "Capital ${Capital}, {Pct:P0} per position, up to {Max} positions per strategy.",
                 opts.Exchange, opts.CapitalUsd, opts.PositionPctOfCapital, opts.MaxOpenTradesPerStrategy);
 
-        // Today's realised range used to be read here and handed to Validate, purely
-        // to judge the trailing stop against the market. That check is gone with the
-        // trailing stop, so this is one fewer database read on every start attempt —
-        // and the reading it produced was never used for anything else.
-
-        // ── One assessment per active strategy ────────────────────────────────
-        //
-        // This ran once, on bot_config's take_profit_pct and stop_loss_pct. Neither
-        // decides anything: they are read only by the no-geometry fallback, so the gate
-        // was certifying a 2.00%/1.50% pair while every position was opened on a 2.00%
-        // stop against a 4.00% target. Each strategy now states the geometry it will
-        // actually place and is judged on that — and with two strategies registered they
-        // can differ, so one verdict for the account was the wrong shape as well as the
-        // wrong number.
+        // Each strategy is judged on the geometry it will actually place, not on
+        // bot_config's take_profit_pct/stop_loss_pct.
         var blocked = false;
 
-        // No strategies is not a passing risk assessment, it is a bot that will evaluate
-        // nothing while reporting RUNNING. Said out loud rather than starting quietly.
         if (opts.ActiveStrategies.Count == 0)
             log.LogWarning(
                 "[Risk] bot_config.active_strategies is empty, so nothing was assessed and nothing " +
@@ -407,9 +304,6 @@ public sealed class TradingBotService(
                 opts,
                 RiskEngine.DefaultRoundTripFeeRate,
                 geometry,
-                // Paper mode simulates the same perpetual, so the same leverage applies to
-                // what the margin arithmetic would have been. The figure is reported, not
-                // enforced, on that path.
                 okxOptions.Leverage);
 
             var profile = assessment.Expectancy;
@@ -447,20 +341,9 @@ public sealed class TradingBotService(
     {
         var evalGap = state.TouchEval();
 
-        // ── Is the wall clock believable this cycle? ───────────────────────────
-        //
-        // The loop sleeps EvalIntervalSeconds between cycles, so the gap between two
-        // TouchEval stamps should be that interval plus however long a cycle took.
-        // A gap far outside that means UtcNow moved for a reason other than time
-        // passing — the WSL2 clock resyncing after the host suspended is the known
-        // one on this host — and the timeout exit is the only decision that would act
-        // on the bogus value. Four intervals with a 180s floor matches the liveness
-        // window, so a normal slow cycle is not mistaken for a jump.
-        //
-        // A restart legitimately produces a large first gap, which is why the first
-        // cycle after start returns null and is treated as trusted: there is no
-        // previous stamp to compare against, and the recovery path has just re-read
-        // every open position from the database.
+        // A gap between cycles far outside the expected interval means the wall clock
+        // jumped (e.g. a host resuming from suspend). Clock-based exits are suspended for
+        // the cycle. The first cycle after start has no previous stamp and is trusted.
         var window = BotLiveness.StaleAfter(opts.EvalIntervalSeconds);
         var clockTrusted = evalGap is null
                         || (evalGap.Value >= TimeSpan.Zero && evalGap.Value <= window);
@@ -472,23 +355,12 @@ public sealed class TradingBotService(
                 "the exchange-side stops are unaffected.",
                 evalGap, window);
 
-        // ── 1. Circuit breakers ───────────────────────────────────────────────
-        // Daily loss limit, consecutive-loss streak and realised drawdown. Any
-        // breach stops the bot rather than letting a losing regime compound.
-        // Narrowed to this instrument and this execution mode on purpose.
-        //
-        // Unfiltered, the breakers read whatever is in the table: a paper session's
-        // simulated profits offset real losses so the daily limit never trips, a
-        // paper losing streak halts a live bot that has done nothing wrong, and
-        // results from a symbol the bot no longer trades decide whether it may keep
-        // trading the one it does. The breakers should judge the account they are
-        // protecting, and nothing else.
+        // ── Circuit breakers ──────────────────────────────────────────────────
+        // Judged on this symbol and execution mode only: paper profits must not offset
+        // real losses, and a paper losing streak must not halt a live bot.
         var mode         = opts.PaperMode ? "PAPER" : "LIVE";
         var todayPnl     = await repo.GetTodayPnlAsync(opts.Symbol, mode, ct);
 
-        // Fetched once and filtered twice: the circuit breakers want closed trades on
-        // this account, and the daily entry cap wants everything opened today on it.
-        // Two queries for one list of 500 rows would just be two queries.
         var accountTrades = (await repo.GetRecentTradesAsync(500, ct))
             .Where(t => string.Equals(t.Symbol, opts.Symbol, StringComparison.OrdinalIgnoreCase))
             .Where(t => string.Equals(t.Mode, mode, StringComparison.OrdinalIgnoreCase))
@@ -498,8 +370,7 @@ public sealed class TradingBotService(
             .Where(t => t.Status is "CLOSED" or "STOPPED")
             .ToList();
 
-        // Entries opened so far today, counted by UTC day to match how the daily loss
-        // limit and the feature tables are bucketed.
+        // By UTC day, matching the daily loss limit.
         var entriesToday = accountTrades
             .Count(t => t.OpenedAt.Date == DateTime.UtcNow.Date);
 
@@ -507,21 +378,8 @@ public sealed class TradingBotService(
             closedTrades, opts, todayPnl, opts.MaxConsecutiveLosses);
         if (breach is not null)
         {
-            // Persisted to bot_config, not only to memory.
-            //
-            // state.Stop() alone did not stop anything. It clears the in-process flag,
-            // and the very next loop iteration sees bot_config.enabled still TRUE with
-            // IsRunning now false — which is exactly the "operator pressed start"
-            // condition — so it called Start() again and carried on trading. The breaker
-            // halted the bot for one cycle and then logged "Stopping bot" every minute
-            // forever while doing nothing. The daily loss limit, the consecutive-loss
-            // streak and the max-drawdown breaker were all inoperative, and all three
-            // logged as though they had worked.
-            //
-            // A breaker a restart clears is not a breaker either, which is why this
-            // writes to the database rather than holding a flag: a loss limit has to
-            // survive a container restart and require a person to look before trading
-            // resumes.
+            // The halt must be written to bot_config: an in-memory stop alone is undone by
+            // the next poll (enabled is still true), and it must also survive a restart.
             log.LogError(
                 "[TradingBot] Circuit breaker {Code} tripped: {Message} Disabling the bot in " +
                 "bot_config — it will NOT restart on its own. Review the trades, then re-arm " +
@@ -534,8 +392,6 @@ public sealed class TradingBotService(
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // The write is what makes the halt stick. If it fails, say so loudly —
-                // the in-memory stop below will be undone by the next poll.
                 log.LogCritical(ex,
                     "[TradingBot] Circuit breaker {Code} tripped but bot_config could not be " +
                     "updated. The next poll will restart trading. Set enabled = false by hand.",
@@ -546,27 +402,10 @@ public sealed class TradingBotService(
             return;
         }
 
-        // ── 2. Reconcile anything the venue closed without us ──────────────────
-        // An exchange-side OCO can fire between cycles, or while the bot was down.
-        // Settling those rows first keeps the exit evaluation below from working on
-        // positions that no longer exist.
         var allOpen = await ReconcileVenueClosuresAsync(state.GetOpenTrades(), ct);
 
-        // ── Only manage positions in the instrument this cycle has a price for ──
-        //
-        // One price is fetched per cycle, for opts.Symbol. Applying it to a position
-        // in a different instrument is not an approximation, it is a different
-        // number entirely: a BTCUSDT entry at 77,382 measured against a SOL price of
-        // 92 reads as -99.9%, which trips a stop loss, a timeout close, or a
-        // breakeven exit on arithmetic that means nothing. It happened here — a
-        // paper BTC position left open when the symbol changed to SOL — and on a
-        // live account the same path would close a real position at a fabricated
-        // trigger, or record a fabricated loss large enough to trip the daily
-        // circuit breaker and halt a working bot.
-        //
-        // Positions in other instruments are left untouched and reported, because
-        // untouched is the safe state and silence is not: they still need an
-        // operator to close them.
+        // Only positions in the symbol we have a price for are managed. Applying this
+        // cycle's price to another instrument would fire exits on meaningless numbers.
         var openTrades = allOpen
             .Where(t => string.Equals(t.Symbol, opts.Symbol, StringComparison.OrdinalIgnoreCase))
             .ToList();
@@ -582,23 +421,10 @@ public sealed class TradingBotService(
                     .Where(t => !string.Equals(t.Symbol, opts.Symbol, StringComparison.OrdinalIgnoreCase))
                     .Select(t => $"id={t.Id} {t.Mode} {t.Side} {t.Symbol}")));
 
-        // Price comes from the venue orders are placed on — see PriceFeedResolver.
         var currentPrice = await strategy.GetCurrentPriceAsync(opts, ct);
 
-        // A failed price read used to be `if (currentPrice is null) return;` — no log,
-        // no verdict, nothing. The heartbeat is stamped by TouchEval above, so the
-        // loop went on reporting alive while this cycle did nothing at all.
-        //
-        // "Nothing at all" understates it. Exits are managed here too: the stop and
-        // target, breakeven, max-hold. Skipping the cycle skips those, so a persistent price
-        // failure leaves open positions with no bot-side exit management. The
-        // exchange-side OCO still holds — that is exactly why it is armed at the
-        // exchange and not kept in this process — but the operator had no way to know
-        // the bot had stopped managing anything.
-        //
-        // The price layer logs its own warning per venue. What was missing is the
-        // consequence at this level, and a named state in bot_config so it is visible
-        // in one query instead of a log search.
+        // No price skips the whole cycle, including exit management, so say so and record
+        // it against every strategy. The exchange-side OCO still protects open positions.
         if (currentPrice is null)
         {
             var openCount = openTrades.Count;
@@ -610,10 +436,6 @@ public sealed class TradingBotService(
                 "error.",
                 opts.Symbol, opts.Exchange, openCount);
 
-            // Written against EVERY active strategy, not once. A missing price skips the
-            // whole cycle, so no strategy evaluated — and leaving the others showing the
-            // verdict they happened to record before the outage is the stale-surface
-            // problem the verdict table exists to remove.
             foreach (var strat in opts.ActiveStrategies)
                 await SafeRecordAsync(
                     configRepo.RecordVerdictAsync(
@@ -628,11 +450,7 @@ public sealed class TradingBotService(
             return;
         }
 
-        // ── 3. Update peak price ────────────────────────────────────────────────
-        //
-        // Read by the dynamic widening, which pushes both barriers out as this grows, and
-        // since H25 by the ratchet, which closes the position on the way back from it.
-        // The breakeven stop that this line used to name was deleted on 2026-09-19.
+        // Peak price feeds the dynamic widening and the ratchet.
         foreach (var trade in openTrades)
         {
             var newPeak = trade.Side == "SHORT"
@@ -646,57 +464,11 @@ public sealed class TradingBotService(
             }
         }
 
-        // ── 4. Manage all open trades exits ────────────────────────────────────
-
-        // ── H26: a live high-volume position suspends every OTHER strategy ────
-        //
-        // The $20M waiver fires on a 15-minute bucket that traded at or above the
-        // news-print threshold. Measured over 63 such buckets against 2,966 ordinary
-        // ones, that is not a marginally busier bucket — it is a different market:
-        //
-        //     bucket >= $20M     median 15m range 1.590 %,  mean 1.967 %
-        //     bucket <  $20M     median 15m range 0.377 %,  mean 0.443 %
-        //
-        // 4.2x the volatility, on a sample big enough to believe. The operator's
-        // reading is that a rule which buys a 0.60% two-bar fall is reading noise in
-        // that state — it is built to catch a dip, not a knife — and that the rule
-        // which DID detect the state is the only one that should be acting in it.
-        //
-        // So while a high-volume position is open: every position belonging to another
-        // strategy is closed as HV_REGIME, and that strategy opens nothing until the
-        // high-volume position is gone. The holder itself and anything else from the
-        // same strategy are untouched, which keeps the ratio path free.
-        //
-        // WHAT THE EVIDENCE ACTUALLY SAYS, because the two halves are not equal:
-        //
-        //     CUT    4 positions over the whole history   +1.181 R
-        //     BLOCK  1 position                           -0.547 R   <- against it
-        //                                                 --------
-        //                                                 +0.634 R
-        //
-        // Cross-checked by cutting at every >=$20M BUCKET close rather than at a taken
-        // trade — a different population — and it agrees in sign and size: +0.557R over
-        // 4. Two independent definitions, same answer.
-        //
-        // But that is five positions in 62, and the BLOCK half has exactly one
-        // observation and it went the wrong way: trade 111 was a +0.547R winner this
-        // would have forfeited. It ships at the operator's explicit direction, with
-        // that recorded. No mechanism is claimed for the CUT half either — the obvious
-        // one, "the spike is favourable when it runs with the position", is refuted by
-        // trade 97, which was same-side and worse off cut.
-        //
-        // The broader check is kinder to the premise than to the rule: across all 30
-        // CANDLE_REVERSAL closes, mean R by the volume regime at entry runs -0.094
-        // (a >=$20M bucket in the hour before, n=3) / -0.075 ($10-20M, n=8) / -0.031
-        // (under $10M, n=19). Monotone in the predicted direction, and every band is
-        // negative, so this suspends a rule that loses everywhere rather than fixing one.
-        //
-        // Keyed on the STRATEGY THAT HOLDS the position, never on the name
-        // CANDLE_REVERSAL. The statement is "only the rule that detected this state may
-        // act in it", which stays correct if a third strategy is ever added.
-        //
-        // Set bot_config.suspend_on_high_volume = false to remove it, live, without a
-        // deploy. H26 carries the decision rule.
+        // ── Exits ─────────────────────────────────────────────────────────────
+        // While a news-print (high-volume) position is open, positions of every OTHER
+        // strategy are closed as HV_REGIME and those strategies open nothing until it
+        // closes. Keyed on the strategy holding the position, never on a strategy name.
+        // Disable live with bot_config.suspend_on_high_volume = false.
         var hvHolder = opts.SuspendOnHighVolume
             ? openTrades.FirstOrDefault(t => EntryPaths.IsWaiver(t.EntryPath))
             : null;
@@ -728,18 +500,8 @@ public sealed class TradingBotService(
                 decision = await strategy.EvaluateExitAsync(trade, currentPrice.Value, opts, clockTrusted, ct);
             }
 
-            // ── Where the dynamic widening has the barriers, onto the row ──────
-            //
-            // Written only when it CHANGES, so a position that is not moving costs no
-            // writes. The levels themselves are recomputed from the stored ones every
-            // cycle and are never read back from here — see sql/035 for why feeding them
-            // into their own input would push the barrier past +116% inside five minutes.
-            //
-            // This exists because the mechanism was invisible: recomputed and discarded,
-            // logged at Debug under an Information minimum, with target_price still
-            // showing the anchor. Trade 93 cleared its stored target and did not close,
-            // and there was nothing to look at that would have explained it.
-
+            // Persist where the dynamic widening has the barriers, for an operator to read.
+            // Written only on change and never read back as an input.
             if (decision.DynamicStopPrice   != trade.DynamicStopPrice ||
                 decision.DynamicTargetPrice != trade.DynamicTargetPrice)
             {
@@ -761,11 +523,8 @@ public sealed class TradingBotService(
                 {
                     var closed = await orderEngine.CloseTradeAsync(trade, currentPrice.Value, decision.Reason!, ct);
 
-                    // An exit that only partially filled returns the trade still
-                    // OPEN, holding what is left. Recording a close here would drop
-                    // the remainder from management while it is still a real
-                    // position, so the status decides, not the fact that the call
-                    // returned.
+                    // A partial fill returns the trade still OPEN with the remainder, so
+                    // the status decides, not the fact that the call returned.
                     if (closed.Status == "CLOSED" || closed.Status == "STOPPED")
                     {
                         state.RemoveOpenTrade(trade.Id);
@@ -774,10 +533,7 @@ public sealed class TradingBotService(
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    // A live exit can fail on a rejected order or an unreachable
-                    // exchange. The trade deliberately stays open in state so the
-                    // next cycle tries again — dropping it here would abandon a real
-                    // position with its stop loss no longer being evaluated.
+                    // The trade stays in state so the next cycle retries the exit.
                     log.LogError(ex,
                         "[TradingBot] Exit for trade {Id} failed ({Reason}). The position is still " +
                         "open and will be retried next cycle.", trade.Id, decision.Reason);
@@ -785,20 +541,9 @@ public sealed class TradingBotService(
             }
         }
 
-        // ── 5. Check for new entry ─────────────────────────────────────────────
-        //
-        // Exits above are always deterministic, and now so is the entry decision.
-        // The alternative branch here handed the whole decision to a tool-calling
-        // agent when bot_config.use_ai_agent was set; that flag was never true in
-        // production and the agent is gone. What survives is narrower on purpose:
-        // XVENUE_FLOW proposes, and the gate may only refuse.
+        // ── Entries ───────────────────────────────────────────────────────────
 
-        // ── Daily entry cap ───────────────────────────────────────────────────
-        //
-        // Checked once, outside the strategy loop, because the cap is on the account's
-        // trading for the day rather than on any one strategy's. Not a circuit
-        // breaker: hitting it is a normal end to a busy day and should stop entries,
-        // not stop the bot — open positions still need their exits evaluated.
+        // The daily cap stops entries, not the bot: open positions still need exits.
         if (opts.MaxEntriesPerDay > 0 && entriesToday >= opts.MaxEntriesPerDay)
         {
             log.LogInformation(
@@ -814,24 +559,8 @@ public sealed class TradingBotService(
             return;
         }
 
-        // ── Ceiling across every strategy ─────────────────────────────────────
-        //
-        // Checked here, once, before any strategy is asked. The three limits inside the
-        // loop below are all scoped by strategy name — positions per strategy, per side,
-        // and per entry path — which was a complete set while one strategy ran and
-        // stopped being one the moment a second was registered. Nothing bounded the SUM:
-        // two strategies at 2 each is 4, a third makes it 6, and the only thing that
-        // would have noticed is RiskEngine's exposure warning, which is a log line at
-        // startup rather than a limit.
-        //
-        // Counted from live state rather than the cycle's opening snapshot, for the same
-        // reason the per-strategy count is: the exit loop above may have closed several
-        // of those positions already, and each strategy below can add one.
-        //
-        // Slots are first come, first served and deliberately NOT reserved per strategy.
-        // A rule that signals several times a day will crowd out one that signals twice,
-        // which is a real consequence rather than an oversight — see H13, where it is
-        // the argument against enabling CANDLE_REVERSAL while four hypotheses are open.
+        // Ceiling across all strategies. Counted from live state, since the exit loop above
+        // may already have closed positions. Slots are first come, first served.
         if (opts.MaxOpenTotal > 0)
         {
             var openTotal = state.GetOpenTrades()
@@ -857,23 +586,8 @@ public sealed class TradingBotService(
 
         foreach (var strat in opts.ActiveStrategies)
         {
-            // Counted from live state at the moment of the decision, not from the
-            // `openTrades` snapshot taken at the top of the cycle.
-            //
-            // The snapshot is stale by the time execution reaches here: the exit loop
-            // above may have closed several of those positions, and each strategy's
-            // own entry below adds one. Reading the snapshot made the concurrency
-            // limit answer a question about the past — it counted positions that had
-            // already been closed this cycle, and on the other side it could not see
-            // a position opened by an earlier strategy in this same loop. Both
-            // directions are wrong, and the second one lets the limit be exceeded.
-            // ── H26, the BLOCK half ───────────────────────────────────────────
-            //
-            // Read from live state for the same reason as everything below it: the
-            // exit loop above may have just closed the high-volume position, and a
-            // block that outlives its own cause is worse than no block. The measured
-            // support for this half is one position and it went against — see the
-            // comment in the exit loop for the full table.
+            // All counts below read live state, not the cycle-start snapshot: the exit loop
+            // and earlier strategies in this loop may have changed it.
             if (opts.SuspendOnHighVolume)
             {
                 var hvLive = state.GetOpenTrades().FirstOrDefault(t =>
@@ -919,12 +633,8 @@ public sealed class TradingBotService(
                 {
                     var decision = await strategy.ShouldEnterAsync(strat, opts, stratTrades, currentPrice.Value, ct);
 
-                    // Persisted every cycle, pass or not. The strategy's own log is
-                    // throttled to a code change and then every 120th repeat, which is
-                    // right for a log and wrong for an operator: SOL fell 2.7% over
-                    // three hours and the newest line was 33 minutes stale, so the
-                    // actual state had to be rebuilt by hand from flow_bars_15m. A
-                    // failed write must not stop an entry, hence SafeRecordAsync.
+                    // Persisted every cycle so the current state is one query away; the
+                    // strategy's own log is throttled.
                     await SafeRecordAsync(
                         configRepo.RecordVerdictAsync(
                             strat, opts.Symbol,
@@ -940,35 +650,15 @@ public sealed class TradingBotService(
 
                     if (decision.Pass)
                     {
-                        // ── Record the signal before anyone judges it ──────────
-                        //
-                        // Written here, not after the gate answers, and not only when
-                        // an order is placed. A refused signal is the one this table
-                        // exists for: it is the only way to ever measure whether the
-                        // refusal was right, and until now its only trace was a
-                        // container log that every deploy destroys.
-                        //
-                        // Collapses onto one row per 15-minute bucket, because the
-                        // loop re-proposes the same evidence every 30 seconds until
-                        // the next bar closes — 298 proposals for 15 real signals in
-                        // the window this was built from.
+                        // Recorded before any limit is checked, so refused signals are
+                        // counted too. One row per 15-minute bucket.
                         var signalId = await SafeSignalAsync(
                             opts, strat, decision, currentPrice.Value);
 
-                        // ── One position per side ──────────────────────────────
-                        //
-                        // Checked here rather than with the concurrency limit above,
-                        // because the side is not known until the strategy has
-                        // decided — and checked BEFORE the gate, because a gate call
-                        // costs 25-42 seconds of inference and there is no point
-                        // spending it on an entry that cannot be placed.
-                        //
-                        // The signal is still recorded first. A signal the position
-                        // book refused is exactly the one worth counting: it is the
-                        // measurement of what the constraint costs, and leaving it
-                        // out would make the rule look free. Its row keeps
-                        // gate_decision NULL, so "never reached the gate" is one
-                        // predicate away.
+                        // The limits below are refusals, not entries, so none of them
+                        // stamps the cooldown.
+
+                        // One position per side.
                         var sameSide = stratTrades.Count(t =>
                             string.Equals(t.Side, decision.Side, StringComparison.OrdinalIgnoreCase));
 
@@ -987,38 +677,10 @@ public sealed class TradingBotService(
                                     $"already open (max {opts.MaxOpenPerSide}/side)", ct),
                                 "per-side refusal");
 
-                            // No cooldown stamp — nothing was opened, and pacing the
-                            // next attempt would extend a limit that is about
-                            // direction, not about frequency.
                             continue;
                         }
 
-                        // ── Do not dig: same side, straight after a loss on it ──
-                        //
-                        // The cooldown above paces a STRATEGY. This paces a DIRECTION,
-                        // and only after that direction has just lost. Different
-                        // question, and the existing caps could not ask it: on
-                        // 2026-10-08 the dip rule bought three times into a fall and
-                        // the flow rule shorted twice within half an hour of the
-                        // bottom, five losses for -$1.6507, every one of them legal.
-                        // Each entry cleared the 900s cooldown, the per-side cap was
-                        // free because the previous position had just been stopped
-                        // out, and no rule individually looked broken.
-                        //
-                        // Measured on 134 closed trades, blocking re-entry on a side
-                        // for 60 minutes after a loss on that side: 10 trades blocked,
-                        // NINE of them losers against a 54% base rate, -4.225R in
-                        // total, mean R on what survives improving from -0.0692 to
-                        // -0.0407.
-                        //
-                        // It is thin and it is registered as thin. The same test at 2h,
-                        // 4h and 8h all look better on the full sample and all collapse
-                        // in the second half; 60 minutes is the only window positive in
-                        // BOTH halves (+0.0433 and +0.0137). Dropping the three largest
-                        // blocked trades decays the gain to +0.0089 without reversing
-                        // it. A trend filter, which is the fix one would reach for
-                        // first, was measured on the same data and does not survive at
-                        // all — it reverses sign on LIVE trades.
+                        // Don't re-enter a side within SameSideLossBlockMinutes of a loss on it.
                         if (opts.SameSideLossBlockMinutes > 0)
                         {
                             var sinceLoss = closedTrades
@@ -1047,36 +709,14 @@ public sealed class TradingBotService(
                                         $"{opts.SameSideLossBlockMinutes} min)", ct),
                                     "same-side loss block refusal");
 
-                                // No cooldown stamp, same reasoning as the per-side cap:
-                                // nothing opened, and this limit is about direction after
-                                // a loss, not about how often the strategy may try.
                                 continue;
                             }
                         }
 
-                        // ── One position at a time from the high-volume waiver ──
-                        //
-                        // FlowRatio has two ways in and they are different trades, so
-                        // they get different position limits. This one caps the waiver
-                        // — the path that skips the ratio test on a large enough bucket
-                        // — at MaxOpenHighVolume concurrent positions.
-                        //
-                        // The two limits above do not cover it. Those bound the strategy
-                        // and each side, and the qualifying buckets CLUSTER: of the nine
-                        // above $40M in the sample, two pairs were fifteen minutes apart
-                        // and five of the nine fell on three days. Both sides of one
-                        // macro print can qualify, so "2 positions, 1 per side" happily
-                        // admits a LONG and a SHORT fifteen minutes apart on the same
-                        // event — the whole day's risk on one print, which is precisely
-                        // what a news-print rule is most likely to do.
-                        //
-                        // Counts rows that POSITIVELY say HIGH_VOLUME. entry_path is null
-                        // on every row written before 2026-09-11 and on any strategy that
-                        // does not set it, and null is read as unknown rather than as
-                        // this path, so an unmarked position can never silently consume
-                        // the slot. Checked before the gate for the same reason the
-                        // per-side limit is: a gate call costs 25-42 seconds and there is
-                        // no point spending it on an entry that cannot be placed.
+                        // At most MaxOpenHighVolume news-print positions at once: qualifying
+                        // buckets cluster, and both sides of one event can qualify. Only rows
+                        // that positively carry a waiver path count; a null entry_path is
+                        // unknown, not this path.
                         if (opts.MaxOpenHighVolume > 0
                             && EntryPaths.IsWaiver(decision.Flow?.EntryPath))
                         {
@@ -1098,49 +738,15 @@ public sealed class TradingBotService(
                                         $"(max {opts.MaxOpenHighVolume})", ct),
                                     "high-volume concurrency refusal");
 
-                                // No cooldown stamp: nothing was opened, and this limit is
-                                // about concentration in one event rather than about pace.
                                 continue;
                             }
                         }
 
-                        // ── After a target exit, the same side needs a NEW flow ──
-                        //
-                        // Operator rule, 2026-10-13. Once a waiver position has taken its
-                        // target, the waiver will not re-enter on the SAME side. It will
-                        // enter the opposite one — and only the opposite one — because on
-                        // this path the side IS the sign of the flow: the entry resolves
-                        // `live.Ofi > 0 ? LONG : SHORT`, so a signal arriving on the other
-                        // side is, by construction, the flow having turned over.
-                        //
-                        // Volume staying above the threshold is therefore not enough to
-                        // re-enter. It has to be volume pointing the OTHER way.
-                        //
-                        // The case it is built from: #203 shorted a $21.14M print at
-                        // 103.81 and took its target at 101.75; 0.76 seconds later #204
-                        // shorted the same flow again at 101.80, four cents off the
-                        // 101.63 low, and was stopped at 103.85. Measured at the instant
-                        // of each entry, the two signals are indistinguishable — $21.66M
-                        // at OFI −0.307 against $21.14M at OFI −0.251 — which is the
-                        // point: the signal cannot tell them apart, so the position book
-                        // has to. By 01:10 OFI had reached +0.369, and a LONG there would
-                        // have been the trade this rule leaves open.
-                        //
-                        // NOT MEASURED, and said plainly: exactly one waiver position in
-                        // the 22 closed ones has ever exited at target, so the sample for
-                        // this rule is #204 alone. It is a mechanism fix on n=1. What can
-                        // be said is what it costs — nothing, historically. It blocks one
-                        // trade, and that trade lost $0.6155.
-                        //
-                        // Keyed on the most recent waiver trade rather than on the most
-                        // recent waiver TP, which is what clears it: once an entry is
-                        // taken on the other side, that entry is the most recent one and
-                        // the lock is simply gone. HighVolumeTpLockMinutes exists only so
-                        // a side cannot stay locked forever if the opposite signal never
-                        // arrives — a safety valve, not a tuned number. 0 = never expires.
-                        // Set inside the block below and read at the OpenPositionAsync call,
-                        // so the entry is written with the path it actually took. False for
-                        // every non-waiver entry and for the first waiver trade of all.
+                        // News-print entries: on this path the side is the sign of the flow,
+                        // so an entry on the opposite side to the previous one is the flow
+                        // turning over (recorded as HighVolumeReversal). After a target exit,
+                        // the same side is locked until the flow turns; HighVolumeTpLockMinutes
+                        // only stops that lock lasting forever (0 = never expires).
                         var isWaiverReversal = false;
 
                         if (EntryPaths.IsWaiver(decision.Flow?.EntryPath))
@@ -1150,20 +756,7 @@ public sealed class TradingBotService(
                                 .OrderByDescending(t => t.OpenedAt)
                                 .FirstOrDefault();
 
-                            // ── Operator 2026-11-13: the reversal leg gets a longer leash ──
-                            //
-                            // Opposite side to the waiver trade before it, and on this path
-                            // the side IS the sign of the flow, so this is the flow having
-                            // turned over. The operator's reason: a move needs longer to
-                            // react to than it needed to start, so the leg that fades it
-                            // cannot be judged inside H31's hour.
-                            //
-                            // Deliberately NOT conditioned on the previous trade having
-                            // taken its target — the operator was asked and chose every
-                            // reversal, not just the post-TP ones, which is the commoner
-                            // case by far: only one waiver position in 22 has ever exited
-                            // at target. The target LOCK below still turns on tookTarget;
-                            // these are two different rules that happen to read the same row.
+                            // Every opposite-side entry counts as a reversal, not only post-TP ones.
                             isWaiverReversal = lastHv is not null
                                 && !string.Equals(lastHv.Side, decision.Side, StringComparison.OrdinalIgnoreCase);
 
@@ -1194,9 +787,6 @@ public sealed class TradingBotService(
                                         "waiver re-entry needs the flow to reverse", ct),
                                     "high-volume target-lock refusal");
 
-                                // No cooldown stamp, same reasoning as the caps above:
-                                // nothing opened, and this is about which way the flow
-                                // points, not about how often a strategy may try.
                                 continue;
                             }
                         }
@@ -1207,20 +797,12 @@ public sealed class TradingBotService(
 
                         try
                         {
+                            // Geometry goes into the engine because the exchange-side OCO is
+                            // armed inside it. The entry path is written on the INSERT so the
+                            // row never exists without it.
                             var trade = await orderEngine.OpenPositionAsync(
                                 opts.Symbol, strat, decision.Side, currentPrice.Value, opts.CapitalUsd, opts.PositionPctOfCapital, ct,
-                                // Passed into the engine, not attached afterwards: the
-                                // exchange-side OCO is armed inside OpenPositionAsync
-                                // and it is the stop that survives this process dying.
                                 decision.Geometry,
-                                // Same reasoning, for the same reason: the engine writes
-                                // it on the INSERT, so there is no window where the row
-                                // exists without it. A follow-up UPDATE would leave a gap
-                                // in which a crash frees the slot the limit above holds.
-                                //
-                                // The reversal leg is recorded as its own path rather than
-                                // a flag, so the hold leash reads it back off the row and
-                                // "how did the reversal leg do?" stays a SQL question.
                                 isWaiverReversal
                                     ? EntryPaths.HighVolumeReversal
                                     : decision.Flow?.EntryPath);
@@ -1228,60 +810,31 @@ public sealed class TradingBotService(
                             state.AddOpenTrade(trade);
                             state.SetLastEntryAt(strat, DateTime.UtcNow);
 
-                            // Links the signal to the position it became. Only
-                            // approved signals get one, which is what makes "approved
-                            // but never placed" — a sizing refusal, a venue rejection
-                            // — a visible state of its own rather than something that
-                            // reads like a gate refusal.
                             if (signalId is { } takenId)
                                 await SafeRecordAsync(
                                     signals.AttachTradeAsync(takenId, trade.Id, ct),
                                     "signal to trade link");
 
-                            // Recorded so an operator can see what sizing actually
-                            // produced, not only what it asked for. The venue's lot
-                            // grid is applied inside the order engine, so this is the
-                            // only place the surviving number is known.
+                            // What sizing produced after the venue's lot grid.
                             await SafeRecordAsync(
                                 configRepo.RecordSizingNoteAsync(
                                     $"{trade.Quantity} {opts.Symbol} @ ${trade.EntryPrice} " +
                                     $"= ${trade.NotionalUsd:F2} ({strat} {decision.Side})", ct),
                                 "sizing note");
 
-                            // Why this trade exists, stored next to the trade. Exit
-                            // reasons were always recorded and entry reasons never
-                            // were, which made a losing run describable but not
-                            // explainable — the score lived in a container log that
-                            // does not survive the container.
                             await SafeRecordAsync(
                                 repo.RecordEntryEvidenceAsync(
                                     trade.Id, decision.Composite,
                                     decision.Rationale, ct),
                                 "entry evidence");
 
-                            // ── Exit levels, onto the row ──────────────────────
-                            //
-                            // Not wrapped in SafeRecordAsync, unlike the two writes
-                            // above. Those exist to make behaviour visible and losing
-                            // them costs an explanation; this one is what the exit
-                            // evaluation reads, and losing it means the position falls
-                            // back to the configured percentages — a different, usually
-                            // tighter stop than the entry was sized against.
-                            //
-                            // So it is recorded, and a failure is escalated rather than
-                            // swallowed. The position is already open either way, which
-                            // is why this cannot throw past here: the trade must stay in
-                            // state and keep being managed. What it must not do is stay
-                            // quiet.
+                            // The exit levels are what exit evaluation reads, so a failed
+                            // write is escalated rather than swallowed. The position is open
+                            // either way and must stay managed.
                             if (decision.Geometry is { } signalGeometry)
                             {
-                                // Re-anchored onto the price that actually filled, not
-                                // the one the signal was scored at. With a resting
-                                // maker entry those differ by minutes and a few basis
-                                // points, and against a stop that may only be 40 bps
-                                // wide a 5 bps drift moves the risk on the trade by
-                                // over a tenth. The distances are the decision; the
-                                // prices are that decision applied to the real fill.
+                                // Re-anchored onto the actual fill price: the distances are
+                                // the decision, the prices follow the real fill.
                                 var geometry = signalGeometry.RebaseTo(trade.EntryPrice, decision.Side);
 
                                 try
@@ -1307,17 +860,9 @@ public sealed class TradingBotService(
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException)
                         {
-                            // A refused entry is a normal outcome live: a SHORT signal
-                            // on a spot account, insufficient balance, an order below
-                            // the exchange minimum. Caught per strategy so one refusal
-                            // does not skip the remaining strategies, and the cooldown
-                            // is deliberately not stamped — nothing was opened.
-                            // A maker entry that rested its window and never filled is the
-                            // advertised cost of the entry style, and logging it at Error
-                            // put three non-faults in the error channel over 48h with
-                            // nothing to separate them from a real one. Everything else
-                            // here — a rejected order, an unreachable exchange, a
-                            // post-only the exchange killed for crossing — stays Error.
+                            // A refused entry is normal live. Caught per strategy so the others
+                            // still run; no cooldown stamp since nothing opened. An unfilled
+                            // maker entry is expected, so it is a warning, not an error.
                             if (ex is MakerEntryNotFilledException)
                                 log.LogWarning(
                                     "[TradingBot] Entry for {Strat} ({Side}) did not fill: {Message}",
@@ -1327,11 +872,6 @@ public sealed class TradingBotService(
                                     "[TradingBot] Entry for {Strat} ({Side}) was not placed: {Message}",
                                     strat, decision.Side, ex.Message);
 
-                            // Normal does not mean invisible. Logging alone left a bot
-                            // that had refused every entry for hours looking identical
-                            // to one waiting for a signal — RUNNING, healthy, silent.
-                            // Persisting it puts the reason where the operator is
-                            // already looking.
                             await SafeRecordAsync(
                                 configRepo.RecordEntryRefusalAsync(
                                     $"{strat} {decision.Side}: {ex.Message}", ct),
@@ -1344,12 +884,9 @@ public sealed class TradingBotService(
     }
 
     /// <summary>
-    /// Await a bookkeeping write, swallowing its failure.
-    ///
-    /// These writes exist to make the bot's behaviour visible; none of them is worth
-    /// stopping trading over. The refusal case matters most: it runs inside a catch
-    /// block, so an exception escaping here would replace the real reason an entry
-    /// was refused with a database error and lose the thing being reported.
+    /// Awaits a bookkeeping write and swallows its failure. These writes make behaviour
+    /// visible and are never worth stopping trading over — and inside a catch block an
+    /// escaping exception would replace the real refusal reason.
     /// </summary>
     private async Task SafeRecordAsync(Task write, string what)
     {
@@ -1364,15 +901,8 @@ public sealed class TradingBotService(
     }
 
     /// <summary>
-    /// Record an actionable signal, returning the row id, or null if it could not be
-    /// written.
-    ///
-    /// Separate from <see cref="SafeRecordAsync"/> because this one has a value to
-    /// return and the callers downstream need to know whether there is a row to stamp
-    /// a verdict onto. Failure is not an error path: a signal that could not be
-    /// recorded costs a row of research data, and nothing about the trade changes.
-    /// The alternative — letting a research write refuse an entry — would put the
-    /// least important thing in this method in charge of the most important one.
+    /// Records an actionable signal and returns its row id, or null if it could not be
+    /// written. A research write must never refuse an entry.
     /// </summary>
     private async Task<long?> SafeSignalAsync(
         BotOptions opts, string strategyName, EntryDecision decision, decimal price)
@@ -1388,10 +918,8 @@ public sealed class TradingBotService(
                 Symbol:      opts.Symbol,
                 Side:        decision.Side,
                 Strategy:    strategyName,
-                // The bucket, not the timestamp, is the identity of a decision: the
-                // evidence cannot change until the next bar closes. Same grid the
-                // gate's decline cache uses, from the same helper, so the two cannot
-                // disagree about what "already decided" means.
+                // The bucket is the identity of a decision: the evidence cannot change
+                // until the next bar closes.
                 BucketStart: SignalOutcomeRepository.BucketOf(now),
                 SignalAt:    now,
                 Flow:        flow,

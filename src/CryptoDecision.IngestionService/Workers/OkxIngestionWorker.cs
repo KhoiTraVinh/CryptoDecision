@@ -35,9 +35,6 @@ public sealed class OkxKafkaBatchPublisherWorker(
 {
     protected override string ExchangeName => "OKX";
 
-    // Two named arms used to sit above this and each produced the identical string the
-    // fallback produces. The service only ever subscribes to what MarketSubscription:Pairs
-    // names, so neither was reachable either.
     protected override string GetTopic(string symbol) =>
         $"okx.trade.{symbol.ToLowerInvariant()}";
 }

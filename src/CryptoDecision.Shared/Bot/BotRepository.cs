@@ -3,19 +3,12 @@ using NpgsqlTypes;
 
 namespace CryptoDecision.Shared.Bot;
 
-/// <summary>Persists paper/real trades to the bot_trades table.</summary>
+/// <summary>Persists one account's paper and live trades to bot_trades.</summary>
 public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount account)
 {
     /// <summary>
-    /// Attach the strategy's reasoning to a trade that has just been opened.
-    ///
-    /// Written as a second statement rather than threaded through
-    /// IOrderEngine.OpenPositionAsync, because the reasoning belongs to the strategy
-    /// and the engine's job is to place orders — adding it to that signature would
-    /// have touched three implementations to carry a value none of them use.
-    ///
-    /// Entries happen a few times an hour, so one extra UPDATE costs nothing, and
-    /// failing it must never cost a position: the caller swallows the error.
+    /// Attaches the strategy's reasoning to a just-opened trade. The caller swallows a
+    /// failure: this write must never cost a position.
     /// </summary>
     public async Task RecordEntryEvidenceAsync(
         long tradeId, decimal? composite, string? rationale,
@@ -40,21 +33,9 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
     }
 
     /// <summary>
-    /// Attach the exit geometry to a freshly opened trade.
-    ///
-    /// A second statement rather than parameters on IOrderEngine.OpenPositionAsync,
-    /// for the reason <see cref="RecordEntryEvidenceAsync"/> already gives: these are
-    /// facts the strategy owns, and threading them through the engine would touch
-    /// three implementations to carry values none of them use.
-    ///
-    /// It no longer writes a gate verdict — the gate went with H30, and the sentence
-    /// saying it did outlived the statement by a week.
-    ///
-    /// Unlike the evidence write, this one is <em>not</em> safe to swallow. The stop
-    /// price is what the exit evaluation reads; a position whose geometry failed to
-    /// persist falls back to the configured percentages, which for a volatility-scaled
-    /// stop is a different — and possibly much tighter — level than the one the entry
-    /// was sized against. The caller has to know.
+    /// Attaches the exit geometry to a just-opened trade. Throws unless exactly one row
+    /// changed: exit evaluation reads these levels, and without them the position falls back
+    /// to the configured percentages, so the caller must know.
     /// </summary>
     public async Task RecordEntryGeometryAsync(
         long tradeId,
@@ -86,8 +67,6 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
                 $"but {rows} were updated. The position is open without the stop level the " +
                 "entry was sized against.");
     }
-
-    // ── Insert a new trade ────────────────────────────────────────────────────
 
     public async Task<long> InsertTradeAsync(BotTrade t, CancellationToken ct = default)
     {
@@ -124,16 +103,12 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
             t.Leverage.HasValue ? t.Leverage.Value : (object)DBNull.Value);
         cmd.Parameters.AddWithValue("marginMode", t.MarginMode ?? (object)DBNull.Value);
 
-        // Written on the INSERT rather than by a follow-up UPDATE. A second statement
-        // would leave a window where the row exists with entry_path NULL, and NULL is
-        // read as "not high-volume" by the concurrency limit — so a crash in that window
-        // would quietly free the slot the limit exists to hold.
+        // On the INSERT, not a follow-up UPDATE: a row briefly carrying a NULL entry_path
+        // would not count toward the path-limited slot.
         cmd.Parameters.AddWithValue("entryPath", t.EntryPath ?? (object)DBNull.Value);
 
         return (long)(await cmd.ExecuteScalarAsync(ct))!;
     }
-
-    // ── Close trade (update exit info) ────────────────────────────────────────
 
     public async Task CloseTradeAsync(BotTrade t, CancellationToken ct = default)
     {
@@ -170,16 +145,9 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    // ── Protective order handle ───────────────────────────────────────────────
-
     /// <summary>
-    /// Record the exchange-side OCO order guarding an open position.
-    ///
-    /// Written as its own statement immediately after the OCO is accepted, rather
-    /// than as part of the insert, because the order cannot be placed until the
-    /// entry has filled and the trade already has an id. The window between the
-    /// two is the one place a protective order can exist without the database
-    /// knowing about it, which is why the caller logs loudly if this fails.
+    /// Records the exchange-side OCO guarding an open position. Can only happen after the
+    /// entry fills, so the caller logs loudly if this fails.
     /// </summary>
     public async Task UpdateExitAlgoIdAsync(long tradeId, string? algoId, CancellationToken ct = default)
     {
@@ -192,12 +160,8 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
     }
 
     /// <summary>
-    /// Shrink a still-open trade to what it actually holds, after an exit filled
-    /// only part of it, and carry the fee already paid.
-    ///
-    /// The row deliberately stays OPEN. Closing it on a partial fill would abandon
-    /// the remainder — still a leveraged position, its protective order cancelled by
-    /// the exit attempt, and nothing left referring to it.
+    /// Shrinks a still-open trade to what it holds after a partial exit, carrying the fee
+    /// paid. The row stays OPEN so the remainder keeps being managed.
     /// </summary>
     public async Task UpdateOpenQuantityAsync(
         long tradeId, decimal quantity, decimal feeUsd, CancellationToken ct = default)
@@ -216,35 +180,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    // ── Open positions ────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Every position still marked OPEN, oldest first.
-    ///
-    /// This is what lets a restarted worker take responsibility for positions it
-    /// did not open. It deliberately does not reuse GetRecentTradesAsync with a
-    /// limit: an open position can be arbitrarily older than the most recent N
-    /// trades, and a live position missed by a limit clause is a real holding with
-    /// nothing evaluating its stop loss.
-    /// </summary>
-    /// <summary>
-    /// The one column list every <see cref="BotTrade"/> query selects.
-    ///
-    /// It used to be written out twice, in two separate string literals, under a
-    /// comment claiming they "stay in step or neither compiles". Nothing checked
-    /// that — they were two literals kept identical by hand, feeding a mapper that
-    /// read by POSITION. Inserting a column anywhere but the end of one of them
-    /// would have silently shifted every read after it, and the shift lands on
-    /// whatever happens to have a compatible type. Now there is genuinely one list,
-    /// and <see cref="MapRow"/> reads by name, so neither hazard exists.
-    ///
-    /// gate_verdict and gate_reason are gone from here. H30 deleted the entry gate
-    /// on 2026-09-29; the follow-up removed FindSimilarAsync and SimilarCase but
-    /// missed these two, which were still fetched on every open-trade read and
-    /// mapped onto properties nothing ever looked at. The COLUMNS stay in the table
-    /// — 92 historical rows carry verdicts that recorded decisions refer to, and
-    /// dropping them would destroy that evidence to save two fetched strings.
-    /// </summary>
+    /// <summary>The one column list every <see cref="BotTrade"/> query selects.</summary>
     private const string TradeColumns = """
         id, symbol, side, strategy, entry_price, exit_price, quantity, notional_usd,
         pnl_usd, pnl_pct, status, opened_at, closed_at, close_reason, peak_price,
@@ -253,6 +189,10 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         entry_path
         """;
 
+    /// <summary>
+    /// Every position still OPEN, oldest first, with no row limit: an open position can be
+    /// older than any recent-N window, and a missed one would have nothing managing it.
+    /// </summary>
     public async Task<IReadOnlyList<BotTrade>> GetOpenTradesAsync(CancellationToken ct = default)
     {
         const string sql = $"""
@@ -274,8 +214,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         return result;
     }
 
-    // ── Update peak price (the breakeven stop reads it) ───────────────────────
-
+    /// <summary>Stores the trade's best price since entry (read by the widening and the ratchet).</summary>
     public async Task UpdatePeakPriceAsync(long tradeId, decimal peakPrice, CancellationToken ct = default)
     {
         const string sql = "UPDATE bot_trades SET peak_price = @peak WHERE id = @id";
@@ -287,16 +226,9 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
     }
 
     /// <summary>
-    /// Record where the dynamic widening currently has the barriers.
-    ///
-    /// Write-only by design. Nothing reads these back — the widening is recomputed each
-    /// cycle from <c>stop_price</c> / <c>target_price</c>, and feeding a scaled value into
-    /// the column that arithmetic reads would compound it every 30 seconds. See sql/035.
-    ///
-    /// Null clears them, which is the correct state when the feature is off or the trade
-    /// has no favourable excursion: "not applicable" rather than "unchanged".
+    /// Records where the dynamic widening currently has the barriers. Write-only: feeding
+    /// these back into the widening would compound it every cycle. Null means not applicable.
     /// </summary>
-
     public async Task UpdateDynamicLevelsAsync(
         long tradeId, decimal? stopPrice, decimal? targetPrice, CancellationToken ct = default)
     {
@@ -313,8 +245,6 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         cmd.Parameters.AddWithValue("id",     tradeId);
         await cmd.ExecuteNonQueryAsync(ct);
     }
-
-    // ── Query recent trades ───────────────────────────────────────────────────
 
     public async Task<IReadOnlyList<BotTrade>> GetRecentTradesAsync(
         int limit = 50, CancellationToken ct = default)
@@ -339,18 +269,9 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         return result;
     }
 
-    // ── Daily P&L for loss limit check ────────────────────────────────────────
-
     /// <summary>
-    /// Today's realised P&amp;L, optionally narrowed to one instrument and one
-    /// execution mode.
-    ///
-    /// The narrowing matters because this number is what the daily-loss circuit
-    /// breaker acts on. Summed across modes, a run of simulated profits offsets real
-    /// losses and the limit never trips; summed across symbols, results from an
-    /// instrument the bot is no longer trading decide whether it may keep trading
-    /// the one it is. Both arguments default to null so existing display callers,
-    /// which do want the whole picture, are unaffected.
+    /// Today's realised P&amp;L for this account, optionally narrowed to one instrument and
+    /// mode. The daily-loss breaker passes both, so paper results never offset real losses.
     /// </summary>
     public async Task<decimal> GetTodayPnlAsync(
         string? symbol = null, string? mode = null, CancellationToken ct = default)
@@ -373,21 +294,9 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         return (decimal)(await cmd.ExecuteScalarAsync(ct))!;
     }
 
-
-
-    // ── Mapper ────────────────────────────────────────────────────────────────
-
     /// <summary>
-    /// Read a row by COLUMN NAME, not by position.
-    ///
-    /// The positional version broke silently by construction: a column inserted
-    /// anywhere but the end of <see cref="TradeColumns"/> shifts every read after
-    /// it, and the shift only throws if the types happen to disagree. A decimal
-    /// landing in a decimal is a wrong number with no error — exactly the failure
-    /// shape this bot keeps producing.
-    ///
-    /// GetOrdinal is resolved per field per row, which at a few hundred rows a day
-    /// is not worth caching to get back.
+    /// Reads a row by column name, not position, so adding a column can never silently shift
+    /// values into the wrong fields.
     /// </summary>
     private static BotTrade MapRow(NpgsqlDataReader r)
     {

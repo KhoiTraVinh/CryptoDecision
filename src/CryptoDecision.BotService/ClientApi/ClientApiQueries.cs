@@ -8,18 +8,12 @@ public sealed record TodayTally(int OpenPositions, decimal PnlTodayUsd, int Trad
 /// <summary>Whether the loop is running, and when it last looked.</summary>
 public sealed record BotState(bool Enabled, bool PaperMode, DateTime? LastEvalAt);
 
-/// <summary>
-/// The read-only queries behind /api/status. Separate from <see cref="ClientLinkStore"/>
-/// because nothing here touches a credential, so it can be read, changed and reasoned
-/// about without the care that file needs.
-/// </summary>
+/// <summary>Read-only queries behind /api/status. Touches no credentials.</summary>
 public sealed class ClientApiQueries(NpgsqlDataSource db)
 {
     /// <summary>
-    /// Read straight from <c>bot_config</c> rather than through BotConfigRepository,
-    /// which does not select <c>last_eval_at</c> — and that column is the one the app
-    /// needs: a stopped loop and a crashed one both report enabled = true, and only the
-    /// timestamp separates them.
+    /// Read directly because BotConfigRepository does not select <c>last_eval_at</c> — the
+    /// only thing that tells a stopped loop from a crashed one (both report enabled).
     /// </summary>
     public async Task<BotState?> GetBotStateAsync(int accountId, CancellationToken ct)
     {
@@ -38,19 +32,10 @@ public sealed class ClientApiQueries(NpgsqlDataSource db)
             r.IsDBNull(2) ? null : r.GetDateTime(2));
     }
 
-    /// <summary>
-    /// Counted from <c>bot_trades</c>, which is the bot's own book.
-    ///
-    /// Scoped to the account behind the caller's bearer token. It used to be every row
-    /// in the table, which was the same thing only because one account existed; with a
-    /// customer linked, an unscoped count would show them the operator's positions and
-    /// the operator's P&amp;L.
-    /// </summary>
+    /// <summary>Today's counts from bot_trades, scoped to one account.</summary>
     public async Task<TodayTally> GetTodayAsync(int accountId, CancellationToken ct)
     {
-        // Day boundary in UTC, matching every other date bucket in this schema. A
-        // customer in Australia sees their "today" roll over mid-morning; a local
-        // boundary is a real improvement and a real decision, not a tweak to slip in.
+        // UTC day boundary, matching every other date bucket in the schema.
         const string sql = """
             SELECT
                 (SELECT count(*) FROM bot_trades
@@ -73,12 +58,8 @@ public sealed class ClientApiQueries(NpgsqlDataSource db)
     }
 
     /// <summary>
-    /// Why nothing is happening, in the strategies' own words.
-    ///
-    /// This is the question the customer actually has when the bot sits quiet for days,
-    /// and the bot already writes the answer to strategy_verdicts every cycle. Passing
-    /// it straight through beats inventing a second, vaguer explanation that can drift
-    /// away from what the bot is really doing.
+    /// Why nothing is happening, in the strategies' own words from strategy_verdicts (market
+    /// state, shared by all accounts).
     /// </summary>
     public async Task<string?> GetWaitingNoteAsync(CancellationToken ct)
     {
@@ -98,9 +79,7 @@ public sealed class ClientApiQueries(NpgsqlDataSource db)
             var detail = r.IsDBNull(1) ? null : r.GetString(1);
             if (string.IsNullOrWhiteSpace(detail)) continue;
 
-            // The stored detail is written for an operator and runs to several hundred
-            // characters of measurement history. The phone gets the first sentence,
-            // which is the part that says what is being waited for.
+            // The phone gets only the first sentence: what is being waited for.
             var stop = detail.IndexOf(". ", StringComparison.Ordinal);
             var head = stop > 0 ? detail[..(stop + 1)] : detail;
             parts.Add($"{r.GetString(0)}: {head.Trim()}");

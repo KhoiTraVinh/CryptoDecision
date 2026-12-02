@@ -1,9 +1,8 @@
 namespace CryptoDecision.BotService.Exchanges;
 
 /// <summary>
-/// What an order actually did, once the exchange has settled it. Every figure
-/// here is read back from OKX rather than assumed from the request — a market
-/// order's price and its fee are both unknown until it fills.
+/// What an order actually did once the exchange settled it. Every figure is read back from
+/// OKX rather than assumed from the request.
 /// </summary>
 /// <param name="FilledContracts">Contracts filled. Multiply by ctVal for base units.</param>
 /// <param name="FeeAbs">Fee charged, unsigned. Quote currency (USDT) on a linear perp.</param>
@@ -19,18 +18,10 @@ public sealed record OkxFill(
 /// <summary>
 /// Order placement and account reads against OKX USDT-margined perpetual swaps.
 ///
-/// Three things differ from spot in ways that reach the money, and every method
-/// here is shaped by them:
-///
-///  - <b>Sizes are contracts, not coins.</b> One BTC-USDT-SWAP contract is 0.01
-///    BTC. Sending a base quantity where OKX expects contracts is off by a factor
-///    of a hundred, in the direction of a position a hundred times too large.
-///  - <b>Closing is reduceOnly, not selling.</b> There is no coin balance to sell;
-///    a plain opposite-side order would open a position the other way instead of
-///    closing this one. reduceOnly is what makes an exit an exit.
-///  - <b>posSide depends on account configuration.</b> Hedge mode requires it,
-///    net mode rejects it. It is read once from the account rather than assumed,
-///    because guessing wrong has every order refused.
+///  - <b>Sizes are contracts, not coins</b> (e.g. 0.01 BTC per BTC-USDT-SWAP contract).
+///  - <b>Closing is reduceOnly</b>: a plain opposite order would open a position the other way.
+///  - <b>posSide depends on the account</b>: hedge mode requires it, net mode rejects it, so
+///    it is read from the account config rather than assumed.
 /// </summary>
 public sealed class OkxTradingClient(
     OkxSignedClient client,
@@ -42,10 +33,8 @@ public sealed class OkxTradingClient(
     private readonly HashSet<string> _leverageSet = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Null until the account config has been read; then whether this key may place
-    /// orders. Exposed so the engine's synchronous refusal check can consult it
-    /// without an API call, which is what lets the bot refuse to start on a
-    /// read-only key rather than discovering it one signal at a time.
+    /// Null until the account config has been read; then whether this key may place orders.
+    /// Lets the engine's synchronous refusal check consult it without an API call.
     /// </summary>
     public bool? CanTrade => _accountConfig?.CanTrade;
 
@@ -64,10 +53,7 @@ public sealed class OkxTradingClient(
         return detail?.Available ?? 0m;
     }
 
-    /// <summary>
-    /// Account trading configuration, fetched once. Read for posMode, which decides
-    /// whether orders must name a position side.
-    /// </summary>
+    /// <summary>Account trading configuration, fetched once. Read for posMode and permissions.</summary>
     public async Task<OkxAccountConfig> GetAccountConfigAsync(CancellationToken ct)
     {
         if (_accountConfig is not null) return _accountConfig;
@@ -97,12 +83,8 @@ public sealed class OkxTradingClient(
     }
 
     /// <summary>
-    /// Set leverage for an instrument, once per process.
-    ///
-    /// OKX keeps leverage as instrument state, not an order parameter, so it
-    /// persists between sessions and from whatever was set last — possibly by hand,
-    /// possibly much higher. Setting it explicitly before the first order is what
-    /// makes the configured value the one actually in force.
+    /// Sets leverage for an instrument, once per process. OKX keeps leverage as instrument
+    /// state that persists from whatever was set last, so it must be set explicitly.
     /// </summary>
     public async Task EnsureLeverageAsync(string instId, CancellationToken ct)
     {
@@ -111,14 +93,9 @@ public sealed class OkxTradingClient(
 
         var config = await GetAccountConfigAsync(ct);
 
-        // Isolated margin in hedge mode keeps leverage per position side, so the
-        // request is rejected outright without posSide — verified against the live
-        // account: HTTP 400 without it, code 0 with it. Both sides are set, because
-        // the strategy trades both and discovering the gap at the first SHORT signal
-        // means losing that signal.
-        //
-        // Cross margin and net mode keep one leverage per instrument, and reject
-        // posSide, so the field has to be absent rather than empty there.
+        // Isolated margin in hedge mode keeps leverage per side and rejects the request
+        // without posSide, so both sides are set. Cross margin and net mode reject posSide,
+        // so it must be absent there.
         var needsPositionSide = config.IsHedgeMode
             && string.Equals(opts.MarginMode, "isolated", StringComparison.OrdinalIgnoreCase);
 
@@ -147,19 +124,10 @@ public sealed class OkxTradingClient(
             needsPositionSide ? " (long and short)" : "");
     }
 
-    /// <summary>
-    /// The open position on an instrument, or null when flat.
-    ///
-    /// For futures this — not a coin balance — is the answer to "do I still hold
-    /// this". A position closed by an exchange-side stop leaves no trace in any
-    /// balance the bot would otherwise check.
-    /// </summary>
+    /// <summary>The open position on one side of an instrument, or null when flat.</summary>
     /// <param name="positionSide">
-    /// "long" or "short". Required, not optional: in hedge mode both sides exist on
-    /// the same instrument at once, so "the position on SOL-USDT-SWAP" is not a
-    /// question with one answer. Taking the first non-flat row meant closing a long
-    /// could size itself from the short's contract count, or find the short and
-    /// conclude the long was still open.
+    /// "long" or "short". Required: in hedge mode both sides can be open on the same
+    /// instrument at once.
     /// </param>
     public async Task<OkxPosition?> GetPositionAsync(
         string instId, string positionSide, CancellationToken ct)
@@ -169,8 +137,7 @@ public sealed class OkxTradingClient(
 
         var config = await GetAccountConfigAsync(ct);
 
-        // Net mode reports a single row with posSide "net" and a signed size, so the
-        // side is carried by the sign rather than the field.
+        // Net mode reports one row with a signed size; the sign carries the side.
         if (!config.IsHedgeMode)
         {
             var net = positions.FirstOrDefault(p => !p.IsFlat);
@@ -185,15 +152,8 @@ public sealed class OkxTradingClient(
     }
 
     /// <summary>
-    /// Realised P&amp;L of the most recent closed position on an instrument, as the
-    /// exchange computed it, or null when it has no record.
-    ///
-    /// This exists because a position can leave without the bot placing the order
-    /// that removed it — a liquidation, or a manual close. Settling that row from a
-    /// reference price invents a number, and the invented one is always smaller than
-    /// a liquidation's real loss, which is the direction that matters: the daily-loss
-    /// circuit breaker sums these values, so understating them keeps a bot trading
-    /// through exactly the run of losses the breaker exists to stop.
+    /// The most recent closed position on an instrument as the exchange recorded it, or null.
+    /// Used when a position left without the bot placing the order (liquidation, manual close).
     /// </summary>
     public async Task<OkxPositionHistory?> GetLastClosedPositionAsync(
         string instId, string positionSide, CancellationToken ct)
@@ -212,8 +172,8 @@ public sealed class OkxTradingClient(
     // ── Order placement ───────────────────────────────────────────────────────
 
     /// <summary>
-    /// Place a market order on a perpetual swap, sized in contracts, and return its
-    /// exchange order id. Placement only — the fill is read back separately.
+    /// Places a market order sized in contracts and returns its order id. The fill is read
+    /// back separately.
     /// </summary>
     /// <param name="side">"buy" or "sell" — the direction of the order, not of the position.</param>
     /// <param name="positionSide">"long"/"short" in hedge mode; null in net mode.</param>
@@ -222,14 +182,11 @@ public sealed class OkxTradingClient(
         string instId, string side, string? positionSide, decimal contracts, bool reduceOnly,
         CancellationToken ct)
     {
-        // clOrdId is OKX-constrained to alphanumerics, 1-32 characters. A hex GUID
-        // fits, and giving the order an id of ours is what makes a timed-out
-        // placement recoverable: the order can be looked up by client id instead of
-        // being re-sent blind.
+        // A client id of ours (alphanumeric, max 32) lets a timed-out placement be looked up
+        // instead of re-sent blind.
         var clientOrderId = "cd" + Guid.NewGuid().ToString("N")[..24];
 
-        // Built as a dictionary because posSide must be absent in net mode, not
-        // present-and-null — OKX rejects the field outright when posMode is net.
+        // A dictionary because posSide must be absent in net mode, not null.
         var payload = new Dictionary<string, object>
         {
             ["instId"]  = instId,
@@ -269,13 +226,8 @@ public sealed class OkxTradingClient(
     }
 
     /// <summary>
-    /// Outcome of trying to rest a post-only order on the book.
-    ///
-    /// A result rather than an exception, because the interesting failure is an
-    /// ordinary one: a post-only order that would cross the spread is refused by the
-    /// exchange by design, and that means "the book moved, try again next cycle" — not
-    /// "something is broken". Throwing here would turn the normal case into an error
-    /// log and bury the placements that genuinely failed.
+    /// Outcome of trying to rest a post-only order. A result, not an exception: a post-only
+    /// order that would cross is refused by design, which just means "try again next cycle".
     /// </summary>
     public sealed record PostOnlyPlacement(
         bool Placed, string? OrdId, string? RejectCode, string? RejectMessage)
@@ -286,23 +238,9 @@ public sealed class OkxTradingClient(
     }
 
     /// <summary>
-    /// Rest a post-only limit order on the book at <paramref name="limitPrice"/>.
-    ///
-    /// Why post-only and not a plain limit
-    /// -----------------------------------
-    /// A plain limit order priced at the touch can still cross and pay the taker fee
-    /// if the book moves between the quote and the placement. post_only is refused
-    /// outright in that case, which is the guarantee being bought: either this order
-    /// is a maker order or it does not exist. That matters because the whole point is
-    /// the fee — taker is 5 bps a side on OKX perpetual swaps against 2 bps for maker,
-    /// so a round trip goes from about 10 bps to about 4. Against a signal whose gross
-    /// edge is small, that difference is most of the decision about whether the
-    /// strategy can exist at all.
-    ///
-    /// The cost of it is fill probability: a resting order is not an entry until
-    /// someone trades against it. That is an acceptable trade for a signal held for
-    /// hours — missing an entry costs an opportunity, while paying 6 extra bps costs
-    /// money on every trade taken.
+    /// Rests a post-only limit order at <paramref name="limitPrice"/>. Post-only guarantees a
+    /// maker fill or no order at all, which roughly halves the round-trip fee; the cost is
+    /// that the order may never fill.
     /// </summary>
     public async Task<PostOnlyPlacement> PlaceSwapPostOnlyOrderAsync(
         string instId, string side, string? positionSide, decimal contracts,
@@ -331,9 +269,7 @@ public sealed class OkxTradingClient(
         }
         catch (OkxApiException ex)
         {
-            // A transport-level or API-level refusal. Reported rather than rethrown
-            // for the same reason as an sCode rejection below: the caller's response
-            // is identical either way — abandon this entry, keep the bot running.
+            // Same caller response either way: abandon this entry, keep running.
             log.LogInformation(
                 "[OKX] Post-only {Side} on {InstId} at {Px} was refused: {Message}",
                 side, instId, OkxNum.Format(limitPrice), ex.Message);
@@ -344,9 +280,7 @@ public sealed class OkxTradingClient(
         var ack = acks.FirstOrDefault();
 
         if (ack is null)
-            // No acknowledgement at all is genuinely ambiguous — the order may exist.
-            // This one throws, because silently abandoning an order that might be
-            // resting is how an unmanaged position appears.
+            // No acknowledgement is ambiguous — the order may exist — so this one throws.
             throw new OkxApiException("NO_ACK",
                 $"OKX accepted the post-only {side} request for {instId} but returned no " +
                 $"acknowledgement. The order may exist under clOrdId {clientOrderId} — check the " +
@@ -373,14 +307,9 @@ public sealed class OkxTradingClient(
     }
 
     /// <summary>
-    /// Wait for a resting order for up to <paramref name="attempts"/> polls, then
-    /// cancel whatever is left and report what filled.
-    ///
-    /// Separate from <see cref="WaitForFillAsync"/> because the two have opposite
-    /// expectations. A market order that fills nothing is a fault; a resting order
-    /// that fills nothing is the ordinary outcome of a quiet book, and the caller
-    /// needs to tell the difference. So this returns null for "nothing filled"
-    /// instead of throwing.
+    /// Waits up to <paramref name="attempts"/> polls for a resting order, then cancels what is
+    /// left and reports what filled. Returns null for "nothing filled" — the normal outcome of
+    /// a quiet book — unlike <see cref="WaitForFillAsync"/>, which throws.
     /// </summary>
     public async Task<OkxFill?> WaitForRestingFillAsync(
         string instId, string ordId, int attempts, int delayMs, CancellationToken ct)
@@ -406,10 +335,8 @@ public sealed class OkxTradingClient(
 
         if (!detail.IsTerminal)
         {
-            // Cancelled rather than left to rest. An order the bot has stopped
-            // watching can still fill, and a position the bot does not know it holds
-            // has no stop loss — which on a leveraged perp is the one state worth
-            // spending a cancel request to avoid.
+            // Cancel rather than leave it: an unwatched order can still fill into a position
+            // with no stop.
             await TryCancelAsync(instId, ordId, ct);
 
             // Re-read: cancelling is what settles accFillSz on a partial fill.
@@ -447,11 +374,8 @@ public sealed class OkxTradingClient(
     // ── Fill resolution ───────────────────────────────────────────────────────
 
     /// <summary>
-    /// Poll an order until it reaches a terminal state, then report what it did.
-    ///
-    /// A market order still resting when the poll window closes is cancelled
-    /// rather than left alone. An order the bot has stopped watching can still
-    /// fill, and a position the bot does not know it holds has no stop loss.
+    /// Polls an order until it is terminal, then reports what it did. A market order still
+    /// resting at the end of the window is cancelled, so it cannot fill unwatched.
     /// </summary>
     public async Task<OkxFill> WaitForFillAsync(string instId, string ordId, CancellationToken ct)
     {
@@ -511,7 +435,7 @@ public sealed class OkxTradingClient(
             FullyFilled:     complete);
     }
 
-    /// <summary>Read one order's current state. Public so reconciliation can inspect a triggered OCO's fill.</summary>
+    /// <summary>Reads one order's current state.</summary>
     public async Task<OkxOrderDetail?> ReadOrderAsync(string instId, string ordId, CancellationToken ct)
     {
         var found = await client.GetPrivateAsync<OkxOrderDetail>(
@@ -520,9 +444,8 @@ public sealed class OkxTradingClient(
     }
 
     /// <summary>
-    /// Best-effort cancel. A cancel that fails because the order just filled is
-    /// the expected race, not a problem, so the error is logged and swallowed —
-    /// the caller re-reads the order either way and works from what it says.
+    /// Best-effort cancel. Failing because the order just filled is the expected race, so the
+    /// error is swallowed and the caller re-reads the order.
     /// </summary>
     private async Task TryCancelAsync(string instId, string ordId, CancellationToken ct)
     {
@@ -542,18 +465,9 @@ public sealed class OkxTradingClient(
     // ── Exchange-side protective orders ───────────────────────────────────────
 
     /// <summary>
-    /// Place a reduce-only OCO that takes profit or stops out, whichever triggers
-    /// first.
-    ///
-    /// This is the only protection that survives this process dying, and on a
-    /// leveraged position that matters more than it does on spot: an unattended
-    /// spot position can only lose its own value, while an unattended perp can be
-    /// liquidated. The stop's job is to close the trade a long way before the
-    /// exchange closes it for you.
-    ///
-    /// Both legs use ordPx = -1, meaning "fill at market once triggered". A limit
-    /// exit at a fixed price is the classic way a stop loss fails to stop
-    /// anything: in the move that makes you want out, the limit never fills.
+    /// Places a reduce-only OCO that takes profit or stops out, whichever triggers first —
+    /// the only protection that survives this process dying. Both legs use ordPx = -1
+    /// (market once triggered), because a limit stop may never fill in a fast move.
     /// </summary>
     public async Task<string> PlaceOcoExitAsync(
         string instId, string? positionSide, decimal contracts,
@@ -561,8 +475,7 @@ public sealed class OkxTradingClient(
     {
         var clientOrderId = "cd" + Guid.NewGuid().ToString("N")[..24];
 
-        // Exit side is the opposite of the position: a long is closed by selling.
-        // In net mode posSide is absent and reduceOnly carries the intent instead.
+        // A long is closed by selling, a short by buying.
         var exitSide = positionSide switch
         {
             "long"  => "sell",
@@ -587,7 +500,7 @@ public sealed class OkxTradingClient(
             ["slOrdPx"]     = "-1",
         };
 
-        // Only meaningful in hedge mode; the caller passes null for net accounts.
+        // posSide only in hedge mode.
         var config = await GetAccountConfigAsync(ct);
         if (config.IsHedgeMode) payload["posSide"] = positionSide!;
 
@@ -615,7 +528,7 @@ public sealed class OkxTradingClient(
         return ack.AlgoId!;
     }
 
-    /// <summary>Read an OCO order's state, or null if OKX no longer lists it.</summary>
+    /// <summary>Reads an OCO order's state, or null if OKX no longer lists it.</summary>
     public async Task<OkxAlgoOrder?> ReadAlgoOrderAsync(string algoId, CancellationToken ct)
     {
         var found = await client.GetPrivateAsync<OkxAlgoOrder>(
@@ -624,18 +537,15 @@ public sealed class OkxTradingClient(
     }
 
     /// <summary>
-    /// Cancel an OCO order, reporting whether it is now gone.
-    ///
-    /// Returns true when the order is cancelled or was already not live. A failure
-    /// here is not swallowed the way an order cancel is: the caller is about to
-    /// close the position by hand, and doing that while the OCO is still armed
-    /// leaves an order queued against a position that will no longer exist.
+    /// Cancels an OCO order, returning true when it is cancelled or was already not live.
+    /// Not swallowed like an order cancel: closing a position while its OCO is still armed
+    /// would leave an order queued against a position that no longer exists.
     /// </summary>
     public async Task<bool> TryCancelAlgoAsync(string instId, string algoId, CancellationToken ct)
     {
         try
         {
-            // This endpoint takes an array, not an object — one entry per order.
+            // This endpoint takes an array — one entry per order.
             var acks = await client.PostPrivateAsync<OkxAlgoAck>(
                 "/api/v5/trade/cancel-algos", new[] { new { algoId, instId } }, ct);
 
@@ -670,10 +580,7 @@ public sealed class OkxTradingClient(
         return tickers.FirstOrDefault()?.Last;
     }
 
-    /// <summary>
-    /// Top of book, for deciding where a resting order goes. Null when the venue
-    /// returns no ticker at all.
-    /// </summary>
+    /// <summary>Top of book, for placing a resting order. Null when there is no ticker.</summary>
     public async Task<OkxTicker?> GetQuoteAsync(string instId, CancellationToken ct)
     {
         var tickers = await client.GetPublicAsync<OkxTicker>(

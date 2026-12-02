@@ -8,17 +8,13 @@ using CryptoDecision.Shared.Bot;
 namespace CryptoDecision.BotService.ClientApi;
 
 /// <summary>
-/// The API the customer's phone talks to. Raw <see cref="HttpListener"/> for the same
-/// reason the health endpoint is: a worker service has no Kestrel.
+/// The API the customer's phone talks to: /api/health, /api/link (POST/GET/DELETE),
+/// /api/settings (GET/PUT), /api/status and /api/history. Raw <see cref="HttpListener"/>,
+/// since a worker service has no Kestrel.
 ///
-/// Exposed publicly through a Cloudflare tunnel, so every handler here assumes hostile
-/// input. The tunnel terminates TLS; this listener is plain HTTP bound to the port the
-/// tunnel points at and must not be published to the internet directly.
-///
-/// Implemented so far: /api/health and /api/link. The rest of the contract in
-/// mobile/README.md — /api/settings, /api/status, /api/history — is not written yet,
-/// and this returns 501 for those rather than 404 so the app's errors say "not built"
-/// instead of sending someone hunting for a typo in a URL.
+/// Reached publicly through a Cloudflare tunnel that terminates TLS, so every handler
+/// assumes hostile input, and this plain-HTTP port must never be exposed directly. One
+/// process serves every account; the bearer token identifies which.
 /// </summary>
 public sealed class ClientApiHttpServer(
     ClientLinkStore store,
@@ -63,8 +59,7 @@ public sealed class ClientApiHttpServer(
             catch (Exception ex)
             {
                 log.LogError(ex, "[ClientApi] Unhandled error");
-                // The customer gets a flat message. Whatever went wrong here is for the
-                // log, not for a handset half a planet away.
+                // Details go to the log; the client gets a flat message.
                 if (http is not null)
                     try { await WriteAsync(http, 500, new { error = "Server error." }); }
                     catch { /* client already gone */ }
@@ -80,8 +75,8 @@ public sealed class ClientApiHttpServer(
         var path   = http.Request.Url?.AbsolutePath.TrimEnd('/') ?? "";
         var method = http.Request.HttpMethod;
 
-        // The app is a WebView on a capacitor:// or https://localhost origin, so it is
-        // cross-origin to this host and preflights anything with a JSON body.
+        // The app is a WebView on a capacitor:// or https://localhost origin, so requests
+        // are cross-origin and JSON bodies are preflighted.
         http.Response.Headers["Access-Control-Allow-Origin"]  = "*";
         http.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
         http.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
@@ -138,8 +133,7 @@ public sealed class ClientApiHttpServer(
             using var reader = new StreamReader(http.Request.InputStream, Encoding.UTF8);
             var raw = await reader.ReadToEndAsync(ct);
 
-            // Bounded before parsing: this endpoint is open to the internet and takes
-            // no auth, so an unbounded read is a free way to exhaust the process.
+            // Bounded: this endpoint is public and unauthenticated.
             if (raw.Length > 4096)
             {
                 await WriteAsync(http, 400, new { error = "Request too large." });
@@ -163,10 +157,8 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // Verified against OKX BEFORE anything is stored. A key with the wrong
-        // permissions or a missing whitelist entry has to fail here, while the customer
-        // is looking at the screen that can fix it — not silently at the first entry
-        // signal, which may be days away.
+        // Verified against OKX before anything is stored, so a bad permission or missing IP
+        // whitelist fails while the customer is on the screen that can fix it.
         var check = await verifier.CheckAsync(apiKey, secret, pass, ct);
         if (!check.Ok)
         {
@@ -175,11 +167,8 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // Which account does this key attach to? Asked BEFORE the link is written,
-        // because the honest answer is sometimes "none": accounts are provisioned by
-        // an operator alongside the container that trades them, so a key arriving
-        // when every slot is taken must be refused rather than parked somewhere no
-        // process is watching.
+        // Accounts are provisioned by the operator with a container that trades them, so a
+        // key arriving when every slot is taken is refused rather than parked unwatched.
         var accountId = await store.AllocateAccountAsync(apiKey, ct);
         if (accountId is null)
         {
@@ -199,13 +188,10 @@ public sealed class ClientApiHttpServer(
         var token = await store.LinkAsync(
             accountId.Value, apiKey, secret, pass, check.Permissions!, check.Uid, ct);
 
-        // Without this the bot keeps signing with whatever it cached for up to the
-        // source TTL — on a RE-link that means orders going to the previous key.
-        // Only meaningful when THIS process trades the account that just changed;
-        // other containers pick the change up on their own TTL, within 15 seconds.
+        // Drop this process's cached key so a re-link takes effect now. Other containers
+        // pick up the change on their own 15-second TTL.
         if (accountId.Value == self.Id)
             (credentials as LinkedOkxCredentialSource)?.Invalidate();
-
 
         log.LogWarning(
             "[ClientApi] OKX key {Masked} LINKED to account {Account} (uid {Uid}, perm {Perm}). "
@@ -242,12 +228,9 @@ public sealed class ClientApiHttpServer(
 
         await store.UnlinkAsync(link.AccountId, ct);
 
-        // Unlink is a kill switch, so it takes effect now rather than whenever the
-        // cached credentials happen to expire. Other containers see it on their own
-        // 15-second TTL, which is what makes the switch work across accounts.
+        // Unlink is a kill switch: effective now here, within the 15-second TTL elsewhere.
         if (link.AccountId == self.Id)
             (credentials as LinkedOkxCredentialSource)?.Invalidate();
-
 
         log.LogWarning(
             "[ClientApi] OKX key {Masked} UNLINKED. No further orders will be placed for it.",
@@ -259,36 +242,27 @@ public sealed class ClientApiHttpServer(
     /* ── /api/settings ──────────────────────────────────────────────────── */
 
     /// <summary>
-    /// The size bounds the app shows and enforces.
-    ///
-    /// Upper bound is Okx:MaxOrderNotionalUsd — the backstop against a fat-fingered
-    /// size — and NOT the balance: leverage means a position can exceed the collateral
-    /// behind it, so a balance-derived ceiling would be wrong in both directions.
+    /// The size bounds the app shows and the server enforces. The ceiling is
+    /// Okx:MaxOrderNotionalUsd, not the balance: with leverage a position can exceed its
+    /// collateral.
     /// </summary>
     private (decimal Min, decimal Max) SizeBounds()
     {
-        // Floor is the smallest order OKX accepts across the instruments traded here,
-        // rounded up to a whole dollar. Below it the exchange rejects outright and the
-        // customer sees a failure they cannot explain.
         var min = config.GetValue("ClientApi:MinAmountUsd", 10m);
         var max = okxOptions.MaxOrderNotionalUsd;
         return (min, max);
     }
 
     /// <summary>
-    /// The stop the bot would actually place, read from the strategy rather than from
-    /// bot_config. They disagree — the live stop is ATR geometry floored at MinStopPct,
-    /// while bot_config.stop_loss_pct is a stale literal — and the app multiplies this
-    /// number by the customer's size to tell them what they can lose. Quoting the wrong
-    /// one understates their risk.
+    /// The stop the bot would actually place (largest across active strategies), which the app
+    /// multiplies by the size to show the maximum loss. Read from the strategy, not from
+    /// bot_config.stop_loss_pct, which is only a fallback.
     /// </summary>
     private async Task<decimal?> LiveStopPctAsync(int accountId, CancellationToken ct)
     {
         var opts = await configRepo.GetConfigAsync(accountId, ct);
         if (opts is null) return null;
 
-        // Worst case across the active strategies: the customer gets one number, and
-        // the honest one is the largest loss any of them could take.
         decimal? worst = null;
         foreach (var strat in opts.ActiveStrategies)
         {
@@ -347,9 +321,7 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // Checked again here on purpose. The app checks these too, for a fast answer,
-        // but anything holding the token can call this endpoint and the app's copy of
-        // the bounds is whatever was built into that APK.
+        // Checked server-side too: anything holding the token can call this endpoint.
         var (min, max) = SizeBounds();
         if (amount < min)
         {
@@ -362,7 +334,7 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // bot_config, not client_link: this is the column EntrySizing actually reads.
+        // bot_config.fixed_notional_usd is the column EntrySizing reads.
         await configRepo.SetFixedNotionalAsync(link.AccountId, amount.Value, ct);
         log.LogInformation(
             "[ClientApi] Size for {Masked} set to ${Amount}. Applies to the next entry; "
@@ -382,8 +354,7 @@ public sealed class ClientApiHttpServer(
         var state = await queries.GetBotStateAsync(link.AccountId, ct);
         var today = await queries.GetTodayAsync(link.AccountId, ct);
 
-        // Read with the CUSTOMER's key, so the balance is theirs. Everything else on
-        // this screen still comes from the bot's own book — see ClientApiQueries.
+        // Balance is read with the account's own key; the rest comes from the bot's book.
         decimal? available = null;
         var creds = await store.GetCredentialsAsync(link.AccountId, ct);
         if (creds is { } c)
@@ -406,15 +377,9 @@ public sealed class ClientApiHttpServer(
     /* ── /api/history ───────────────────────────────────────────────────── */
 
     /// <summary>
-    /// Read from OKX with the customer's own key, not from bot_trades. Operator's
-    /// choice, 2026-11-13, and the right one: the numbers then match the customer's
-    /// exchange statement exactly, including fees and funding, which the bot's own
-    /// pnl_usd does not.
-    ///
-    /// The consequence to be aware of: these figures will NOT tie out against
-    /// bot_trades, and a position closed by hand on okx.com appears here while being
-    /// absent from the bot's book. That is the exchange telling the truth about the
-    /// account, which is what the customer is being shown.
+    /// Closed positions read from OKX with the account's own key, so the numbers match the
+    /// exchange statement (fees and funding included). They will not tie out against
+    /// bot_trades, and positions closed by hand on okx.com appear here.
     /// </summary>
     private async Task GetHistoryAsync(HttpListenerContext http, CancellationToken ct)
     {
@@ -428,9 +393,7 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // Only the pair this bot trades. Operator's call, 2026-11-13: the customer's
-        // account may hold anything, and history that mixes in positions the bot never
-        // opened reads as the bot having done things it did not.
+        // Only the instrument this bot trades, so history never shows positions it did not open.
         var instId = config.GetValue("ClientApi:HistoryInstId", "SOL-USDT-SWAP");
 
         var closed = await okx.GetClosedPositionsAsync(
@@ -438,9 +401,7 @@ public sealed class ClientApiHttpServer(
 
         if (closed is null)
         {
-            // Distinguished from an empty history on purpose: "no trades yet" and "we
-            // could not ask OKX" look identical on the screen otherwise, and only one
-            // of them is worth the customer doing something about.
+            // Kept distinct from an empty history: "could not ask OKX" is not "no trades".
             await WriteAsync(http, 502, new { error = "Could not read your history from OKX." });
             return;
         }
@@ -451,8 +412,7 @@ public sealed class ClientApiHttpServer(
         {
             netPnlUsd = closed.Sum(p => p.PnlUsd),
             count     = closed.Count,
-            // Null rather than 0 on an empty history: a 0% win rate reads like a
-            // losing streak, and no trades is not one.
+            // Null, not 0, on an empty history: no trades is not a losing streak.
             winRate   = closed.Count == 0 ? (double?)null : (double)wins / closed.Count,
             trades    = closed.Select(p => new
             {
@@ -468,8 +428,8 @@ public sealed class ClientApiHttpServer(
     /* ── Helpers ────────────────────────────────────────────────────────── */
 
     /// <summary>
-    /// Resolves the bearer token, or writes 401 and returns null. Callers return
-    /// immediately on null — the response is already finished.
+    /// Resolves the bearer token, or writes 401 and returns null; callers return at once.
+    /// The app treats 401 as "show the Connect screen" (e.g. after an unlink elsewhere).
     /// </summary>
     private async Task<ClientLink?> AuthAsync(HttpListenerContext http, CancellationToken ct)
     {
@@ -483,8 +443,6 @@ public sealed class ClientApiHttpServer(
         var link = await store.GetByTokenAsync(header["Bearer ".Length..].Trim(), ct);
         if (link is null)
         {
-            // Also the path taken after the key is unlinked from elsewhere, which is why
-            // the app treats 401 as "show the Connect screen" rather than as an error.
             await WriteAsync(http, 401, new { error = "This device is no longer linked." });
             return null;
         }

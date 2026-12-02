@@ -5,19 +5,11 @@ using Microsoft.Extensions.Options;
 namespace CryptoDecision.PolymarketService.Polymarket;
 
 /// <summary>
-/// Polymarket's public position API. This bot keeps no database, so this is where
-/// "have I already entered this market?" is answered - from the chain, not from memory.
+/// Polymarket's public position API. This bot keeps no database, so "have I already
+/// entered this market?" is answered from the chain, which survives a restart.
 ///
-/// That choice matters more than it looks. An in-process set forgets everything on
-/// restart, and a bot that forgets re-buys the same losing longshot every time it is
-/// redeployed. Positions are on-chain and survive the container.
-///
-/// Reads v2. Polymarket retired data-api v1 on 2026-11-04 and the old `/positions` has
-/// answered 410 Gone ever since - which this service logged 11,810 times in 24 hours
-/// while quietly running its duplicate-entry defence on a stale picture. v2 differs in
-/// three ways that all have to change together: rows arrive wrapped in `data`, paging is
-/// cursor-only (`offset` is rejected outright), and the fields are snake_case with
-/// `size` renamed to `current_size`.
+/// Reads v2 (v1 answers 410 Gone): rows arrive wrapped in `data`, paging is cursor-only
+/// (`offset` is rejected), and fields are snake_case with `size` renamed `current_size`.
 /// </summary>
 public sealed class DataApiClient(
     HttpClient http,

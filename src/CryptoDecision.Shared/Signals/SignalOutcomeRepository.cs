@@ -18,10 +18,8 @@ public sealed record SignalRecord(
 public sealed record OutcomeCoverage(int Decided, int Pending, DateTime? First, DateTime? Last)
 {
     /// <summary>
-    /// Below this, statistics from the table describe one market regime rather than
-    /// the gate. SOL's flow signal fires roughly 15 times a day here, so 200 decided
-    /// signals is about two weeks — long enough to have contained more than one kind
-    /// of day, which is the actual requirement. The number is a floor, not a target.
+    /// Below this many decided signals (and seven days of span), statistics describe one
+    /// market regime rather than the rule. A floor, not a target.
     /// </summary>
     public const int MinimumForStatistics = 200;
 
@@ -31,36 +29,22 @@ public sealed record OutcomeCoverage(int Decided, int Pending, DateTime? First, 
 }
 
 /// <summary>
-/// Reads and writes signal_outcomes: the record of every signal the strategy made,
-/// what the gate did with it, and what the market did next.
-///
-/// Shared rather than owned by one service because three callers need it and they
-/// must not disagree about what a row means — the bot writes signals and gate
-/// verdicts, the processor labels outcomes, and the gate reads neighbours back as
-/// evidence. Every method here is safe to call twice: writes are idempotent on the
-/// natural key, and labeling only ever moves a row from unresolved to resolved.
+/// Reads and writes signal_outcomes: every signal the strategy made and what the market did
+/// next. Every method is safe to call twice — writes are idempotent on the natural key, and
+/// labelling only moves a row from unresolved to resolved.
 /// </summary>
 public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
 {
-    /// <summary>
-    /// The 15-minute decision bucket a timestamp falls in. Duplicated nowhere: the
-    /// gate's own decline cache keys on this same grid, and two definitions of "the
-    /// same decision" would let a signal be recorded twice and gated once.
-    /// </summary>
+    /// <summary>The 15-minute decision bucket a timestamp falls in.</summary>
     public static DateTime BucketOf(DateTime utc) =>
         Buckets.FloorUtc(utc);
 
     // ── Write path (BotService) ───────────────────────────────────────────────
 
     /// <summary>
-    /// Record an actionable signal, or return the id of the row already recorded for
-    /// this bucket.
-    ///
-    /// The strategy re-proposes the same bucket every 30-second cycle until the next
-    /// bar closes — 298 proposals for 15 real signals in the audited window — so the
-    /// insert has to collapse those onto one row. ON CONFLICT DO NOTHING keeps the
-    /// FIRST proposal, which is the one whose timestamp answers "how quickly could
-    /// this have been entered".
+    /// Records an actionable signal, or returns the id already recorded for this bucket.
+    /// The strategy re-proposes the same bucket every cycle until the next bar closes, so
+    /// ON CONFLICT DO NOTHING keeps the first proposal.
     /// </summary>
     public async Task<long?> RecordSignalAsync(SignalRecord r, CancellationToken ct = default)
     {
@@ -94,16 +78,7 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
             cmd.Parameters.AddWithValue("ofi",      (decimal)flow.AggregateOfi);
             cmd.Parameters.AddWithValue("agree",    (short)flow.AgreeingVenues);
             cmd.Parameters.AddWithValue("part",     (short)flow.ParticipatingVenues);
-            // NULL, not 0: no surviving rule scores venues, so nothing was excluded and
-            // nothing counted them either. Those are different facts and a zero collapses
-            // them.
-            //
-            // This wrote `Votes.Count - ParticipatingVenues` until 2026-09-19, and with no
-            // votes and three venues that is 0 - 3 = **-3**. Twenty-five rows on production
-            // carry a negative count of excluded venues, which is not a quantity that can
-            // exist. It is the THIRD place the same subtraction appeared: Describe and
-            // ContradictsBrief were both corrected when the venue-scoring rule was deleted,
-            // and this one was not, because it is a write nobody reads back.
+            // NULL, not 0: no current rule scores venues, so "excluded" was never measured.
             cmd.Parameters.AddWithValue("excluded", DBNull.Value);
             cmd.Parameters.AddWithValue("disp",     (decimal)flow.DispersionBps);
             cmd.Parameters.AddWithValue("atr",      (decimal)geo.AtrPctUsed);
@@ -111,17 +86,10 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
             cmd.Parameters.AddWithValue("stopPct",  geo.StopPct);
             cmd.Parameters.AddWithValue("targetPct", geo.TargetPct);
             cmd.Parameters.AddWithValue("rr",       geo.RewardRisk);
-            // How hard the rule fired, in its own units -- see sql/039 and
-            // FlowVerdict.TriggerValue. 0 is written as NULL: no surviving rule can fire
-            // at zero strength, so a 0 here means "not recorded" and must not be ranked
-            // against real values.
+            // 0 is written as NULL: no rule fires at zero strength, so 0 means "not recorded".
             cmd.Parameters.AddWithValue("trigger",
                 flow.TriggerValue != 0.0 ? (decimal)flow.TriggerValue : (object)DBNull.Value);
-            // Also NULL. This serialised a per-venue breakdown that only the deleted
-            // ZScore rule ever produced; every row written since carries the empty array
-            // `[]`, which reads as "measured, and there was nothing" rather than "this
-            // rule does not measure venues". The column stays for the rows that predate
-            // the deletion.
+            // NULL: no current rule produces a per-venue breakdown.
             cmd.Parameters.Add(new NpgsqlParameter("votes", NpgsqlDbType.Jsonb)
             {
                 Value = DBNull.Value,
@@ -130,8 +98,7 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
             if (await cmd.ExecuteScalarAsync(ct) is long inserted) return inserted;
         }
 
-        // Conflict: the bucket is already recorded. Return the existing id so the
-        // gate verdict still lands on it.
+        // Conflict: the bucket is already recorded; return the existing id.
         const string existing = """
             SELECT id FROM signal_outcomes
             WHERE symbol = @symbol AND side = @side AND strategy = @strategy
@@ -148,11 +115,8 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
     }
 
     /// <summary>
-    /// Link the signal to the trade it became, once the order actually filled.
-    ///
-    /// Only approved signals get one, which is what makes "approved but never
-    /// placed" — a sizing refusal, a venue rejection — visible as its own state
-    /// rather than looking like a refusal by the gate.
+    /// Links the signal to the trade it became. Only filled entries get one, so "signalled
+    /// but never placed" stays visible as its own state.
     /// </summary>
     public async Task AttachTradeAsync(long id, long botTradeId, CancellationToken ct = default)
     {
@@ -164,40 +128,19 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    // ── Label path (ProcessorService) ─────────────────────────────────────────
+    // ── Label path ────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Resolve every unlabelled signal whose horizon has passed, from the tick
-    /// stream, in one statement.
+    /// Resolves every unlabelled signal whose horizon has passed, from the tick stream, in
+    /// one statement. Resolved rows are only revisited when <paramref name="labelVersion"/>
+    /// is raised.
     ///
-    /// Set-based rather than row-by-row because the whole job is two ordered index
-    /// probes per signal, and a loop would turn a second of SQL into a round trip per
-    /// row. Idempotent by construction: it only touches rows that are unresolved, and
-    /// a resolved row is never revisited unless <paramref name="labelVersion"/> is
-    /// raised — which is how a corrected labeler re-labels history deliberately
-    /// rather than by accident.
-    ///
-    /// The rules it applies, and why each exists:
-    ///
-    ///   • Entry is the first OKX print at or after the signal. The bot trades OKX,
-    ///     so a fill on any other venue's price is a fill that could not have
-    ///     happened.
-    ///   • Stop and target are the strategy's own percentages, taken from the row.
-    ///     Recomputing them from today's volatility would score the signal against a
-    ///     trade nobody would have made.
-    ///   • Both levels are searched independently and the earlier timestamp wins. A
-    ///     candle-based check cannot resolve a bar that contains both, and resolving
-    ///     it wrongly is how a backtest manufactures an edge — this repository has
-    ///     paid for that once already.
-    ///   • Nothing beyond <paramref name="horizonMinutes"/> counts. bot_config.
-    ///     max_hold_minutes closes the position there, so a target reached after it
-    ///     is a target the bot would never have been holding for. The audited window
-    ///     contains a win that took 348 minutes; against a 720-minute limit it counts,
-    ///     and against a 240-minute one it would not. The limit is passed in rather
-    ///     than assumed so the two can never drift apart.
-    ///   • A signal whose ticks have aged out of retention is EXPIRED, not TIMEOUT.
-    ///     Unknowable and no-outcome are different facts and only one of them is
-    ///     evidence.
+    ///   • Entry is the first OKX print at or after the signal (the venue the bot trades).
+    ///   • Stop and target are the strategy's own percentages from the row.
+    ///   • Both levels are searched independently on ticks; the earlier hit wins.
+    ///   • Nothing after <paramref name="horizonMinutes"/> counts — the hold limit would
+    ///     have closed the position. The limit is passed in so it cannot drift.
+    ///   • A signal whose ticks aged out of retention is EXPIRED, not TIMEOUT.
     /// </summary>
     public async Task<int> LabelAsync(
         string symbol, int horizonMinutes, int labelVersion = 1, CancellationToken ct = default)
@@ -304,48 +247,17 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
         cmd.Parameters.AddWithValue("symbol",  symbol);
         cmd.Parameters.AddWithValue("horizon", horizonMinutes);
         cmd.Parameters.AddWithValue("version", (short)labelVersion);
-        // Two ordered index probes per unresolved signal against a table of millions
-        // of ticks. Bounded generously rather than left at the default, because a
-        // backfill's first pass is the one that has thousands of rows to resolve.
+        // A backfill's first pass can have thousands of rows to resolve against millions of ticks.
         cmd.CommandTimeout = 300;
 
         return await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    // ── Read path (the gate, and the report) ──────────────────────────────────
+    // ── Read path ─────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// The k most similar past signals that had already RESOLVED before this one
-    /// fired.
-    ///
-    /// The time bound is the whole safety property. "Resolved before signal_at" — not
-    /// "recorded before" — is what keeps the gate from being shown an outcome that
-    /// had not happened yet at the moment it is being asked to decide. Without it,
-    /// every backtest of this retrieval would be reading tomorrow's newspaper, and it
-    /// would look excellent right up until it ran live.
-    ///
-    /// Distance is a weighted Euclidean distance over four features, each divided by
-    /// a scale that makes one unit mean roughly "one meaningful step":
-    ///
-    ///     |z|              / 1.0   — the entry threshold is 1.0, so one unit is the
-    ///                                distance between abstaining and acting
-    ///     agreement ratio  / 0.33  — one venue out of three
-    ///     dispersion       / 5 bps — the observed spread of actionable signals is
-    ///                                2-13 bps, so 5 bps is a genuine step, not noise
-    ///     stop width       / 0.4%  — stops in the audited window ran 0.55-1.42%
-    ///
-    /// Deliberately not a cosine similarity over a learned embedding: four features
-    /// with stated scales can be argued with, and a reviewer can see why a case was
-    /// selected. Nothing here is worth the opacity of a vector nobody can read.
-    ///
-    /// Outcomes are NOT balanced across wins and losses. The base rate is the single
-    /// most useful thing the neighbourhood has to say — if eleven of twelve similar
-    /// setups lost, the gate should see eleven losses.
-    /// </summary>
-
-    /// <summary>
-    /// How much labelled evidence exists, so a caller can say "not enough yet"
-    /// instead of quoting a win rate from five trades.
+    /// How much labelled evidence exists, so a caller can say "not enough yet" instead of
+    /// quoting a win rate from five trades.
     /// </summary>
     public async Task<OutcomeCoverage> GetCoverageAsync(
         string symbol, CancellationToken ct = default)

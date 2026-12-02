@@ -1,34 +1,17 @@
 namespace CryptoDecision.Shared.Bot;
 
 /// <summary>
-/// Pure risk arithmetic over a bot configuration and its realised trade history.
-///
-/// This exists because the bot shipped with TakeProfitPct = 0.3% against
-/// StopLossPct = 5%. With a 0.2% round-trip fee that is a net win of 0.1% against
-/// a net loss of 5.2% — a configuration that needs a 98% win rate to break even
-/// and will drain an account regardless of how good the entry signal is.
-///
-/// Nothing here reads the database or mutates state, so every rule is directly
-/// testable and one copy of the arithmetic serves every caller. That mattered when the
-/// backtester and the API's config validation were separate callers; both are gone, and
-/// the property is worth keeping for the next one.
+/// Pure risk arithmetic over a bot configuration and its realised trade history: no
+/// database, no state, so every rule is directly testable.
 /// </summary>
 public static class RiskEngine
 {
-    /// <summary>
-    /// The cost this engine assumes when nobody passes one.
-    ///
-    /// Was 0.002m, documented as "Binance spot without BNB discount" — a venue and
-    /// product the bot stopped trading months earlier, so the startup risk report was
-    /// judging an OKX perpetual configuration at twice its real cost. See
-    /// <see cref="TradingCosts"/> for the four numbers that were in force at once.
-    /// </summary>
+    /// <summary>The round-trip cost assumed when none is passed.</summary>
     public const decimal DefaultRoundTripFeeRate = TradingCosts.TakerRoundTrip;
 
     /// <summary>
-    /// Above this required win rate a configuration is treated as unachievable.
-    /// Sustained edges beyond ~65% on liquid crypto pairs are vanishingly rare, so
-    /// anything needing more than 70% just to break even is a losing setup.
+    /// Above this required win rate a configuration is treated as unachievable: sustained
+    /// edges beyond ~65% on liquid crypto pairs are vanishingly rare.
     /// </summary>
     public const decimal ImplausibleWinRate = 0.70m;
 
@@ -38,17 +21,15 @@ public static class RiskEngine
     // ── Expectancy ────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// What a configuration mathematically requires in order to make money,
-    /// before any judgement about whether the strategy can deliver it.
+    /// What a configuration mathematically requires in order to make money, before any
+    /// judgement about whether the strategy can deliver it.
     /// </summary>
     public static ExpectancyProfile Expectancy(
         decimal takeProfitPct,
         decimal stopLossPct,
         decimal roundTripFeeRate = DefaultRoundTripFeeRate)
     {
-        // Fees are paid on both legs whichever way the trade goes, so they shrink
-        // the win and widen the loss. Ignoring them is what makes a 0.3% target
-        // look viable when two thirds of it is eaten before the trade resolves.
+        // Fees are paid on both legs either way: they shrink the win and widen the loss.
         var netWinPct  = takeProfitPct - roundTripFeeRate;
         var netLossPct = stopLossPct  + roundTripFeeRate;
 
@@ -74,26 +55,17 @@ public static class RiskEngine
     // ── Configuration validation ──────────────────────────────────────────────
 
     /// <summary>
-    /// Check a configuration for setups that cannot profit, or that risk more of
-    /// the account than intended. Returns findings; the caller decides whether to
-    /// warn or refuse to start.
+    /// Checks a configuration for setups that cannot profit or that risk more than the
+    /// account. Returns findings; the caller decides whether to warn or refuse to start.
     /// </summary>
     /// <param name="geometry">
-    /// The exit geometry the strategy will actually place. When supplied, the expectancy
-    /// arithmetic and the exposure arithmetic are both done on it instead of on
-    /// bot_config's percentages, because those percentages have not decided anything
-    /// since volatility-scaled stops shipped — see <see cref="StrategyRiskProfile"/>.
-    ///
-    /// Null keeps the old behaviour, which is correct for a strategy that genuinely
-    /// exits on the configured percentages.
+    /// The exit geometry the strategy will actually place. When supplied, expectancy and
+    /// exposure are computed on it rather than on bot_config's percentages. Null is correct
+    /// for a strategy that genuinely exits on the configured percentages.
     /// </param>
     /// <param name="leverage">
-    /// Leverage in force at the venue. Notional exposure divided by this is the margin
-    /// the account has to find, and margin is what "exceeds the account" means on a
-    /// perpetual. Without it the exposure check compared a leveraged notional against
-    /// unleveraged capital and called a normal configuration over-allocated.
-    ///
-    /// 1 is the safe default and the right one for spot.
+    /// Leverage at the venue. Margin (notional / leverage) is what the account has to find.
+    /// 1 is the safe default and right for spot.
     /// </param>
     public static RiskAssessment Validate(
         BotOptions opts,
@@ -103,9 +75,6 @@ public static class RiskEngine
     {
         var findings = new List<RiskFinding>();
 
-        // The pair that actually decides exits. bot_config's percentages are the
-        // fallback, and judging the account on them was judging a configuration nobody
-        // trades.
         var profile = geometry is { StopPct: > 0m } g
             ? Expectancy(g.TargetPct, g.StopPct, roundTripFeeRate)
             : Expectancy(opts.TakeProfitPct, opts.StopLossPct, roundTripFeeRate);
@@ -129,12 +98,8 @@ public static class RiskEngine
         }
 
         // ── The fallback, judged as a fallback ──
-        //
-        // Only reached for a position whose geometry could not be written, so an unsound
-        // pair here is a warning rather than a reason to refuse the whole configuration:
-        // refusing would stop a bot whose real geometry is fine because of numbers it
-        // will probably never read. Saying nothing was the other error — the fallback
-        // silently became the policy for any trade that hit that path.
+        // Only used by a position whose geometry could not be written, so an unsound pair
+        // is a warning, not a reason to refuse the whole configuration.
         if (geometry is { StopPct: > 0m })
         {
             var fallback = Expectancy(opts.TakeProfitPct, opts.StopLossPct, roundTripFeeRate);
@@ -170,23 +135,15 @@ public static class RiskEngine
         }
 
         // ── Aggregate exposure ──
-        // Every strategy can hold MaxOpenTradesPerStrategy positions at once, so
-        // worst-case exposure multiplies across the whole active set.
         var strategyCount = Math.Max(1, opts.ActiveStrategies?.Count ?? 1);
         var perStrategy   = strategyCount * Math.Max(1, opts.MaxOpenTradesPerStrategy);
 
-        // The account-wide ceiling is the real bound whenever it is lower. Without this
-        // the report multiplied strategies by their individual caps and announced a
-        // worst case the loop will not actually reach — and it would have grown with
-        // every strategy added, which is exactly the arithmetic MaxOpenTotal exists to
-        // stop being true.
+        // The account-wide ceiling is the real bound whenever it is lower.
         var maxConcurrent = opts.MaxOpenTotal > 0
             ? Math.Min(perStrategy, opts.MaxOpenTotal)
             : perStrategy;
 
-        // An account-wide ceiling that cannot bind is not a ceiling. MaxOpenTotal 5
-        // against 2 strategies × 2 positions is 5 against a reachable 4, so the limit
-        // never fires and reads as protection that is not there.
+        // A ceiling above what the per-strategy caps allow can never bind.
         if (opts.MaxOpenTotal > 0 && opts.MaxOpenTotal > perStrategy)
         {
             findings.Add(new RiskFinding(
@@ -198,21 +155,15 @@ public static class RiskEngine
                 "per-strategy limits are the only ones in force."));
         }
 
-        // Notional per position, sized the way orders are actually sized.
-        //
-        // This multiplied position_pct, which risk-based sizing stopped reading the day
-        // it shipped: notional = capital × risk_pct / stop_pct. At risk 1.0% over a 2.00%
-        // stop that is 50% of capital per position, and the check was reporting 10%.
-        // It understated exposure fivefold, in the reassuring direction.
+        // Notional per position, sized the way orders are: risk-based sizing uses
+        // capital × risk_pct / stop_pct, not position_pct.
         var notionalPctPerPosition = geometry is { StopPct: > 0m } sized
             ? opts.RiskPctPerTrade / sized.StopPct
             : opts.PositionPctOfCapital;
 
         var maxExposurePct = maxConcurrent * notionalPctPerPosition;
 
-        // Margin, not notional, is what the account has to find on a leveraged venue.
-        // Comparing a 3x notional against unleveraged capital would call an ordinary
-        // configuration over-allocated and refuse to start on it.
+        // On a leveraged venue the account has to find margin, not notional.
         var lever     = leverage > 0m ? leverage : 1m;
         var marginPct = maxExposurePct / lever;
 
@@ -253,24 +204,14 @@ public static class RiskEngine
                 "between evaluation cycles, so it cannot prevent this."));
         }
 
-        // Three trailing-stop findings used to sit here: TRAILING_STOP_TOO_TIGHT,
-        // TRAILING_STOP_INSIDE_VOLATILITY and BOT_STOP_LOSS_UNREACHABLE. All three
-        // reasoned about an exit that no longer exists — the trailing stop went with
-        // MOMENTUM, and XVENUE_FLOW exits on the stop and target fixed at entry.
-        // They kept firing against bot_config.trailing_stop_pct, so the risk report
-        // described a control the bot did not have and stayed silent about the one it
-        // did. What they were really measuring — a stop narrower than the market's own
-        // movement — is now enforced where it belongs, in VolatilityStops.
-
-        // ── Breakeven trigger unreachable before the target ──
         return new RiskAssessment(profile, findings);
     }
 
     // ── Circuit breakers over realised history ────────────────────────────────
 
     /// <summary>
-    /// Evaluate stop conditions against closed trades, newest first.
-    /// Returns the first breach found, or null when trading may continue.
+    /// Evaluates stop conditions against closed trades, newest first. Returns the first
+    /// breach found, or null when trading may continue.
     /// </summary>
     public static CircuitBreak? CheckCircuitBreakers(
         IReadOnlyList<BotTrade> closedTradesNewestFirst,
@@ -291,47 +232,14 @@ public static class RiskEngine
         if (closedTradesNewestFirst.Count == 0) return null;
 
         // ── Consecutive losses ──
-        //
-        // Scoped to one strategy and to a bounded window, because this breaker
-        // makes a claim about a SIGNAL — its own message says "the signal is
-        // likely out of regime" — and an unscoped walk makes that claim about
-        // trades no signal produced.
-        //
-        // What went wrong without the scoping: XVENUE_FLOW's very first live
-        // trade lost, and the walk continued straight into four MOMENTUM losses
-        // from three days earlier. MOMENTUM had been retired and replaced in
-        // between. That was five in a row by the letter of the rule, so the bot
-        // disabled itself after one trade of the new strategy and stayed down
-        // for fifteen hours. A streak that spans a strategy rewrite is not a
-        // streak.
-        //
-        // The window is DERIVED from the entry cap rather than picked, because a
-        // window shorter than the time it takes to accumulate the streak would
-        // silently make this breaker unreachable — the opposite failure, and the
-        // harder one to notice. At the cap, `maxConsecutiveLosses` losses need
-        // ceil(limit / entriesPerDay) days, and doubling that leaves room for a
-        // day the bot barely trades.
+        // A claim about one signal, so each strategy's streak is walked over its own trades
+        // only (interleaved strategies would otherwise break every streak) and within a
+        // bounded window (so a streak cannot span a strategy rewrite). The window is derived
+        // from the entry cap so the breaker always remains reachable.
         var perDay      = Math.Max(1, opts.MaxEntriesPerDay);
         var streakDays  = Math.Max(2, (int)Math.Ceiling((double)maxConsecutiveLosses / perDay) * 2);
         var streakSince = DateTime.UtcNow - TimeSpan.FromDays(streakDays);
 
-        // Every strategy gets its own streak, walked over its own trades only.
-        //
-        // This was a single walk from the newest trade that STOPPED at the first trade
-        // belonging to a different strategy. That scoping was right and the reason for it
-        // still stands — a streak that spanned a strategy rewrite halted the bot for
-        // fifteen hours — but it was written when one strategy traded, and "stop at the
-        // first other strategy" only equals "this strategy's streak" while no other
-        // strategy is trading concurrently.
-        //
-        // With two running, their trades interleave, so the walk stopped almost
-        // immediately every time and the breaker became unreachable: it required N losses
-        // in a row with no other strategy's trade in between, which at one rule signalling
-        // several times a day against another signalling twice is close to impossible.
-        // A breaker that cannot fire is not a conservative breaker, it is an absent one.
-        //
-        // Filtering per strategy keeps the original intent — the claim is about ONE
-        // signal being out of regime — and makes it hold for any number of strategies.
         var strategies = closedTradesNewestFirst
             .Select(t => t.Strategy)
             .Where(s => !string.IsNullOrWhiteSpace(s))
@@ -375,8 +283,8 @@ public static class RiskEngine
     }
 
     /// <summary>
-    /// Largest peak-to-trough decline of the realised equity curve, as a fraction
-    /// of peak equity. Input is newest-first; the curve is walked chronologically.
+    /// Largest peak-to-trough decline of the realised equity curve, as a fraction of peak
+    /// equity. Input is newest-first; the curve is walked chronologically.
     /// </summary>
     public static decimal MaxDrawdownPct(
         IReadOnlyList<BotTrade> closedTradesNewestFirst, decimal startingCapital)
@@ -401,8 +309,6 @@ public static class RiskEngine
     }
 }
 
-// ── Result types ──────────────────────────────────────────────────────────────
-
 public enum RiskSeverity
 {
     /// <summary>Worth surfacing, but trading may proceed.</summary>
@@ -414,12 +320,8 @@ public enum RiskSeverity
 public sealed record RiskFinding(RiskSeverity Severity, string Code, string Message);
 
 /// <summary>
-/// The exit geometry a strategy will actually place, at its narrowest.
-///
-/// Reported by the strategy rather than inferred from bot_config, because the two have
-/// not described the same thing since volatility-scaled stops shipped: bot_config's
-/// take_profit_pct / stop_loss_pct survive only as the fallback for a position whose
-/// geometry write failed.
+/// The exit geometry a strategy will actually place, at its narrowest. Reported by the
+/// strategy because bot_config's take_profit_pct / stop_loss_pct are only a fallback.
 /// </summary>
 /// <param name="Strategy">The name this profile belongs to, for the log line.</param>
 /// <param name="StopPct">Narrowest stop this configuration can produce, as a fraction.</param>

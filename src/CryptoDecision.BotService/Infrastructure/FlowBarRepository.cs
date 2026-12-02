@@ -7,8 +7,7 @@ namespace CryptoDecision.BotService.Infrastructure;
 public interface IFlowBarRepository
 {
     /// <summary>
-    /// Per-venue 15-minute flow buckets, ascending, ending with the most recent
-    /// bucket that has closed.
+    /// Per-venue 15-minute flow buckets, ascending, ending with the most recent closed bucket.
     /// </summary>
     Task<FlowBarSet> GetRecentAsync(string symbol, int bars, CancellationToken ct = default);
 
@@ -17,34 +16,19 @@ public interface IFlowBarRepository
         string symbol, int minutes, CancellationToken ct = default);
 
     /// <summary>
-    /// Buy and sell notional in the 15-minute bucket CURRENTLY IN PROGRESS, summed
-    /// straight off raw trades up to this instant.
+    /// Buy and sell notional over the rolling 15 minutes up to now, straight off raw trades.
     ///
-    /// Everything else in this interface deliberately refuses to look at the open
-    /// bucket, because a partial bucket is a moving number and a RATIO computed from
-    /// one is noise. This method exists because SIZE is not a ratio: $49M of prints is
-    /// $49M whether the bucket has finished or not, and waiting to be told so costs
-    /// the whole event.
-    ///
-    /// 2026-10-08 is why. The 15:15 bucket traded $49.51M — 2.5x the news-print
-    /// threshold. CANDLE_REVERSAL opened a LONG at 15:15:51, 51 seconds into it, and
-    /// was stopped out at 15:23:57 for -$0.6228, the largest loss in the live book.
-    /// The high-volume suspension that should have blocked that entry could not fire:
-    /// it waits for XVENUE_FLOW to hold a position, XVENUE_FLOW reads only closed and
-    /// settled buckets, and that bucket did not close until 15:30 or settle until
-    /// ~15:33. Eighteen minutes of structural latency against an eight-minute crash.
-    /// The trade was opened and killed inside the very bucket whose volume was the
-    /// reason not to open it.
+    /// Everything else here refuses to read the open bucket, because a ratio from a partial
+    /// bucket is noise. Size is different: volume already printed is real, and waiting for
+    /// the bucket to close and settle can cost the whole event.
     /// </summary>
     Task<LiveBucketVolume> GetLiveBucketVolumeAsync(
         string symbol, CancellationToken ct = default);
 }
 
-/// <summary>
-/// Volume accumulated so far in the bucket currently in progress.
-/// </summary>
-/// <param name="BucketStart">Start of the bucket these totals belong to.</param>
-/// <param name="ElapsedMinutes">How far into the bucket the reading was taken.</param>
+/// <summary>Volume over a rolling window ending now.</summary>
+/// <param name="BucketStart">Start of the window these totals cover.</param>
+/// <param name="ElapsedMinutes">Window length in minutes.</param>
 public sealed record LiveBucketVolume(
     DateTime BucketStart,
     decimal  BuyUsd,
@@ -55,18 +39,12 @@ public sealed record LiveBucketVolume(
     public decimal TotalUsd => BuyUsd + SellUsd;
 
     /// <summary>
-    /// Mean size of a filled trade over the window, in USD. 0 when nothing traded.
-    ///
-    /// Size, not count: a busy minute and a minute flooded with small orders both show
-    /// a high count, and only the second one has a low mean. Measured over 8,863
-    /// minutes the median is $336 and the bottom quintile sits under $272.
+    /// Mean filled-trade size over the window, in USD; 0 when nothing traded. A tape flooded
+    /// with small orders has a low mean even when the count is high.
     /// </summary>
     public decimal AvgTradeUsd => TradeCount > 0 ? TotalUsd / TradeCount : 0m;
 
-    /// <summary>
-    /// Imbalance in [-1, +1], the same definition <see cref="FlowBar.Ofi"/> uses so a
-    /// live reading and a settled one cannot mean different things.
-    /// </summary>
+    /// <summary>Imbalance in [-1, +1], defined as in <see cref="FlowBar.Ofi"/>.</summary>
     public double Ofi => TotalUsd > 0m
         ? (double)((BuyUsd - SellUsd) / TotalUsd)
         : 0.0;
@@ -75,9 +53,7 @@ public sealed record LiveBucketVolume(
         new(bucketStart, 0m, 0m, 0.0);
 }
 
-/// <summary>
-/// The flow bars available for one decision, plus how current they are.
-/// </summary>
+/// <summary>The flow bars available for one decision, plus how current they are.</summary>
 /// <param name="LatestBucket">
 /// Start of the newest bucket found across all venues, or null when there are none.
 /// </param>
@@ -91,52 +67,25 @@ public sealed record FlowBarSet(
     public int VenueCount => ByVenue.Count;
 
     /// <summary>
-    /// How far behind the current clock the newest bucket is.
-    ///
-    /// Exists because the previous incarnation of this data path had no staleness
-    /// concept at all: the bot read "the latest prediction" with no upper bound on
-    /// its age, so a prediction service that had been dead for days still carried
-    /// full weight in every entry decision, and every health check stayed green.
-    /// A signal has to be able to say "I do not know yet".
+    /// How far behind the clock the newest bucket is, so stale data can stop an entry.
     /// </summary>
     public TimeSpan Age(DateTime nowUtc) =>
         LatestBucket is { } latest ? nowUtc - latest.AddMinutes(15) : TimeSpan.MaxValue;
 }
 
 /// <summary>
-/// Reads flow_bars_15m and klines_1m for the live strategy.
-///
-/// Deliberately thin: it fetches rows and shapes them into the same types the
-/// backtester loads, and does no scoring. All judgement lives in
-/// <see cref="CrossVenueFlowScorer"/>, which is what lets the live path and the
-/// offline path be the same arithmetic rather than two implementations that drift.
+/// Reads flow_bars_15m, trades and klines_1m for the live strategy. Fetches and shapes rows
+/// only; all judgement lives in <see cref="CrossVenueFlowScorer"/>.
 /// </summary>
 public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRepository
 {
     public async Task<FlowBarSet> GetRecentAsync(
         string symbol, int bars, CancellationToken ct = default)
     {
-        // The newest N buckets *per venue*, not the buckets from the last N × 15
-        // minutes.
-        //
-        // The time-bounded version was wrong about what a baseline is. It measures the
-        // distribution a venue's imbalance normally has — how wide, where centred —
-        // and that is a property of the venue, not of the last day. Bounding it by
-        // recency meant a gap in the history could not be stepped over: with 114
-        // usable buckets sitting in the table from two days earlier, the strategy
-        // still refused for want of 100, and the only way past it was to wait 21 hours
-        // for the window to refill with data no better than what was already there.
-        //
-        // What genuinely has to be current is the signal window — the last few buckets
-        // the verdict is computed from — and that is guarded separately by MaxBarAge on
-        // FlowBarSet.Age. Splicing across a gap costs a handful of bogus rolling
-        // samples where one window straddles the seam, which is precisely what the
-        // median and MAD in the scorer are chosen to absorb.
-        //
-        // Per venue via ROW_NUMBER rather than a plain LIMIT: a flat limit returns the
-        // N newest rows overall, which on a symbol where Binance prints ten times as
-        // often as Bybit is mostly Binance, and the cross-venue comparison silently
-        // becomes a single-venue one.
+        // The newest N buckets per venue, not the last N × 15 minutes: a gap in history is
+        // stepped over rather than forcing a wait for the window to refill (freshness is
+        // guarded separately by FlowBarSet.Age). ROW_NUMBER per venue, because a flat LIMIT
+        // would return mostly the busiest venue.
         const string sql = """
             SELECT exchange, bucket_start, buy_volume_usd, sell_volume_usd,
                    buy_count, sell_count, max_buy_usd, max_sell_usd, vwap
@@ -152,9 +101,7 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
             ORDER BY exchange, bucket_start
             """;
 
-        // The bucket in progress is excluded here, in SQL, rather than trimmed after
-        // the fact. Doing it in the query is what makes the row limit mean "N usable
-        // buckets" — trimming afterwards would have silently returned N-1.
+        // The bucket in progress is excluded in SQL, so the row limit means N usable buckets.
         var openBucket = Buckets.FloorUtc(DateTime.UtcNow);
 
         var byVenue = new Dictionary<string, List<FlowBar>>(StringComparer.OrdinalIgnoreCase);
@@ -193,9 +140,6 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
 
         if (byVenue.Count == 0) return FlowBarSet.Empty;
 
-        // No post-fetch trimming: the query already excluded the bucket in progress.
-        // A second copy of that rule here would be a second place for it to drift, and
-        // the two disagreeing is how the row limit would quietly start meaning N-1.
         var result = byVenue.ToDictionary(
             kv => kv.Key,
             kv => (IReadOnlyList<FlowBar>)kv.Value,
@@ -207,25 +151,13 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
     public async Task<LiveBucketVolume> GetLiveBucketVolumeAsync(
         string symbol, CancellationToken ct = default)
     {
-        // The buy/sell split is NOT re-derived here. `NOT is_buyer_maker` is the taker
-        // buying, and that is the convention sql/017 aggregates flow_bars_15m with and
-        // every IngestionService normaliser maps onto. Writing the condition a second
-        // time is how a live reading and a settled one come to disagree about which
-        // side a print was on, so it is copied rather than reasoned out.
+        // `NOT is_buyer_maker` is the taker buying — the same convention sql/017 uses for
+        // flow_bars_15m, so live and settled readings agree on sides. All venues, matching
+        // how settled buckets are summed.
         //
-        // Across all venues, matching how the strategy sums settled buckets. Partitions
-        // are pruned by trade_time, so this touches at most today's and yesterday's.
-        // ROLLING 15 minutes, not the aligned bucket.
-        //
-        // Aligned was the first version and it has a hole: a spike at 15:23 is
-        // forgotten at 15:30 when the bucket rolls. On 2026-10-08 the $49.51M landed in
-        // the 15:15 bucket and CANDLE_REVERSAL opened trade #184 at 15:31:01 — 61
-        // seconds into the next bucket, with the accumulator back at zero and the
-        // cascade one minute behind it. A rolling window still sees it.
-        //
-        // Fifteen minutes because that is the width the $20M threshold was calibrated
-        // on. Changing the window without changing the threshold would silently change
-        // what the rule means.
+        // A rolling 15 minutes, not the aligned bucket: an aligned window forgets a spike
+        // the moment the bucket rolls. Fifteen minutes is the width the thresholds were
+        // calibrated on.
         const string sql = """
             SELECT COALESCE(SUM(quote_qty) FILTER (WHERE NOT is_buyer_maker), 0),
                    COALESCE(SUM(quote_qty) FILTER (WHERE     is_buyer_maker), 0),
@@ -284,5 +216,4 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
 
         return candles;
     }
-
 }

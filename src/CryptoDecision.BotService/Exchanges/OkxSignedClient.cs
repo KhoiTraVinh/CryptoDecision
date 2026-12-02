@@ -39,8 +39,6 @@ public sealed class OkxSignedClient(
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    // ── Public API ────────────────────────────────────────────────────────────
-
     /// <summary>GET a public (unauthenticated) endpoint.</summary>
     public Task<List<T>> GetPublicAsync<T>(string pathWithQuery, CancellationToken ct)
         => SendAsync<T>(HttpMethod.Get, pathWithQuery, body: null, signed: false, ct);
@@ -52,8 +50,6 @@ public sealed class OkxSignedClient(
     /// <summary>POST to an account endpoint, signed with the configured credentials.</summary>
     public Task<List<T>> PostPrivateAsync<T>(string path, object payload, CancellationToken ct)
         => SendAsync<T>(HttpMethod.Post, path, JsonSerializer.Serialize(payload, Json), signed: true, ct);
-
-    // ── Transport ─────────────────────────────────────────────────────────────
 
     private async Task<List<T>> SendAsync<T>(
         HttpMethod method, string pathWithQuery, string? body, bool signed, CancellationToken ct)
@@ -82,9 +78,8 @@ public sealed class OkxSignedClient(
                     "No OKX credentials are available, so no signed request can be made — "
                   + (credentials.DescribeRefusal() ?? "reason unknown."));
 
-            // OKX signs the timestamp, the verb, the path *including* its query
-            // string, and the raw request body — in that order, over the base64
-            // decoding of nothing: the secret is used as the raw HMAC key.
+            // OKX signs timestamp + verb + path *including* its query string + raw body,
+            // in that order. The secret is used as the raw HMAC key, not base64-decoded.
             var timestamp = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
             var prehash   = timestamp + method.Method.ToUpperInvariant() + pathWithQuery + (body ?? "");
 
@@ -127,12 +122,9 @@ public sealed class OkxSignedClient(
 
         if (envelope.Code != "0")
         {
-            // The outer code is often the useless half of the answer. OKX reports a
-            // batch that failed as code "1" with msg "All operations failed", and puts
-            // the reason a caller can act on in data[0].sCode / sMsg — so throwing on
-            // the outer pair alone reported every rejected order, whatever the cause,
-            // as "All operations failed". PlaceSwapMarketOrderAsync has a per-entry
-            // check for exactly this, and it never ran: this throw fires first.
+            // The outer code is often the useless half: a failed order comes back as code "1"
+            // "All operations failed", with the actionable reason in data[0].sCode / sMsg.
+            // Surface that here, since this throw fires before any caller's per-entry check.
             var entryCode    = (string?)null;
             var entryMessage = (string?)null;
 

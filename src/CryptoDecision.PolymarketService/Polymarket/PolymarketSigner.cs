@@ -15,11 +15,9 @@ namespace CryptoDecision.PolymarketService.Polymarket;
 ///   L2    - an HMAC-SHA256 over (timestamp + method + path + body), on every private call.
 ///   Order - an EIP-712 "Order" signature over the exchange contract's struct.
 ///
-/// Every constant here was read out of @polymarket/order-utils and @polymarket/clob-client
-/// rather than from memory, and both EIP-712 outputs were compared byte-for-byte against
-/// ethers v5 _signTypedData on a shared test key before this file was trusted. If you
-/// change a type name, a field order, or a domain string, that equivalence is gone - the
-/// CLOB will simply recover a different address and reject you with no useful error.
+/// Every constant matches @polymarket/order-utils and @polymarket/clob-client byte for
+/// byte. Change a type name, a field order or a domain string and the CLOB recovers a
+/// different address and rejects the request with no useful error.
 /// </summary>
 public sealed class PolymarketSigner
 {
@@ -47,8 +45,6 @@ public sealed class PolymarketSigner
         _chainId = chainId;
         Address = _key.GetPublicAddress();
     }
-
-    // -- L1: ClobAuth ---------------------------------------------------------
 
     /// <summary>
     /// Signs the ClobAuth struct that /auth/api-key and /auth/derive-api-key authenticate
@@ -97,8 +93,6 @@ public sealed class PolymarketSigner
         return SignRaw(raw);
     }
 
-    // -- L2: HMAC -------------------------------------------------------------
-
     /// <summary>
     /// The CLOB's HMAC signature. Two details that silently break it:
     ///  * the secret arrives base64-URL encoded, so '-' and '_' must be mapped back to
@@ -126,13 +120,6 @@ public sealed class PolymarketSigner
         return Convert.ToBase64String(digest).Replace('+', '-').Replace('/', '_');
     }
 
-    // -- Order ----------------------------------------------------------------
-
-    /// <summary>
-    /// Signs the exchange Order struct. <paramref name="negRisk"/> selects the verifying
-    /// contract: a neg-risk market signed against the ordinary exchange produces a
-    /// perfectly valid signature for the wrong contract, and is rejected.
-    /// </summary>
     /// <summary>The Order type string. Hashed for the typehash, and sent verbatim inside an ERC-7739 signature.</summary>
     private const string ModernOrderType =
         "Order(uint256 salt,address maker,address signer,uint256 tokenId,uint256 makerAmount," +
@@ -245,6 +232,11 @@ public sealed class PolymarketSigner
         return result;
     }
 
+    /// <summary>
+    /// Signs the exchange Order struct. <paramref name="negRisk"/> selects the verifying
+    /// contract: a neg-risk market signed against the ordinary exchange produces a valid
+    /// signature for the wrong contract, and is rejected.
+    /// </summary>
     public string SignOrder(OrderStruct order, bool negRisk)
     {
         if (order.SignatureType == SignatureTypePoly1271)
@@ -252,11 +244,9 @@ public sealed class PolymarketSigner
 
         var exchange = negRisk ? _negRiskExchange : _exchange;
 
-        // Two genuinely different structs, not two versions of one. The modern contracts
-        // dropped taker/expiration/nonce/feeRateBps and added timestamp/metadata/builder;
-        // the typehash of each was found in the bytecode of exactly the contracts that
-        // use it, so this is not a guess. Signing the old shape at a modern exchange gets
-        // "invalid order version, please use the latest clob-client".
+        // Two different structs, not two versions of one: the modern contracts dropped
+        // taker/expiration/nonce/feeRateBps and added timestamp/metadata/builder. Signing
+        // the legacy shape at a modern exchange gets "invalid order version".
         var (fields, values) = exchange.Modern ? ModernOrder(order) : LegacyOrder(order);
 
         var raw = new TypedDataRaw
@@ -316,7 +306,7 @@ public sealed class PolymarketSigner
         new MemberValue { TypeName = "bytes32", Value = Convert.FromHexString(o.Builder[2..]) },
     ]);
 
-    /// <summary>The pre-2026 struct — typehash 0xa852566c…9767c, still used by the legacy exchanges.</summary>
+    /// <summary>The legacy struct — typehash 0xa852566c…9767c, used by the legacy exchanges.</summary>
     private static (MemberDescription[], MemberValue[]) LegacyOrder(OrderStruct o) =>
     ([
         new MemberDescription { Name = "salt",          Type = "uint256" },

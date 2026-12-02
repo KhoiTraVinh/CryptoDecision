@@ -4,15 +4,8 @@ using Npgsql;
 
 namespace CryptoDecision.BotService.ClientApi;
 
-/// <summary>
-/// A linked customer key, as the API reports it. Never carries the secret.
-/// </summary>
-/// <param name="AccountId">
-/// Which account the bearer token belongs to. Carried on the record rather than
-/// looked up again because every caller that authenticates immediately needs it: the
-/// client API serves handsets for every account from one process, so "which account"
-/// is the first thing it must know and the easiest thing to get wrong.
-/// </param>
+/// <summary>A linked key as the API reports it. Never carries the secret.</summary>
+/// <param name="AccountId">The account the bearer token belongs to.</param>
 public sealed record ClientLink(
     int AccountId,
     string ApiKeyMasked,
@@ -21,17 +14,11 @@ public sealed record ClientLink(
     DateTime LinkedAt);
 
 /// <summary>
-/// Reads and writes <c>client_link</c>: one row per trading account.
+/// Reads and writes <c>client_link</c>: one row per trading account (id = bot_config.id).
 ///
-/// It held exactly one row until 057, enforced by a CHECK in the database. That was
-/// right while the operator's key was the only key, and became the wrong shape the
-/// day a customer was handed the app -- their link would have overwritten the
-/// operator's, moved the bot onto their funds, and logged nothing alarming.
-///
-/// Secret and passphrase are AES-GCM ciphertext under <c>ClientApi:EncryptionKey</c>,
-/// which lives in the environment and never in the database, so a dump of this table
-/// alone yields nothing usable. The bearer token is stored only as its SHA-256, so the
-/// table cannot be used to impersonate the handset either.
+/// Secret and passphrase are AES-GCM ciphertext under <c>ClientApi:EncryptionKey</c>, which
+/// lives in the environment, never in the database. The bearer token is stored only as its
+/// SHA-256. A dump of this table alone yields nothing usable.
 /// </summary>
 public sealed class ClientLinkStore
 {
@@ -65,10 +52,8 @@ public sealed class ClientLinkStore
 
     /* ── Crypto ─────────────────────────────────────────────────────────── */
 
-    // nonce (12) ‖ tag (16) ‖ ciphertext, base64. Packed together because the nonce
-    // must be fresh per encryption and is useless to an attacker, so storing it
-    // beside the ciphertext costs nothing and saves a second column that could get
-    // out of step with this one.
+    // nonce (12) ‖ tag (16) ‖ ciphertext, base64. The nonce is fresh per encryption and
+    // safe to store beside the ciphertext.
     private string Encrypt(string plain)
     {
         var nonce = RandomNumberGenerator.GetBytes(12);
@@ -109,23 +94,11 @@ public sealed class ClientLinkStore
     /* ── Commands ───────────────────────────────────────────────────────── */
 
     /// <summary>
-    /// The account a new link should attach to, or null when every provisioned
-    /// account already has a key.
-    ///
-    /// Two rules, in order:
-    ///
-    ///   1. If this OKX key is already linked, it keeps the account it has. Without
-    ///      this a customer reinstalling the app would consume a second slot, or hit
-    ///      the unique index and be told their own key is in use.
-    ///   2. Otherwise the lowest PROVISIONED account with no key. "Provisioned" means
-    ///      a bot_config row exists, which is deliberate: accounts are created by an
-    ///      operator alongside the container that will trade them, so a stranger with
-    ///      the tunnel URL cannot call /api/link and conjure an account that nothing
-    ///      is running for.
-    ///
-    /// Returning null rather than inventing an id is the point. The alternative --
-    /// allocating the next integer -- writes a key that no process is watching, and
-    /// the customer sees a successful link followed by a bot that never trades.
+    /// The account a new link should attach to, or null when every provisioned account
+    /// already has a key:
+    ///   1. a key that is already linked keeps its account (e.g. after an app reinstall);
+    ///   2. otherwise the lowest provisioned account (a bot_config row exists) with no key.
+    /// Never invents an id: a key on an account no container trades would never trade.
     /// </summary>
     public async Task<int?> AllocateAccountAsync(string apiKey, CancellationToken ct)
     {
@@ -149,13 +122,7 @@ public sealed class ClientLinkStore
         return result is null or DBNull ? null : (int)result;
     }
 
-    /// <summary>
-    /// Attaches a key to one account and returns a fresh bearer token for the handset.
-    ///
-    /// The account id is supplied rather than assumed. It used to be the literal 1,
-    /// which meant a second customer's link silently took over the first's account --
-    /// the failure this whole change exists to remove.
-    /// </summary>
+    /// <summary>Attaches a key to one account and returns a fresh bearer token for the handset.</summary>
     public async Task<string> LinkAsync(
         int accountId,
         string apiKey, string secret, string passphrase,
@@ -204,11 +171,8 @@ public sealed class ClientLinkStore
     /* ── Queries ────────────────────────────────────────────────────────── */
 
     /// <summary>
-    /// The link for a bearer token, or null if the token does not match.
-    ///
-    /// Looked up by token alone now that there is more than one row: the token IS the
-    /// statement of which account the caller is, and 057 made token_hash unique so
-    /// that claim cannot be ambiguous.
+    /// The link for a bearer token, or null if none matches. token_hash is unique, so the
+    /// token alone identifies the account.
     /// </summary>
     public async Task<ClientLink?> GetByTokenAsync(string token, CancellationToken ct)
     {
@@ -234,9 +198,8 @@ public sealed class ClientLinkStore
     }
 
     /// <summary>
-    /// The decrypted credentials for ONE account, for the code that actually trades.
-    /// Separate from <see cref="GetByTokenAsync"/> so that everything serving the app
-    /// works with a type that cannot leak a secret into a log line or a JSON response.
+    /// Decrypted credentials for one account. Kept separate from <see cref="GetByTokenAsync"/>
+    /// so code serving the app only ever holds a type that cannot leak a secret.
     /// </summary>
     public async Task<(string ApiKey, string Secret, string Passphrase)?> GetCredentialsAsync(
         int accountId, CancellationToken ct)

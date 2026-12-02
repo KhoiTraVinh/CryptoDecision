@@ -101,10 +101,8 @@ try
 
 
     // ─── Health checks ─────────────────────────────────────────────────────────
-    // Two checks that fail in opposite directions. "channels" catches Kafka falling
-    // behind the socket; "feeds" catches the socket delivering nothing, which leaves the
-    // channels EMPTY and therefore reads as healthy to the first check. The second one is
-    // the failure this service actually has.
+    // Two checks that fail in opposite directions: "channels" catches Kafka falling behind
+    // the socket; "feeds" catches the socket delivering nothing, which leaves channels empty.
     builder.Services.AddHealthChecks()
         .AddCheck<ChannelHealthCheck>("channels")
         .AddCheck<FeedLivenessHealthCheck>("feeds");

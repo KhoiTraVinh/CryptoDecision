@@ -10,16 +10,10 @@ namespace CryptoDecision.PolymarketService.Polymarket;
 /// A three-call Polygon JSON-RPC client, used only to answer one question before the
 /// first order: can this account actually trade through the configured exchange?
 ///
-/// Why not just ask the CLOB. Its /balance-allowance endpoint reports the LEGACY
-/// USDC.e collateral. Measured on a live account holding $45.00 of pUSD with unlimited
-/// approvals to the current exchanges, that endpoint returned
-/// {"balance":"0","allowances":{...all zero}} - a funded, fully approved account looked
-/// identical to an empty one. Guarding on that number refuses to start a bot that would
-/// have worked perfectly.
-///
-/// So the collateral token is not hardcoded here either. It is read from the exchange
-/// contract itself with getCollateral(), which makes the check correct on whichever
-/// rails the configured exchange happens to be on.
+/// Not the CLOB's /balance-allowance: it reports the legacy USDC.e collateral, so a funded,
+/// fully approved pUSD account reads as empty. The collateral token is read from the
+/// exchange contract with getCollateral(), so the check follows whichever rails the
+/// configured exchange is on.
 /// </summary>
 public sealed class ChainClient(
     HttpClient http,
@@ -77,13 +71,10 @@ public sealed class ChainClient(
     }
 
     /// <summary>
-    /// The exchange's own EIP-712 domain, read with ERC-5267 eip712Domain().
-    ///
-    /// Asking rather than hardcoding, because this is exactly what broke: the current
-    /// exchanges report version "2" where every published client still signs "1", and
-    /// the CLOB rejects the result with "invalid order version, please use the latest
-    /// clob-client". The old contracts do not implement ERC-5267 at all, so a null here
-    /// means "assume the documented v1 domain".
+    /// The exchange's own EIP-712 domain, read with ERC-5267 eip712Domain() rather than
+    /// hardcoded: the current exchanges report version "2" where published clients sign
+    /// "1", and the CLOB rejects the mismatch. Legacy contracts do not implement ERC-5267,
+    /// so null means "assume the documented v1 domain".
     /// </summary>
     public async Task<(string Name, string Version)?> ReadEip712DomainAsync(string exchange, CancellationToken ct)
     {

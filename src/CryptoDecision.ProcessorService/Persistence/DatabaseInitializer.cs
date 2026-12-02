@@ -3,24 +3,10 @@ using Npgsql;
 namespace CryptoDecision.ProcessorService.Persistence;
 
 /// <summary>
-/// Manages all DDL for the ProcessorService schema.
-///
-/// Tables:
-///   trades              — RANGE-partitioned by trade_time (daily partitions)
-///   klines_1m           — 1-minute OHLCV candles (not partitioned; low volume)
-///   daily_feature_table — aggregated per-symbol, per-day features
-///
-/// A prediction_table was created here too, "populated by a downstream ML service
-/// (read by ApiService)". Both of those were deleted; the DDL was not, so every
-/// boot re-created an empty table with two ALTERs and an index that no line of code
-/// has read or written since. The table is left alone on existing databases rather
-/// than dropped — an unused table costs nothing, and a DROP in a boot path is not
-/// a thing to run against a live account.
-///
-/// Partition strategy: daily (not monthly) for trades because:
-///   • Easier to drop old days (just DROP TABLE partition)
-///   • Query planner prunes by date for recent-window queries (last 24h)
-///   • Binance generates ~500k trades/day per symbol → daily is right-sized
+/// Owns the base schema: trades (RANGE-partitioned daily by trade_time, so old days drop
+/// as whole partitions and recent-window queries prune), klines_1m and daily_feature_table,
+/// plus the bot_config / bot_trades columns the bot selects by name. Everything is
+/// IF NOT EXISTS, so it is safe on a fresh volume and on a preserved one.
 /// </summary>
 public sealed class DatabaseInitializer(
     NpgsqlDataSource dataSource,
@@ -145,16 +131,10 @@ public sealed class DatabaseInitializer(
     }
 
     /// <summary>
-    /// Add bot_config columns that newer bot builds read.
-    ///
-    /// BotConfigRepository selects these by name, so a database that predates them
-    /// fails the whole config read and the bot cannot start at all. Applying them
-    /// here means a preserved postgres_data volume self-heals on boot instead of
-    /// requiring the operator to remember a manual migration.
-    ///
-    /// bot_config is created by the sql/ bootstrap scripts, which only run on an
-    /// empty volume — hence the to_regclass guard for a fresh database where this
-    /// runs before those scripts have created the table.
+    /// Add bot_config columns the bot reads. BotConfigRepository selects them by name, so a
+    /// missing one fails the whole config read and the bot never starts; mirroring them here
+    /// lets a preserved volume self-heal on boot. The to_regclass guard covers a fresh
+    /// database where the sql/ scripts have not created the table yet.
     /// </summary>
     private static async Task EnsureBotConfigColumnsAsync(NpgsqlConnection conn, CancellationToken ct)
     {
@@ -221,18 +201,8 @@ public sealed class DatabaseInitializer(
     }
 
     /// <summary>
-    /// Create bot_trades and every column newer bot builds read.
-    ///
-    /// This table was only ever created by sql/008_bot_trades.sql, which — unlike
-    /// 001-005 and 009-011 — is not mounted into docker-entrypoint-initdb.d, and
-    /// nothing created it at runtime. So a clean postgres_data volume had no
-    /// bot_trades at all: the bot's startup recovery reads it, that read is
-    /// deliberately fatal, and the container crash-looped with no way out short of
-    /// applying migrations by hand. The running database only worked because it had
-    /// been migrated manually.
-    ///
-    /// Everything here is IF NOT EXISTS, so it is equally correct on a fresh volume
-    /// and on one that already has the columns from sql/014-016.
+    /// Create bot_trades and every column the bot reads. The bot's startup recovery read
+    /// of this table is deliberately fatal, so it must exist before the bot starts.
     /// </summary>
     private static async Task EnsureBotTradesAsync(NpgsqlConnection conn, CancellationToken ct)
     {
@@ -295,11 +265,8 @@ public sealed class DatabaseInitializer(
                 ADD COLUMN IF NOT EXISTS entry_path       TEXT;
             """, ct);
 
-        // One current verdict per strategy. Mirrored from sql/034 for the same reason
-        // the bot_config columns are: a preserved volume that has not had the migration
-        // applied would fail every verdict write, and those writes are wrapped in
-        // SafeRecordAsync -- so it would fail SILENTLY, every cycle, leaving the one
-        // surface an operator reads frozen at whatever it last held.
+        // One current verdict per strategy. Mirrored from sql/034: verdict writes go through
+        // SafeRecordAsync, so a missing table would fail silently every cycle.
         await Exec(conn, """
             CREATE TABLE IF NOT EXISTS strategy_verdicts (
                 strategy     TEXT         PRIMARY KEY,
@@ -330,8 +297,6 @@ public sealed class DatabaseInitializer(
             """, ct);
     }
 
-    // ── Deduplication index ───────────────────────────────────────────────────
-
     private static async Task EnsureDedupIndexAsync(NpgsqlConnection conn, CancellationToken ct)
     {
         // trade_time must be included because the table is RANGE-partitioned by it.
@@ -342,11 +307,9 @@ public sealed class DatabaseInitializer(
             """, ct);
     }
 
-    // ── Partition management ──────────────────────────────────────────────────
-
     public async Task EnsureDailyPartitionsAsync(NpgsqlConnection conn, CancellationToken ct)
     {
-        // Maintain: yesterday, today, tomorrow (rolling 3-day window)
+        // Yesterday through the day after tomorrow.
         var days = new[] { -1, 0, 1, 2 };
         foreach (var offset in days)
             await EnsureDailyPartitionAsync(conn, DateTime.UtcNow.Date.AddDays(offset), ct);

@@ -5,43 +5,27 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 namespace CryptoDecision.BotService.Health;
 
 /// <summary>
-/// Reports unhealthy when the trading loop has stopped turning.
+/// Reports unhealthy when the trading loop has stopped turning — a stall a database
+/// reachability check cannot see, since the process stays alive.
 ///
-/// On 2026-08-22 the loop stopped for 64 minutes: no exception, no restart, exit code
-/// zero, and the container reported healthy for every one of those minutes. The health
-/// endpoint checked one thing — that postgres was reachable — which proves the process
-/// is alive and says nothing about whether it is doing the job it exists to do. A bot
-/// that can query the database and never places an order is indistinguishable, to that
-/// check, from one trading normally.
-///
-/// The information was never missing. <see cref="BotStateService.LastEvalAt"/> holds it
-/// in memory and bot_config.last_heartbeat holds it on disk. Nothing turned either of
-/// them into a signal, so the only detection path was a human noticing on the
-/// exchange that nothing had traded.
-///
-/// This asks the in-process clock rather than the database on purpose: the failure to
-/// catch is the loop not running, and a check that depends on the loop's own writes
-/// having succeeded is testing two things at once. It also keeps the endpoint free of a
-/// database round trip every thirty seconds.
+/// Reads the in-process <see cref="BotStateService.LastEvalAt"/> rather than the database
+/// heartbeat: the failure to catch is the loop not running, and a check that depends on the
+/// loop's own writes would test two things at once.
 /// </summary>
 public sealed class TradingLoopHealthCheck(BotStateService state) : IHealthCheck
 {
     public Task<HealthCheckResult> CheckHealthAsync(
         HealthCheckContext context, CancellationToken cancellationToken = default)
     {
-        // A bot the operator stopped is not a sick bot. Failing here would make
-        // "stopped on purpose" and "stalled" the same colour, which is the mistake
-        // this check exists to undo.
+        // A bot the operator stopped is not a stalled bot.
         if (!state.IsRunning)
             return Task.FromResult(HealthCheckResult.Healthy("Bot is stopped."));
 
         var window  = BotLiveness.StaleAfter(state.Options.EvalIntervalSeconds);
         var lastEval = state.LastEvalAt;
 
-        // Running but no cycle has begun yet. Measured from when it started running,
-        // because "never evaluated" must not be a permanent free pass — a loop that
-        // hangs before its first cycle is exactly the case a null check would excuse
-        // forever.
+        // No cycle has begun yet. Measured from when it started running, so a loop that
+        // hangs before its first cycle is not excused forever.
         if (lastEval is null)
         {
             var since = state.RunningSince;
@@ -63,9 +47,8 @@ public sealed class TradingLoopHealthCheck(BotStateService state) : IHealthCheck
             return Task.FromResult(HealthCheckResult.Healthy(
                 "Trading loop is turning.", Data(stale, window, lastEval)));
 
-        // 503 from the endpoint, so the container's wget healthcheck fails and docker
-        // marks it unhealthy. Note that docker does not restart an unhealthy container
-        // on its own — this makes the stall visible, it does not repair it.
+        // 503: docker marks the container unhealthy but does not restart it on its own.
+        // This makes the stall visible; it does not repair it.
         return Task.FromResult(HealthCheckResult.Unhealthy(
             $"Trading loop last began a cycle {stale.TotalSeconds:F0}s ago, over the " +
             $"{window.TotalSeconds:F0}s allowed for an evaluation interval of " +

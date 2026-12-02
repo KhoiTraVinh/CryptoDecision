@@ -1,360 +1,100 @@
 namespace CryptoDecision.Shared.Signals;
 
 /// <summary>
-/// Which rule turns flow into an entry.
+/// Which rule turns market data into an entry.
 ///
-/// NUMBERING STARTS AT 2, ON PURPOSE. ZScore (0) and OfiMagnitude (1) were removed on
-/// 2026-09-18 and the survivors keep the values they had. Renumbering would silently
-/// change what an existing `entry_mode` string or a stored integer resolves to, and this
-/// repository has already been bitten twice by a configured mode differing from the
-/// running one. The gap is cheaper than the reassignment.
-///
-/// Why they went: z tracks the past — aggregate z correlates +0.467 with the PRECEDING
-/// hour's return and −0.116 with the following one — and OfiMagnitude was never promoted
-/// past the experiment. What justified keeping them implemented was the ability to
-/// compare rules over the same history, and the backtester that did the comparing was
-/// deleted on 2026-09-11. Keeping ~660 lines reachable only through a config typo is not
-/// optionality, it is surface. `git log` has them if they are ever wanted back.
+/// Numbering starts at 2 on purpose: removed modes held 0 and 1, and renumbering would
+/// change what a stored integer or configured mode resolves to.
 /// </summary>
 public enum FlowEntryMode
 {
     /// <summary>
     /// Buy the dip: go long once price has fallen at least
     /// <see cref="FlowSignalOptions.ReversalDropPct"/> over the last
-    /// <see cref="FlowSignalOptions.ReversalBars"/> closed candles. No order flow in
-    /// it at all — only price.
-    ///
-    /// Long only. The short arm was deleted on 2026-11-14; see ScoreReversal for what
-    /// it was and why it is not simply the dip threshold with the sign flipped.
-    ///
-    /// The two thresholds are different numbers because the two sides are not
-    /// symmetric: the dip pays from 0.60% and the rally does not pay until 1.00%.
-    /// The table for each is on the option it belongs to.
-    ///
-    /// It is here because the flow data does not contain direction. Over 1,496 buckets
-    /// aggregate OFI correlates −0.015 with the next hour's signed return, and four
-    /// rules built on flow (z-score, OFI sign flip, volume burst, prior-return
-    /// momentum) all landed within noise of going long at random. Price's own recent
-    /// shape carries more than the flow does.
-    ///
-    /// Measured on the 30-minute change into the entry, return from the next candle's
-    /// open:
-    ///
-    ///     prior 30m       n       +30m     +1h      +2h    hit@1h
-    ///     fell >=0.60%   IN  78  +0.237  +0.249  +0.181   61.5%
-    ///                    OOS 40  +0.115  +0.208  +0.026   65.0%
-    ///     fell 0.35-0.60 IN  75  +0.026  -0.044  -0.197   42.7%
-    ///                    OOS 61  +0.013  +0.062  +0.014   52.5%
-    ///     ROSE           IN 291  -0.021  -0.066  -0.049   43.0%
-    ///                    OOS 228 -0.023  -0.068  -0.036   43.9%
-    ///
-    /// The 0.60% threshold is where it starts working and is not a tuned value — the
-    /// band below it flips sign between halves, and the band above is positive at
-    /// every horizon in both halves at better than 60% hit. At one hour it returns
-    /// three times the 7 bps round trip.
-    ///
-    /// The bottom row is the same finding from the other side: buying after a RISE
-    /// loses, in both halves, at every horizon, on n=519. Refusing those is half of
-    /// what this mode does, and it costs nothing because it prevents trades rather
-    /// than creating them.
-    ///
-    /// Long only. Shorting after a rise is the mirror image and measures +0.066/+0.068
-    /// at one hour — real, but sitting exactly on the 0.070% round trip, so it pays
-    /// the exchange rather than the account.
-    ///
-    /// The honest discount: SOL rose 12.65% over the sample, about 0.044% of drift per
-    /// hour. Perhaps a fifth of the one-hour figure is the market going up rather than
-    /// the pattern working, and none of this has been seen in a falling market.
+    /// <see cref="FlowSignalOptions.ReversalBars"/> closed candles. Price only; long only.
     /// </summary>
     CandleReversal = 2,
 
     /// <summary>
-    /// Enter WITH the side that dominated the last closed bucket: buy volume at least
-    /// <see cref="FlowSignalOptions.RatioMinimum"/> times sell volume (or the reverse
-    /// for a short), on at least <see cref="FlowSignalOptions.RatioMinVolumeUsd"/> of
-    /// notional. Price is not consulted at all.
-    ///
-    /// The opposite sign to every rule above it, and the first to enter with the tape
-    /// rather than against it. See <see cref="CrossVenueFlowScorer.ScoreFlowRatio"/>
-    /// for the measurement, including why it does not contradict the finding that
-    /// aggregate OFI carries no direction: that figure averages the whole
-    /// distribution, and this rule only reads its extreme tail.
-    ///
-    /// Wants the ATR geometry, which since 2026-09-19 is the only one there is. Entering
-    /// with the dominant side puts price at the edge of its own range, so the range
-    /// geometry's boundary target sat almost on top of the entry and failed MinRewardRisk
-    /// — that is why it was deleted despite measuring better on its own terms, and the
-    /// tables are in HYPOTHESES.md under "Removed features". A 2.00% stop floor with
-    /// TargetRiskMultiple 2.0 gives the 2%/4% pair this was measured on.
+    /// Enter with the heavier side of a bucket whose notional reaches
+    /// <see cref="FlowSignalOptions.RatioHighVolumeUsd"/>. Price is not consulted.
     /// </summary>
     FlowRatio = 3,
 }
 
-// The block below documents FlowSignalOptions and lived at the top of this file, above
-// `public enum FlowEntryMode` -- so every <param> tag described a parameter the enum
-// does not have, and the summary called the enum "tunable thresholds for
-// CrossVenueFlowScorer". Tooling showed nothing on the record and the wrong text on the
-// enum. Moved 2026-09-12; no wording changed.
-
-/// <summary>
-/// Tunable thresholds for <see cref="CrossVenueFlowScorer"/>.
-///
-/// Every field here is a parameter rather than a constant because every one of
-/// them used to be a hand-picked literal deployed against real funds without ever
-/// being tested — 62 and 38 for the entry thresholds, 0.15 for the dead zone,
-/// 25/25/20/15/15 for the composite weights. None of those numbers had units and
-/// none had a derivation. Binding them as one record is what makes a threshold in
-/// production traceable to the measurement that chose it rather than to something that
-/// sounded reasonable; the sweeps themselves are in HYPOTHESES.md, each with its
-/// decision rule fixed in advance.
-///
-/// The defaults below are starting points, not recommendations.
-/// </summary>
+/// <summary>Tunable thresholds for <see cref="CrossVenueFlowScorer"/>.</summary>
 public sealed record FlowSignalOptions(
 
-    /// <summary>
-    /// Which rule decides an entry. See <see cref="FlowEntryMode"/>.
-    ///
-    /// FlowRatio, because that is what production runs. It defaulted to ZScore on the
-    /// argument that "nothing changes unless it is configured" — which was right while
-    /// ZScore was the deployed rule and became the drift it was written to prevent the
-    /// moment appsettings moved to FlowRatio: a backtest taken without an explicit mode
-    /// measured the retired rule and reported it as the strategy.
-    ///
-    /// The other three modes stay implemented and one config edit away. Keeping them
-    /// costs nothing and is what lets the rules be compared on the same history
-    /// rather than one silently replacing another.
-    /// </summary>
+    /// <summary>Which rule decides an entry.</summary>
     FlowEntryMode EntryMode               = FlowEntryMode.FlowRatio,
-
 
     /// <summary>
     /// Minimum fall, in percent, over <see cref="ReversalBars"/> closed candles before
-    /// <see cref="FlowEntryMode.CandleReversal"/> will go long.
-    ///
-    /// 0.60 is where the effect starts rather than where it is largest: the 0.35-0.60
-    /// band flips sign between sample halves while everything at or beyond 0.60 is
-    /// positive at every horizon in both. Lowering it to catch more trades reaches
-    /// straight into the band that does not work.
+    /// <see cref="FlowEntryMode.CandleReversal"/> goes long.
     /// </summary>
     double  ReversalDropPct               = 0.60,
 
-    /// <summary>
-    /// Closed 15-minute candles the FALL is measured over. 2 = 30 minutes.
-    /// The only window this rule has, since the short arm went on 2026-11-14.
-    /// </summary>
+    /// <summary>Closed 15-minute candles the fall is measured over. 2 = 30 minutes.</summary>
     int     ReversalBars                  = 2,
 
     /// <summary>
-    /// Refuse an entry when the mean size of a filled trade over the rolling 15 minutes
-    /// is below this many USD. 0 disables it.
-    ///
-    /// Operator's reading, 2026-11-16: the tape is sometimes flooded with small orders,
-    /// and entering into that is how the losses came. The causal story is the operator's;
-    /// what is measured here is only whether the OBSERVABLE pattern predicts anything.
-    ///
-    /// It does, and it is the best-powered signal this project has tested. Over 8,853
-    /// rolling windows, forward 60-minute return by mean-trade-size quintile, split in
-    /// half by time:
-    ///
-    ///     Q1  $239   -0.1244  /  -0.3352   &lt;- worst in BOTH halves
-    ///     Q2  $293   -0.0626  /  -0.2222
-    ///     Q3  $337   -0.0278  /  -0.1522
-    ///     Q4  $394   -0.0418  /  -0.1295
-    ///     Q5  $521   -0.0607  /  -0.2947
-    ///
-    /// Everything is negative because SOL fell across the sample; the comparison is
-    /// between cells. Q1 is worst in both halves, which a trend filter, a post-stop side
-    /// block and an order-flow divergence test all failed to do in this same project.
-    ///
-    /// On live trades it is thinner but points the same way: of the 24 CANDLE_REVERSAL
-    /// trades with tick data, the 4 taken under $272 took 3 of the 4 stop-outs and won
-    /// none. At a 17% base rate that lands by chance about 0.8% of the time.
-    ///
-    /// NOT measured on the waiver path, and it would not bind there anyway: every
-    /// HIGH_VOLUME entry with tick data sat between $338 and $578, because a volume
-    /// spike is made of larger trades. This is a dip-rule gate in practice.
-    ///
-    /// SEPARATELY MEASURED AND REJECTED, so it is not retried: order-flow divergence —
-    /// buy volume heavy while price falls — happens in 31% of windows and its forward
-    /// return REVERSES SIGN between halves (+0.0844 then -0.1624). The absorbing states
-    /// were also less negative than the matching ones, the opposite of the hypothesis.
+    /// Refuse a dip entry when the mean filled-trade size over the rolling 15 minutes is
+    /// below this many USD — a tape flooded with small orders. 0 disables it.
     /// </summary>
     decimal MinAvgTradeUsd                = 0m,
 
     /// <summary>
-    /// For <see cref="FlowEntryMode.FlowRatio"/>: bucket notional at or above which the
-    /// ratio test is SKIPPED and the entry is taken with whichever side traded more,
-    /// however narrow its lead. 0 disables the exception and leaves the ratio in charge.
-    ///
-    /// The idea is to catch a news print — a bucket so large that the event itself is
-    /// the signal — and ride it rather than waiting for a 2.1:1 lean that a stampede
-    /// never produces. The mechanism is real and visible in the data: ratio FALLS as
-    /// volume rises (mean 1.40 under $5M against 1.19-1.31 over $30M), so the two rules
-    /// are nearly disjoint and this one does reach buckets the ratio never will —
-    /// only 1 of the 42 buckets over $20M also cleared 2.1:1.
-    ///
-    /// IT FAILED ITS PRE-TEST. Measured on 1,770 buckets, 2026-08-21 to 2026-09-11,
-    /// entering 18 minutes after the bucket opens (close plus the settle wait) and
-    /// holding 12 hours, signed to the dominant side:
-    ///
-    ///     threshold    n     +1h      +12h    1st half   2nd half   less top 1
-    ///       12M      112   -0.162   -0.035    +0.013     -0.182      -0.104
-    ///       15M       76   +0.062   -0.032    +0.076     -0.330      -0.137
-    ///       20M       41   +0.160   +0.141    +0.276     -0.341      -0.054
-    ///       25M       25   +0.004   -0.174    -0.166     -0.197      -0.527
-    ///       30M       18   -0.048   -0.239    -0.252     -0.201      -0.823
-    ///
-    /// 20M is a single positive cell between negative neighbours, which is the shape
-    /// this repository has taught itself to distrust — 15M and 25M are both negative and
-    /// each is further from 20M than 20M is from zero. The last column is the decisive
-    /// one: at EVERY threshold, including the chosen one, removing the single best trade
-    /// turns the mean negative. And the second half is negative everywhere.
-    ///
-    /// For comparison, on the same rows and the same arithmetic, the ratio rule that is
-    /// already running: n 45, +0.838% at 12h, 56.8% hit, +1.631 / +0.385 across halves,
-    /// +0.712 after removing its best trade. It passes all three checks; this passes one.
-    ///
-    /// A weaker ratio filter on top does not rescue it. Within the 20M buckets, by ratio
-    /// band: &lt;1.2 gives +0.202, 1.2-1.4 +0.200, 1.4-1.6 +0.866, and 1.6+ gives
-    /// **-1.004** — the wrong way round, on 6 to 17 observations a band, with every band
-    /// flipping sign between halves.
-    ///
-    /// The one number that is not bad is +0.160% at ONE hour, which is better than the
-    /// ratio rule's +0.139% at the same horizon. If this rule has anything in it, it is
-    /// a fast trade, and the machinery around it is built for a 12-hour hold that costs
-    /// roughly 63 bps in funding — which is most of what a 12-hour edge of 14 bps would
-    /// ever earn. Judging it on the shipped exits is judging it on the wrong exits.
-    ///
-    /// Shipped on the operator's decision with all of the above stated, in paper mode,
-    /// as H11 in HYPOTHESES.md. Set to 0 to remove it.
+    /// For <see cref="FlowEntryMode.FlowRatio"/>: bucket notional at or above which an
+    /// entry is taken with whichever side traded more. This is the rule's only trigger;
+    /// 0 disables it entirely.
     /// </summary>
     decimal RatioHighVolumeUsd            = 20_000_000m,
 
-
     /// <summary>
     /// For <see cref="FlowEntryMode.FlowRatio"/>: minutes to wait after a bucket closes
-    /// before trusting its numbers.
-    ///
-    /// Closed is not settled. Trades arrive late and the aggregation worker folds them
-    /// in on a two-minute cycle, so a just-closed bucket is still moving. Measured cost
-    /// of the wait, as entry price given up: 0.001R at one minute, 0.016R at three,
-    /// 0.020R at five — against a measured edge of 0.379R. Three minutes buys a settled
-    /// number for 4% of the edge.
+    /// before trusting it, since late trades are still being folded in.
     /// </summary>
     int     RatioSettleMinutes            = 3,
 
     /// <summary>
     /// For <see cref="FlowEntryMode.CandleReversal"/>: rolling 15-minute notional at or
-    /// above which the dip rule will NOT open a position. 0 disables the cap.
-    ///
-    /// The cap is a MAXIMUM, which is the opposite of the intuition one brings to a
-    /// volume filter. Buying a fall works in quiet tape and stops working in a busy one,
-    /// and the gradient over all 116 closed CANDLE_REVERSAL trades is monotone — mean R
-    /// by notional in the 30 minutes before entry:
-    ///
-    ///     &lt; $10M   n 36   +0.0754      $20-40M   n 24   -0.0336
-    ///     $10-20M   n 43   +0.0374      &gt;= $40M   n 13   -0.2106
-    ///
-    /// Four buckets, monotone, no cell out of order. It separates on the 15-minute
-    /// window the bot can actually read live, in BOTH sample halves, at every threshold
-    /// from $8M to $20M — the trades above the line total negative R in all ten cells
-    /// tested. At $10M it removes 31 of 116 entries carrying -4.720R and leaves 85
-    /// carrying +5.496R.
-    ///
-    /// The mechanism is the one the waiver is built on, read from the other side. A
-    /// 15-minute window trading this much is a flush, and a flush is exactly when "price
-    /// fell 0.60% over two bars" stops describing a dip and starts describing the
-    /// beginning of a move. The dip rule reads no flow at all, so without this it cannot
-    /// see the difference.
-    ///
-    /// $10M IS NOT MEASURED AS AN OPTIMUM and the data cannot pick one: every threshold
-    /// tested improves what is kept, so the curve is monotone and its argmax is just the
-    /// most aggressive setting. $10M is half the news-print threshold and near the median
-    /// entry, which thins the dip rule by about a quarter rather than gutting it. H40 in
-    /// HYPOTHESES.md carries the tables and the decision rule.
-    ///
-    /// Measured on ALIGNED buckets and enforced on the ROLLING window, which are not the
-    /// same instrument. The rolling reading is the one the waiver uses and is never lower
-    /// than the aligned one by much, but the threshold was fitted on the aligned series
-    /// and that is a known, unquantified seam.
+    /// above which the dip rule will not open a position. It is a maximum: a fall in a
+    /// flush is the start of a move, not a dip. 0 disables the cap.
     /// </summary>
     decimal MaxEntryVolumeUsd             = 0m)
 {
     /// <summary>
-    /// How many closed buckets to load before scoring.
-    ///
-    /// This was <c>SignalBars + BaselineBars</c> — 4 + 44 — because ZScore standardised a
-    /// 4-bucket window against 44 buckets of trailing history. Neither rule that survives
-    /// reads a baseline: FlowRatio needs exactly one closed bucket and CandleReversal
-    /// reads candles, not flow.
-    ///
-    /// It stays at 48 all the same, and the number is now honest about what it is: the
-    /// depth of history the repository fetch asks for, not a statistical window. Two
-    /// things still depend on it — the OFI exit sums <c>FlowOfiBars</c> buckets, and
-    /// sql/021's readiness view calls a symbol ready at 48 — so shrinking it is a change
-    /// to those, not a tidy-up, and wants its own reason.
+    /// How many closed buckets to load. The OFI exit window and the readiness view in
+    /// sql/021 both depend on 48, so changing it is not a tidy-up.
     /// </summary>
     public int MinimumBars => 48;
 }
 
-
-/// <summary>
-/// One closed 15-minute bucket's market-wide aggressive-flow imbalance.
-/// </summary>
+/// <summary>One closed 15-minute bucket's market-wide aggressive-flow imbalance.</summary>
 /// <param name="VolumeUsd">
-/// Total notional behind the reading. Carried so a caller can tell a genuine
-/// market-wide lean from an imbalance measured on a nearly empty bucket, which on a
-/// quiet night looks identical in the <paramref name="Ofi"/> alone.
+/// Total notional behind the reading, so a caller can tell a real lean from an imbalance
+/// measured on a nearly empty bucket.
 /// </param>
 public readonly record struct BucketOfi(DateTime Bucket, double Ofi, decimal VolumeUsd);
 
 /// <summary>
-/// The entry rules FlowRatio can fire on, as constants rather than loose strings.
-///
-/// These values are written to bot_trades.entry_path and are read back by the position
-/// limit, so a typo here is a limit that silently never binds. Naming them once is the
-/// difference between a constraint and a string comparison that happens to work.
+/// Values written to bot_trades.entry_path. The position limits read them back, so a
+/// typo here is a limit that silently never binds.
 /// </summary>
 public static class EntryPaths
 {
-    // "RATIO" was the other value here until 2026-10-08, when the ratio path was
-    // deleted. 19 historical bot_trades rows still carry entry_path = 'RATIO' and
-    // they are kept — that is a record of what happened, not a live code path, and
-    // nothing in the codebase compares against the string any more.
-
-    /// <summary>
-    /// The bucket cleared RatioHighVolumeUsd, so the ratio test was waived and the entry
-    /// took whichever side was heavier. See H11 — measured, and shipped knowing it.
-    /// </summary>
+    /// <summary>The bucket cleared RatioHighVolumeUsd; entry took the heavier side.</summary>
     public const string HighVolume = "HIGH_VOLUME";
 
     /// <summary>
-    /// Same waiver entry, but opened on the OPPOSITE side to the waiver trade before it.
-    /// On this path the side is the sign of the flow, so an entry on the other side is by
-    /// construction the flow having turned over.
-    ///
-    /// Operator rule, 2026-11-13: these get HighVolumeReversalMaxHoldMinutes instead of
-    /// HighVolumeMaxHoldMinutes, because a move needs longer to react to than to start.
-    /// A separate entry_path value and not a flag column, so "how did the reversal leg
-    /// do?" stays a SQL question — the same reason entry_path exists at all.
-    ///
-    /// NOT MEASURED. H31 measured the waiver entry as ONE population and found nothing
-    /// worth holding past the first hour; this splits that population on a four-trade
-    /// replay whose long row turns over on a single trade. Judge it the way H31 was
-    /// judged, once there are enough of each:
-    ///
-    ///     SELECT entry_path, side, count(*), round(avg(pnl_pct * 100), 3)
-    ///     FROM bot_trades WHERE close_reason = 'HV_TIMEOUT' GROUP BY 1, 2;
+    /// A news-print entry on the opposite side to the previous one, i.e. the flow turned
+    /// over. Held for HighVolumeReversalMaxHoldMinutes instead of HighVolumeMaxHoldMinutes.
     /// </summary>
     public const string HighVolumeReversal = "HIGH_VOLUME_REVERSAL";
 
     /// <summary>
-    /// Whether an entry_path is one of the news-print waiver paths. Every position limit,
-    /// the target lock and the hold leash key off this rather than off <see cref="HighVolume"/>
-    /// directly: <see cref="HighVolumeReversal"/> is still a waiver entry and must be
-    /// counted, capped and locked exactly like one. Missing a single call site here is a
-    /// limit that silently stops binding, which is the failure this class was written for.
+    /// Whether an entry_path is a news-print path. Every limit, target lock and hold leash
+    /// must use this rather than compare against <see cref="HighVolume"/> directly.
     /// </summary>
     public static bool IsWaiver(string? entryPath) =>
         string.Equals(entryPath, HighVolume, StringComparison.Ordinal)
@@ -362,13 +102,8 @@ public static class EntryPaths
 }
 
 /// <summary>
-/// The scorer's answer for one decision bucket.
-///
-/// <see cref="AbstainCode"/> is always populated when not actionable, and it is
-/// deliberately a small enumerable vocabulary rather than free text. A bot that
-/// refused every entry for hours looked, from the outside, identical to one waiting
-/// for a signal — RUNNING, healthy, silent. Counting abstain codes turns "why is
-/// nothing happening" into a query.
+/// The scorer's answer for one decision. <see cref="AbstainCode"/> is always set when not
+/// actionable and comes from a small fixed vocabulary, so refusals can be counted.
 /// </summary>
 public sealed record FlowVerdict(
     bool     Actionable,
@@ -382,35 +117,15 @@ public sealed record FlowVerdict(
     string   Reason,
 
     /// <summary>
-    /// Which rule produced an actionable verdict: <see cref="EntryPaths.Ratio"/>,
-    /// <see cref="EntryPaths.HighVolume"/>, or empty when the mode has only one way in.
-    ///
-    /// A field rather than something a caller recovers from <see cref="Reason"/>. The
-    /// last time a branch in this codebase was driven by matching prose — the gate's
-    /// "unavailable" state, recognised by the first two words of its reason string — it
-    /// silently missed four of six paths and blocked a live entry by a rule the operator
-    /// had switched off. Callers branch on this, and it is persisted to
-    /// bot_trades.entry_path so a position can still be attributed to its rule hours
-    /// later, after the sentence that produced it is gone.
+    /// Which path produced an actionable verdict (<see cref="EntryPaths"/>), or empty when
+    /// the mode has only one. Persisted to bot_trades.entry_path; callers branch on this,
+    /// never on <see cref="Reason"/>.
     /// </summary>
     string   EntryPath = "",
 
     /// <summary>
-    /// How strongly the rule fired, in that rule's own units — the number a human would
-    /// name if asked "how big was this one". CandleReversal puts the absolute percent
-    /// move that triggered it; FlowRatio puts the volume ratio.
-    ///
-    /// **Units differ between rules on purpose, and that is safe because every consumer
-    /// filters by strategy first.** Retrieval compares a CandleReversal signal only against
-    /// other CandleReversal signals, so "2.44" always means a ratio there and "1.98" always
-    /// means a percent here. Do not average this column across strategies.
-    ///
-    /// It exists because the gate's nearest-neighbour search had nothing real to rank on.
-    /// Measured 2026-09-20 over every signal on record: CandleReversal has 35 rows with
-    /// ONE distinct stop_pct and ONE distinct aggregate_ofi, so two of the three terms in
-    /// the distance were constants and the search collapsed to atr_pct — which is not why
-    /// the rule fired — then tie-broke on recency. Five retrieved "similar" cases cost a
-    /// measured +10.4s per gate call and were ranked on an irrelevant axis.
+    /// How strongly the rule fired, in that rule's own units: percent move for
+    /// CandleReversal, volume ratio for FlowRatio. Never compare across strategies.
     /// </summary>
     double   TriggerValue = 0.0)
 {
@@ -427,77 +142,27 @@ public sealed record FlowVerdict(
 }
 
 /// <summary>
-/// Turns per-venue 15-minute flow buckets into an entry verdict, or into an
-/// explicit refusal to have a view.
-///
-/// This is a pure function over its inputs. It holds no state, touches no clock and
-/// performs no I/O, which is what lets the live bot and the backtester call the
-/// identical code — the single most important property here, because the previous
-/// signal existed only as a live database scan and therefore could not be tested at
-/// all.
-///
-/// What it measures
-/// ----------------
-/// Aggressive (taker) order-flow imbalance, volume-weighted, per venue, on disjoint
-/// clock-aligned buckets, standardised against each venue's own trailing
-/// distribution, and then required to agree across venues.
-///
-/// What it deliberately does not do
-/// --------------------------------
-/// It does not blend a price-return term, a daily aggregate or a model forecast into
-/// a single composite score. The strategy this replaces averaged five components of
-/// different units and horizons into one number and compared it to a threshold,
-/// which meant no individual condition was ever actually required: a strong enough
-/// reading on two components carried an entry past components that were absent,
-/// stale or contradicting. Conditions here are conjunctive and each one can veto.
-///
-/// Abstaining is the expected outcome
-/// ----------------------------------
-/// Most buckets produce no verdict, and that is the design. Published audits of
-/// candle-based crypto timing models found strong predictive discrimination
-/// (ROC AUC 0.73-0.97) coexisting with returns of -1.79% to -44.30%, and identified
-/// mandatory coverage — being obliged to pick a trade every period — as one of the
-/// direct causes. Optional participation is a first-class feature of the policy,
-/// not a failure of the signal.
+/// Turns candles or per-venue 15-minute flow buckets into an entry verdict, or a named
+/// refusal. A pure function: no state, no clock, no I/O. Abstaining is the normal outcome.
 /// </summary>
 public static class CrossVenueFlowScorer
 {
-    // ── Mode: CandleReversal ──────────────────────────────────────────────────
-
     /// <summary>
-    /// Score the buy-the-dip rule. See <see cref="FlowEntryMode.CandleReversal"/>.
-    ///
-    /// Takes candles rather than flow bars because it reads price and nothing else —
-    /// a FlowBar carries VWAP, which is the bucket's average rather than its close, and
-    /// substituting one for the other would not be the rule that was measured. That is
-    /// also why it takes a different argument type from <see cref="ScoreFlowRatio"/>:
-    /// the strategy switches on EntryMode and calls one or the other directly. The
-    /// <c>Score</c> dispatch this used to go through went with the ZScore rule on
-    /// 2026-09-18.
-    ///
-    /// The verdict it returns is shaped like any other so everything downstream — the
-    /// gate brief, signal_outcomes, the geometry — keeps working unchanged. The flow
-    /// fields are zero because no flow was consulted, and that is the honest value: a
-    /// row with AggregateZ = 0 under this mode means "not measured", not "measured as
-    /// nothing".
+    /// Scores the buy-the-dip rule. Flow fields on the verdict are zero because no flow is
+    /// read: AggregateZ = 0 here means "not measured".
     /// </summary>
     /// <param name="candles">1-minute candles, oldest first.</param>
     /// <param name="nowUtc">Used to exclude the 15-minute bar still in progress.</param>
     public static FlowVerdict ScoreReversal(
         IReadOnlyList<Candle> candles, DateTime nowUtc, FlowSignalOptions options)
     {
-        // One window. There were two, one per side, until the short arm was deleted
-        // on 2026-11-14 at the operator's request.
         var dipBars = Math.Max(1, options.ReversalBars);
         var needed  = dipBars + 1;
 
         if (candles.Count == 0)
             return FlowVerdict.Abstain("NO_CANDLES", "No 1-minute candles available.");
 
-        // Resample to the 15-minute grid, then drop the bar still filling. Reading a
-        // live bar is what turned a +0.17 OFI into -0.081 an hour earlier in this same
-        // session, and price is no different: the 16:30 bar on 2026-09-08 showed +0.92%
-        // at minute ten and closed at +0.48%.
+        // Drop the bar still filling: a live bar's reading changes before it closes.
         var openBar = Buckets.OpenBucketUtc(nowUtc);
 
         var closed = Volatility.Resample(candles, 15).Where(c => c.OpenTime < openBar).ToList();
@@ -516,23 +181,7 @@ public static class CrossVenueFlowScorer
 
         var dipMovePct = (double)((now - thenDip) / thenDip) * 100.0;
 
-        // ── Is there a dip ────────────────────────────────────────────────────
-        //
-        // LONG ONLY. The short arm was deleted on 2026-11-14 at the operator's request,
-        // having been switched off since 11-13.
-        //
-        // What it was, so the deletion is not mistaken for an oversight: a SEPARATE
-        // +1.00% rise over ONE bar, deliberately not the mirror of the dip threshold,
-        // because buying a dip paid from 0.60% while fading a rally did not pay until
-        // 1.00%. It carried its own tie-break — when both arms fired, the shorter
-        // window won, on the grounds that a dip whose last bar has already been
-        // reclaimed is a dip that has finished.
-        //
-        // None of that is needed to buy a dip, and an arm that cannot fire is how a
-        // reader comes to believe the bot might short. ReversalRisePct,
-        // ReversalBarsShort and ReversalLongOnly went with it.
         var isDip = dipMovePct <= -options.ReversalDropPct;
-
 
         if (!isDip)
             return FlowVerdict.Abstain(
@@ -552,30 +201,16 @@ public static class CrossVenueFlowScorer
             AbstainCode:         "",
             Reason:              $"Price fell {dipMovePct:F2}% over {dipBars} closed 15m bar(s), past the " +
                                  $"{options.ReversalDropPct:F2}% threshold. Buying the dip; no order flow consulted.",
-            // The size of the move that fired it, unsigned — the side already carries the
-            // direction, and retrieval wants "how big a dip" not "which way".
             TriggerValue:        Math.Abs(dipMovePct));
     }
 
     /// <summary>
     /// Aggregate OFI for each of the last <paramref name="count"/> CLOSED buckets,
-    /// volume-weighted across every venue, oldest first.
+    /// volume-weighted across venues, oldest first.
     ///
-    /// The bucket still filling is dropped here rather than by the caller, because
-    /// forgetting to drop it is the single most repeated defect in this file's
-    /// history: a live bucket turned a +0.17 OFI into −0.081 an hour later in one
-    /// session, and the aggregation worker deliberately rewrites the current bucket
-    /// every two minutes, so whatever it currently says is a partial slice that will
-    /// change. A rule that closes real positions must not read it.
-    ///
-    /// Volume-weighted across venues rather than an average of per-venue ratios, for
-    /// the reason given on <see cref="FlowBar.Ofi"/>: the mean of three venues' buy
-    /// ratios is not the market's buy ratio unless they carry equal volume, which
-    /// they never do.
-    ///
-    /// Returns fewer than <paramref name="count"/> entries — possibly none — when
-    /// the history is short. Callers must treat a short list as "I do not know",
-    /// never as agreement.
+    /// The bucket still filling is dropped here so no caller can forget to: the
+    /// aggregation worker rewrites it every two minutes. Returns fewer entries when
+    /// history is short; callers must treat a short list as "unknown".
     /// </summary>
     public static IReadOnlyList<BucketOfi> OfiByClosedBucket(
         IReadOnlyDictionary<string, IReadOnlyList<FlowBar>> barsByVenue,
@@ -613,54 +248,20 @@ public static class CrossVenueFlowScorer
             .ToList();
     }
 
-
     /// <summary>
-    /// The rule for <see cref="FlowEntryMode.FlowRatio"/>: enter WITH the side that
-    /// dominated the last closed bucket, when it dominated by enough and on enough
-    /// volume.
-    ///
-    /// This is the opposite sign to every entry rule that came before it. CandleReversal
-    /// buys a fall and sells a spike, which means buying while the tape is selling: 138
-    /// of its 155 signals entered against the last closed bucket's flow. This one enters
-    /// with it.
-    ///
-    /// Why that is not a contradiction of "flow has no direction"
-    /// ---------------------------------------------------------
-    /// Aggregate OFI correlates -0.015 with the next hour's signed return over 1,496
-    /// buckets, which is why entries moved to price alone. That figure is an average
-    /// over the whole distribution. This rule only ever looks at the extreme tail —
-    /// a 2.1:1 imbalance occurs in about 5% of buckets, and with the volume floor in
-    /// about 3%. An average of zero says nothing about a tail, and nobody had measured
-    /// the tail separately.
-    ///
-    /// **H9 carries the measurement.** Over 1,562 production buckets: ratios 1.8 / 2.1 / 2.5
-    /// are all positive on every column, and 2.1 sits in the middle of that plateau rather
-    /// than at its argmax. The $3M volume floor is a separate finding, not a refinement of
-    /// the ratio — below it a 2:1 imbalance is what thin trading looks like, and the floor
-    /// removes 50 of 93 signals and every failing column. Hold time is a plateau too, with
-    /// the shipped 720 minutes at its peak.
-    ///
-    /// NOT PROVEN, and the sample is thin: 43 signals once the volume floor applies, second
-    /// half much weaker than the first. Switched OFF as H16 on 2026-09-18 after 12 traded
-    /// signals at -4.477R, and back ON as H18 on 2026-09-19 by operator override.
+    /// The rule for <see cref="FlowEntryMode.FlowRatio"/>: once the last closed bucket has
+    /// settled and its notional reaches <see cref="FlowSignalOptions.RatioHighVolumeUsd"/>,
+    /// enter with the heavier side.
     /// </summary>
     public static FlowVerdict ScoreFlowRatio(
         IReadOnlyDictionary<string, IReadOnlyList<FlowBar>> barsByVenue,
         DateTime nowUtc,
         FlowSignalOptions options)
     {
-        // One bucket, and it must be closed. OfiByClosedBucket owns that guard for the
-        // same reason the exit path uses it: the aggregation worker rewrites the
-        // current bucket every two minutes, so its reading is a partial slice that
-        // will change.
         var recent = OfiByClosedBucket(barsByVenue, nowUtc, 1);
 
-        // Every verdict below reports the same venue count, abstention or not. It was 0
-        // on four abstentions and barsByVenue.Count on the fifth and on the actionable
-        // ones, so strategy_verdicts.participating_venues meant "how many venues have
-        // bars" on some rows and "nothing was measured" on others, with no way to tell
-        // which from the row. The count is a fact about the input and does not depend on
-        // which test the bucket failed.
+        // Every verdict reports the same venue count, so the persisted column always means
+        // the same thing.
         var venues = barsByVenue.Count;
 
         if (recent.Count == 0)
@@ -671,11 +272,7 @@ public static class CrossVenueFlowScorer
 
         var bucket = recent[0];
 
-        // Closed is not the same as settled. Late trades keep arriving after a bucket
-        // ends and the worker folds them in on its next pass, so the reading is still
-        // moving for the first couple of minutes. Waiting costs a measured 0.016R at
-        // three minutes -- 4% of the edge -- which is the cheaper side of the trade
-        // against acting on a number that has not stopped changing.
+        // Closed is not settled: late trades are folded in for a few minutes after close.
         var closedAt = bucket.Bucket.AddMinutes(15);
         var settled  = nowUtc - closedAt;
 
@@ -687,10 +284,7 @@ public static class CrossVenueFlowScorer
                 $"{options.RatioSettleMinutes} min.",
                 bucket.Ofi, 0.0, 0, venues, 0.0);
 
-        // ratio = buy/sell, recovered from the imbalance:
-        //   ofi = (b-s)/(b+s)  =>  b/s = (1+ofi)/(1-ofi)
-        // Kept only to STATE how narrow the winning side's lead was. Nothing is gated on
-        // it any more — see the deletion note on RatioHighVolumeUsd.
+        // ofi = (b-s)/(b+s)  =>  b/s = (1+ofi)/(1-ofi). Only reported, never gated on.
         var ofi = bucket.Ofi;
 
         if (Math.Abs(ofi) >= 1.0)
@@ -702,31 +296,9 @@ public static class CrossVenueFlowScorer
 
         var ratio = (1.0 + Math.Abs(ofi)) / (1.0 - Math.Abs(ofi));
 
-        // ── The news print is now the ONLY way in ─────────────────────────────
-        //
-        // Below the threshold this rule abstains. It used to fall through to a ratio
-        // test; that path was switched off by H29 on 2026-09-28 (RatioMinimum 2.5 ->
-        // 999.0 in appsettings) after -1.736R over 19 trades, negative in 4 of 4 weeks,
-        // and DELETED on 2026-10-08 rather than left sitting unreachable.
-        //
-        // What the deletion removed, so nobody rebuilds it from memory: RatioMinimum,
-        // ShortRatioMinimum, RatioMinVolumeUsd, ShortMinVolumeUsd, the RATIO_TOO_LOW /
-        // SHORT_RATIO_TOO_LOW / VOLUME_TOO_THIN / SHORT_VOLUME_TOO_THIN abstains, and
-        // EntryPaths.Ratio. Historical bot_trades rows still carry entry_path = 'RATIO';
-        // that is data, not a live code path.
-        //
-        // Measured 2026-10-08 before deleting, and it is worth keeping: across the whole
-        // dataset the two gates were looking for opposite things. Buckets clearing $20M
-        // lean 1.20-1.60:1 — near balanced, because ratio FALLS as volume rises. Buckets
-        // leaning >= 2.1:1 average $2.57-3.18M and move price -0.12%. Of 161 buckets at
-        // >= 2.1:1, exactly ONE coincided with a >= 1% fall. A gate on imbalance and a
-        // gate on size cannot both fire on this instrument.
-        //
-        // The one-sided guard above still protects this path. An exactly balanced bucket
-        // has no dominant side and is refused rather than defaulted, because
-        // `ofi > 0 ? LONG : SHORT` silently resolves a zero to SHORT.
         if (options.RatioHighVolumeUsd > 0m && bucket.VolumeUsd >= options.RatioHighVolumeUsd)
         {
+            // With no dominant side, `ofi > 0 ? LONG : SHORT` would silently pick SHORT.
             if (ofi == 0.0)
                 return FlowVerdict.Abstain(
                     "BUCKET_PERFECTLY_BALANCED",
@@ -750,19 +322,12 @@ public static class CrossVenueFlowScorer
                                      "threshold, which is the only trigger this rule has. " +
                                      $"Entering WITH the heavier side at {ratio:F2}:1 " +
                                      $"{(ofi > 0 ? "buy" : "sell")} (OFI {ofi:+0.000;-0.000}) — a " +
-                                     // The $ on this segment is load-bearing. Without it the
-                                     // brief printed the expression source verbatim, and this
-                                     // string is the gate's evidence: a system prompt that
-                                     // demands "every claim must be true of a number in the
-                                     // brief" was being handed a claim with no number in it.
                                      $"lead of {Math.Abs(ofi) * 100:F1}% of the bucket's notional. " +
                                      "Volume is the whole signal here; price is not consulted.",
                 EntryPath:           EntryPaths.HighVolume,
                 TriggerValue:        ratio);
         }
 
-        // Below the news print there is nothing left to try. This is the whole of the
-        // rule's abstain surface now: settle, one-sided, too small.
         return FlowVerdict.Abstain(
             "BELOW_NEWS_PRINT",
             $"The {bucket.Bucket:HH:mm} bucket traded " +
@@ -776,34 +341,8 @@ public static class CrossVenueFlowScorer
 }
 
 /// <summary>
-/// Exit-geometry defaults, in one place because they have now drifted three times.
-///
-/// The pattern each time: a code default here, a different value in
-/// appsettings.json, and the backtester carrying its own literal copy of the code
-/// default. The tool then validates a strategy nobody runs, and nothing errors
-/// because every number looks plausible on its own.
-///
-///   BaselineBars        record said 96, production ran 44, backtester used 96
-///                       — 0 signals in backtest against 6 in 16 live hours
-///   EnterZ              record said 1.5, production moved to 1.0, backtester
-///                       still defaulted 1.5
-///   AtrLookbackMinutes  both code defaults said 1440, appsettings ran 240, so
-///                       every sweep sized stops from a 24-hour ATR while
-///                       production sized them from a 4-hour one
-///   EntryPullbackAtr    this file said 0.75, appsettings ran 0.0 — the backtester
-///                       waited for a pullback the bot never waits for
-///   MinRewardRisk       this file said 1.2, appsettings ran 0.5, so the tool
-///                       rejected candidates production would have traded
-///
-/// The last two were found on 2026-09-11 by diffing this class against the deployed
-/// appsettings, which is the check the paragraph below had been asserting rather
-/// than performing. Writing "these values ARE what production runs" does not make
-/// them so; the audit is what does, and it is worth repeating whenever either side
-/// of the pair is edited.
-///
-/// These values ARE what production runs. appsettings may still override them, but
-/// an override that changes behaviour should now also change this file, and a
-/// backtest run with no flags validates what is deployed.
+/// Exit-geometry defaults, shared so code outside BotService sees the same values.
+/// appsettings and environment variables may override them.
 /// </summary>
 public static class FlowGeometryDefaults
 {
@@ -814,87 +353,29 @@ public static class FlowGeometryDefaults
     public const int AtrBarMinutes = 15;
 
     /// <summary>
-    /// Stop distance as a multiple of that ATR.
-    ///
-    /// **This has never once decided a stop.** Measured 2026-10-08 across the 124
-    /// closed trades carrying an ATR: entry ATR runs 0.138-0.936%, so 1.5x tops out at
-    /// 1.404% against the 2.00% <see cref="MinStopPct"/> floor. The floor bound 124
-    /// times out of 124. Reaching it needs 1.333% ATR, ~42% above the most volatile
-    /// 4-hour window on record for this instrument.
-    ///
-    /// So the geometry reads as adaptive and is a constant 2.00% in practice. That is
-    /// not an argument for removing either half — H8 measured the floor and it is what
-    /// stops the stop sitting inside SOL's ordinary noise — but anyone reasoning about
-    /// "the ATR stop" should know it has never been used.
+    /// Stop distance as a multiple of ATR. In practice <see cref="MinStopPct"/> is always
+    /// wider, so the floor decides the stop.
     /// </summary>
     public const double StopAtrMultiple = 1.5;
 
     /// <summary>
-    /// Target distance as a multiple of the stop distance.
-    ///
-    /// **DEPLOYED VALUE IS 1.0, NOT THIS DEFAULT.** H36, 2026-10-08, set via
-    /// `DipStrategy__TargetRiskMultiple` / `FlowStrategy__TargetRiskMultiple`. With the
-    /// stop pinned at the 2.00% floor that makes the target 2.00% rather than 4.00%.
-    ///
-    /// 2.0 was the worst of nine levels gridded on real minute paths — 120 bracketed
-    /// trades, first touch inside 12h, net of the 0.070% round trip, adverse leg
-    /// assumed first on a tie: 4.00% returns -1.090 per decided trade against -0.095 at
-    /// 2.00%. No level is positive, so this bracket is not a source of edge at any
-    /// width; moving off 2.0 is worth about a percentage point per trade and nothing
-    /// more. 1.50/1.75/2.00% form a plateau and the curve falls off a cliff past it.
-    ///
-    /// Note what this interacts with: the stop has never once come from
-    /// <see cref="StopAtrMultiple"/>. Across 124 trades 1.5 x ATR topped out at 1.404%
-    /// against the 2.00% <see cref="MinStopPct"/> floor, so the floor bound every time
-    /// and this multiple has only ever been applied to 2.00%.
+    /// Target distance as a multiple of the stop distance. Production overrides this to
+    /// 1.0 through <c>*__TargetRiskMultiple</c>.
     /// </summary>
     public const double TargetRiskMultiple = 2.0;
 
     /// <summary>
-    /// Hours a position may be held before it is closed regardless.
-    ///
-    /// The live cap is <c>bot_config.max_hold_minutes</c>, read by StrategyEvaluator;
-    /// this is the same fact as a constant, and <see cref="CryptoDecision.Shared.Bot.BotOptions.MaxHoldMinutes"/>
-    /// derives its default from it so the two cannot drift. They did drift — 1440 there
-    /// against 12.0 here — for as long as the backtester was the only thing reading this.
+    /// Hours a position may be held. The live cap is <c>bot_config.max_hold_minutes</c>;
+    /// <see cref="CryptoDecision.Shared.Bot.BotOptions.MaxHoldMinutes"/> derives its default from this.
     /// </summary>
     public const double MaxHoldHours = 12.0;
 
     /// <summary>
-    /// Floor under the stop distance, as a fraction of entry — the market's noise, not
-    /// the exchange's fees. This is H8, and the full measurement is on
-    /// FlowStrategyOptions.MinStopPct, which now reads it from here.
-    ///
-    /// It lives in this class for the reason the class exists: nothing outside BotService
-    /// can see FlowStrategyOptions, so a geometry value defined only there is one no other
-    /// caller can structurally apply. The backtester did not apply this one — the
-    /// engine simply never passed a minStopPct — so every stop-width result the tool
-    /// has produced since H8 shipped was measured on a ~1.6% stop against a deployed
-    /// 2.00% one. Of the four drifts this class has now recorded, this is the only one
-    /// that was invisible rather than merely inconsistent: there was no second value
-    /// to disagree with, just an absent argument.
+    /// Floor under the stop distance, as a fraction of entry: keeps the stop outside the
+    /// market's ordinary noise.
     /// </summary>
     public const decimal MinStopPct = 0.020m;
 
-
-    /// <summary>
-    /// Minimum post-fee reward:risk for a signal to become a trade.
-    ///
-    /// Here rather than only on FlowStrategyOptions because the backtester needs the
-    /// same number and cannot see BotService. Every other parameter in this class is in
-    /// it for that reason: a literal duplicated into the backtester is how a
-    /// configuration gets certified that nobody was running.
-    ///
-    /// 0.5 because that is the deployed value. It read 1.2 here against 0.5 in
-    /// appsettings, which made the backtester STRICTER than the bot: a cell the tool
-    /// rejected for thin reward:risk is one production would have traded. Neither
-    /// number binds under the shipped geometry — a 2.00% stop with TargetRiskMultiple
-    /// 2.0 clears both at 1.86:1 after fees — so this corrects the record rather than
-    /// any measurement taken so far. It would bind again only under a geometry whose
-    /// reward:risk falls out of where the entry sits in a range, which would make
-    /// MinRewardRisk a positional filter rather than a floor. The range geometry that did
-    /// that was deleted on 2026-09-19; HYPOTHESES.md, "Removed features", carries the
-    /// reward:risk-by-range-position table under it.
-    /// </summary>
+    /// <summary>Minimum post-fee reward:risk for a signal to become a trade.</summary>
     public const decimal MinRewardRisk = 0.5m;
 }

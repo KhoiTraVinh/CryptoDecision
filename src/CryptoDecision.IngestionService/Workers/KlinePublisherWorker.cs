@@ -30,10 +30,6 @@ public sealed class KlinePublisherWorker(
                 BatchTimestamp: DateTimeOffset.UtcNow,
                 Kline:          kline);
 
-            // Derived, not looked up. This was a switch with named BTCUSDT and ETHUSDT
-            // arms read from a `Topics` settings block; both produced exactly the string
-            // this expression produces, and neither was reachable — the service only
-            // subscribes to what MarketSubscription:Pairs names, which is SOL-USDT.
             var topic = $"binance.kline.1m.{kline.Symbol.ToLowerInvariant()}";
 
             await producer.PublishAsync(topic, key: kline.Symbol, batch, stoppingToken);

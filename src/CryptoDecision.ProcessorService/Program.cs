@@ -32,11 +32,8 @@ try
     builder.Services.Configure<FlowBarSettings>(
         builder.Configuration.GetSection(FlowBarSettings.Section));
 
-    // Validated at startup, before any worker runs. Both collections default to empty
-    // to dodge the configuration binder's append behaviour, which means a missing
-    // section is now indistinguishable from an empty one — and an empty one makes the
-    // whole pipeline idle while reporting healthy. Failing here is the only version of
-    // that an operator can see.
+    // Validated before any worker runs. Both collections default to empty (the binder
+    // appends), so a missing section would idle the whole pipeline while reporting healthy.
     builder.Configuration.GetSection(FeatureSettings.Section).Get<FeatureSettings>()
         ?.Validate();
     builder.Configuration.GetSection(FlowBarSettings.Section).Get<FlowBarSettings>()

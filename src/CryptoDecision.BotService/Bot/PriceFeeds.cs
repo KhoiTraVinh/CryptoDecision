@@ -14,7 +14,7 @@ public interface IPriceFeed
     Task<decimal?> GetPriceAsync(string symbol, CancellationToken ct);
 }
 
-/// <summary>Binance public ticker. The original feed, and still the paper-mode default.</summary>
+/// <summary>Binance public ticker; the paper-mode default.</summary>
 public sealed class BinancePriceFeed(
     IHttpClientFactory httpFactory,
     ILogger<BinancePriceFeed> log) : IPriceFeed
@@ -30,10 +30,7 @@ public sealed class BinancePriceFeed(
                 $"/api/v3/ticker/price?symbol={symbol}", ct);
             return resp?.Price;
         }
-        // The client's OWN timeout, not the caller's cancellation. HttpClient.Timeout
-        // raises TaskCanceledException, which is an OperationCanceledException, so the
-        // filter below deliberately does not catch it and it used to leave this method
-        // entirely -- see the OKX feed for what that cost.
+        // The client's own timeout, not the caller's cancellation: see the OKX feed.
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             log.LogWarning(
@@ -50,12 +47,9 @@ public sealed class BinancePriceFeed(
 }
 
 /// <summary>
-/// OKX perpetual swap ticker — the book live orders are actually matched against.
-///
-/// The swap instrument, not spot. A perp trades at a basis to spot that widens
-/// with funding pressure, and every threshold derived from this price — entry,
-/// take profit, stop loss, trailing — is compared against fills on the swap book.
-/// Reading spot would put a systematic offset into all of them.
+/// OKX perpetual swap ticker — the book live orders are matched against. Not spot: a perp
+/// trades at a basis to spot, and every threshold derived from this price is compared
+/// against fills on the swap book.
 /// </summary>
 public sealed class OkxPriceFeed(
     OkxTradingClient trading,
@@ -69,24 +63,11 @@ public sealed class OkxPriceFeed(
         {
             return await trading.GetLastPriceAsync(OkxSymbols.ToSwapInstId(symbol), ct);
         }
-        // THIS IS THE ONE THAT BIT, on 2026-09-24 at 21:51:13 UTC.
-        //
-        // Okx.TimeoutSeconds is 10. When the ticker call hit it, HttpClient raised
-        // TaskCanceledException -- an OperationCanceledException -- which the filter
-        // below excludes on purpose, so it was not caught here at all. It travelled out
-        // of the price feed, out of EvalCycleAsync, and into the loop's own handler,
-        // which has no way to tell one cancellation from another and reported it as
-        // "Evaluation cycle exceeded its 00:02:00 budget and was cancelled after 10s" --
-        // a sentence that contradicts itself, since 10s is not past a 120s budget.
-        //
-        // That single line is also the first named reject condition of H28: any "open
-        // positions were not evaluated this cycle" is supposed to mean the one-hour
-        // review cadence overloaded Ollama, and the correct response is to revert to two
-        // hours. A ten-second exchange timeout would have fired it and rolled back a
-        // hypothesis for a reason that has nothing to do with it.
-        //
-        // The caller's token being un-cancelled is what separates the two: the client's
-        // own deadline leaves `ct` alone, a real shutdown or the cycle deadline does not.
+        // HttpClient.Timeout raises TaskCanceledException, an OperationCanceledException,
+        // which the filter below excludes. Uncaught, it escapes into the loop's handler and
+        // is misreported as the evaluation cycle overrunning its budget. An un-cancelled
+        // `ct` is what tells the client's own deadline apart from shutdown or the cycle
+        // deadline.
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             log.LogWarning(
@@ -103,17 +84,10 @@ public sealed class OkxPriceFeed(
 }
 
 /// <summary>
-/// Picks the price feed that matches where orders are going.
-///
-/// This is not a cosmetic preference. Entry price, the take-profit and stop-loss
-/// thresholds derived from it, and the P&amp;L computed against it are all
-/// arithmetic on one number — and if that number comes from a different order book
-/// than the one the trade fills on, every one of them is measuring a market the
-/// position is not in. Two venues quoting BTC-USDT differ by a small amount most
-/// of the time, and by a much larger one exactly when a stop matters.
-///
-/// Paper mode keeps whatever venue the configuration names, so a simulated run
-/// stays comparable to the live run it is meant to predict.
+/// Picks the price feed that matches where orders are going. Entry, stop, target and P&amp;L
+/// are all arithmetic on this one number, so it must come from the book the trade fills on;
+/// venues diverge most exactly when a stop matters. Paper mode keeps whatever venue the
+/// configuration names.
 /// </summary>
 public sealed class PriceFeedResolver
 {

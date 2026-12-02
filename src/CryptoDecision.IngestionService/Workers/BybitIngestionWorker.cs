@@ -34,7 +34,6 @@ public sealed class BybitKafkaBatchPublisherWorker(
 {
     protected override string ExchangeName => "BYBIT";
 
-    // Same two unreachable arms as the other two workers, removed for the same reason.
     protected override string GetTopic(string symbol) =>
         $"bybit.trade.{symbol.ToLowerInvariant()}";
 }

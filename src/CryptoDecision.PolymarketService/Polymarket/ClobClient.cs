@@ -7,17 +7,11 @@ using Microsoft.Extensions.Options;
 namespace CryptoDecision.PolymarketService.Polymarket;
 
 /// <summary>
-/// The CLOB: order books (public) and order entry (signed). Deliberately small - this
-/// bot reads books, posts resting buys, lists them, and cancels them. It never sells,
-/// because the strategy it serves has no exit leg.
+/// The CLOB: order books (public) and order entry (signed). This bot reads books, posts
+/// resting buys, lists them and cancels them. It never sells: the strategy has no exit leg.
 ///
-/// Orders are GTC and rest on the book. That is not a preference, it is the mechanism:
-/// in the measured history 99% of positions have a round total share count (100, 80,
-/// 250, 200, 150) and 26% of them filled in several pieces seconds to minutes apart.
-/// That is a limit order sitting at 1c being eaten by sellers, not a taker lifting an
-/// offer. The 1c-to-3c band is almost always EMPTY on the ask side - esports longshots
-/// gap straight from 5c to a tenth of a cent - so a taker would hardly ever fill at 1c,
-/// and when it did it would be buying a different, losing population.
+/// Orders are GTC and rest on the book, because the ask side usually gaps straight past the
+/// entry band — a taker would rarely fill at 1c.
 /// </summary>
 public sealed class ClobClient(
     HttpClient http,
@@ -410,8 +404,7 @@ public sealed class ClobClient(
         {
             DeferExec = false,
             Owner = _creds.Key,
-            // GTC: rest on the book until filled or cancelled. See the class remarks -
-            // this is the mechanism the measured edge actually runs on.
+            // GTC: rest on the book until filled or cancelled.
             OrderType = "GTC",
             Order = payload,
         }, Json);

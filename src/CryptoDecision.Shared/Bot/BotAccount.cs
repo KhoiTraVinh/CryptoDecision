@@ -1,26 +1,16 @@
 namespace CryptoDecision.Shared.Bot;
 
 /// <summary>
-/// Which trading account THIS process is responsible for.
+/// Which trading account THIS process is responsible for. One process per account: circuit
+/// breakers, open positions, the daily entry cap and credentials all assume a single
+/// account, so each account gets its own container.
 ///
-/// Execution is one process per account. The whole bot -- its circuit breakers, its
-/// open positions, its daily entry cap, its credentials -- was written around a single
-/// account and is correct exactly as it stands, provided it only ever sees one. So
-/// rather than teaching that code to interleave several, each account gets its own
-/// container and this value tells it which one it is.
-///
-/// It is deliberately a type rather than a loose int. An int threaded through
-/// constructors is the kind of argument that gets passed in the wrong position once
-/// and then trades the wrong person's money; a distinct type cannot be confused with
-/// the trade ids, strategy counts and notional figures it travels beside.
-///
-/// Parsing lives in the host (Program.cs) rather than here, so this project keeps its
-/// single dependency on Npgsql.
+/// A distinct type rather than an int, so it cannot be passed in place of the trade ids
+/// and counts it travels beside.
 /// </summary>
 /// <param name="Id">
-/// Matches <c>bot_config.id</c> and <c>client_link.id</c>. 1 is the operator, which is
-/// also the default when nothing is configured -- so a deployment that knows nothing
-/// about accounts keeps behaving exactly as it did before any of this existed.
+/// Matches <c>bot_config.id</c> and <c>client_link.id</c>. 1 is the operator and the
+/// default when nothing is configured.
 /// </param>
 public sealed record BotAccount(int Id)
 {

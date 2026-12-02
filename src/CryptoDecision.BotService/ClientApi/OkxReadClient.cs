@@ -103,23 +103,15 @@ public sealed class OkxReadClient(
     /// <summary>
     /// Closed positions straight from the exchange.
     ///
-    /// <c>realizedPnl</c> is the number reported, NOT the bot's own <c>pnl_usd</c>. The
-    /// two disagree: OKX nets fees and funding into realizedPnl, while the bot derives
-    /// its figure from its own fills and excludes funding — it says so in a warning on
-    /// every close. Showing the customer anything other than what their exchange
-    /// statement says is a support conversation waiting to happen, so this is the
-    /// source and the app says so on the screen.
-    ///
-    /// Checked against a live row: pnl 0.2405 + fee -0.02079104 + fundingFee 0
-    /// = realizedPnl 0.21970896.
+    /// <c>realizedPnl</c> is the number reported, NOT the bot's own <c>pnl_usd</c>: OKX nets
+    /// fees and funding into it (pnl + fee + fundingFee), while the bot excludes funding. The
+    /// customer sees what their exchange statement says.
     /// </summary>
     public async Task<IReadOnlyList<ClosedPosition>?> GetClosedPositionsAsync(
         OkxCreds creds, int limit, string? instId, CancellationToken ct)
     {
-        // Filtered at OKX rather than after fetching, so the row budget is spent on
-        // the pair being traded. Without this, an account that has ever held anything
-        // else spends part of its 100 rows on positions this bot never opened — and
-        // the customer sees trades they cannot connect to anything the app told them.
+        // Filtered at OKX rather than after fetching, so the 100-row budget is spent on
+        // the pair the bot trades, not on positions it never opened.
         var query = $"/api/v5/account/positions-history?instType=SWAP&limit={limit}"
                   + (string.IsNullOrWhiteSpace(instId) ? "" : $"&instId={instId}");
 
@@ -152,13 +144,9 @@ public sealed class OkxReadClient(
     }
 
     /// <summary>
-    /// Only type 1 and 2 are confirmed against OKX's own documentation. 3, 4 and 5 are
-    /// widely repeated as liquidation / partial liquidation / ADL but I could not
-    /// confirm them, and telling a customer their position was LIQUIDATED when it was
-    /// not is a far worse error than saying "Closed" about one that was.
-    ///
-    /// So liquidation is detected from liqPenalty instead, which is a number OKX
-    /// actually populates rather than an enum being guessed at.
+    /// Only types 1 and 2 are confirmed in OKX's documentation; 3–5 (liquidation / partial
+    /// liquidation / ADL) are not. Calling a position LIQUIDATED when it was not is worse
+    /// than "Closed" about one that was, so liquidation is detected from liqPenalty instead.
     /// </summary>
     private string CloseReason(string? type, decimal liqPenalty)
     {
@@ -169,8 +157,7 @@ public sealed class OkxReadClient(
             case "1": return "Closed partially";
             case "2": return "Closed";
             default:
-                // Logged so an unmapped code can be identified from a real occurrence
-                // rather than from a blog post.
+                // Logged so an unmapped code can be identified from a real occurrence.
                 if (!string.IsNullOrEmpty(type))
                     log.LogInformation(
                         "[ClientApi] positions-history returned close type {Type}, which is not "

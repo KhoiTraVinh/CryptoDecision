@@ -4,37 +4,15 @@ namespace CryptoDecision.IngestionService.Telemetry;
 
 /// <summary>
 /// When each exchange feed last said anything, and when it last said anything that
-/// mattered.
+/// mattered. The one place that can tell a dead feed from a quiet market: a dead feed
+/// leaves the channels empty, which a depth check reads as healthy.
 ///
-/// Why this exists
-/// ---------------
-/// The only health check this service had measured channel DEPTH, which detects one
-/// failure — Kafka falling behind the WebSocket — and reports the opposite of the truth
-/// for the failure that actually happens. A dead feed produces an EMPTY channel, so a
-/// service ingesting nothing at all reported Healthy, forever.
-///
-/// That is not a hypothetical reading of the code. MarketSubscriptionSettings.Validate
-/// carries a comment naming this exact scenario — "the channel health check would report
-/// healthy because the channels are empty rather than backed up" — written when an empty
-/// subscription list was the cause. The guard added then was for the configuration; the
-/// same hole stayed open for every other way a feed dies: a half-open socket, a silently
-/// rejected subscription, a venue delisting the pair.
-///
-/// Downstream, the bot abstains on FLOW_BARS_STALE and reports RUNNING while it does so,
-/// so a stopped feed and a quiet market look identical from every surface. This is the
-/// one place that can tell them apart.
-///
-/// Two clocks, not one
-/// -------------------
-/// <b>Frames</b> is any traffic at all, pongs included. It answers "is this socket
-/// alive", and it is what the read watchdog uses to decide a connection has gone
-/// half-open — the case where TCP is up, the exchange is gone, and ReceiveAsync blocks
-/// forever with no exception to reconnect on.
-///
-/// <b>Data</b> is a trade or a kline actually reaching a channel. It answers "is this
-/// feed useful", which is a different question with a different failure: a connection
-/// that answers every ping and was never subscribed to anything is perfectly alive and
-/// completely useless. Collapsing the two would hide precisely that.
+/// Two clocks, not one:
+/// <b>Frames</b> is any traffic, pongs included — "is this socket alive". The read watchdog
+/// uses it to detect a half-open connection, where ReceiveAsync blocks forever with no
+/// exception to reconnect on.
+/// <b>Data</b> is a trade or kline reaching a channel — "is this feed useful". A connection
+/// that answers every ping but is subscribed to nothing is alive and useless.
 /// </summary>
 public sealed class FeedLiveness
 {
@@ -50,11 +28,8 @@ public sealed class FeedLiveness
         new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Declare that a feed is supposed to exist, before it has produced anything.
-    ///
-    /// Without this an exchange that never connects has no entry at all, and a health
-    /// check that iterates entries would pass it by silence — the same shape of bug as
-    /// the empty-channel one, one level up.
+    /// Declare that a feed is supposed to exist, before it has produced anything; otherwise
+    /// an exchange that never connects has no entry and the health check passes it by.
     /// </summary>
     public void Expect(string exchange) => _feeds.GetOrAdd(exchange, _ => new FeedState());
 
@@ -114,9 +89,8 @@ public sealed class FeedLiveness
 }
 
 /// <param name="SinceData">
-/// Null means this feed has never produced a trade or a kline. Not the same as "it has
-/// been quiet lately", and a health check must not treat it as such: a feed that has
-/// delivered nothing since the process started is the failure, not an absence of one.
+/// Null means this feed has never produced a trade or a kline — the failure itself, not
+/// "quiet lately".
 /// </param>
 public sealed record FeedSnapshot(
     string    Exchange,

@@ -42,9 +42,7 @@ public sealed class BybitWebSocketClient(
 
     protected override async Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct)
     {
-        // Bybit takes the undashed symbol form, which is the configured pair with
-        // its dash removed — see MarketSubscriptionSettings for why the dashed form
-        // is the one that gets configured.
+        // Bybit takes the undashed symbol form.
         var symbols = subscription.Value.BybitSymbols.ToArray();
         var args    = string.Join(",", symbols.Select(s => $"\"publicTrade.{s}\""));
         var payload = Encoding.UTF8.GetBytes($"{{\"op\":\"subscribe\",\"args\":[{args}]}}");

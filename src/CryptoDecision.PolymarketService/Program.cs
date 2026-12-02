@@ -28,11 +28,9 @@ try
     // Polymarket rate-limits by IP and all three hosts are read on every cycle, so each
     // client gets a timeout short enough that a hung call cannot stall the scan loop.
     //
-    // Compression is not an optimisation here, it is mandatory. Gamma now answers
-    // /events with 406 and {"error":"gzip_required"} for any page of more than 50, and
-    // the scan asks for 100 - so without this the market list comes back empty on every
-    // cycle and the bot sits idle while believing nothing is tradable. HttpClient does
-    // not negotiate encoding on its own, so the handler has to opt in.
+    // Compression is mandatory: Gamma answers /events pages over 50 with 406
+    // {"error":"gzip_required"}, and the scan asks for 100. HttpClient does not negotiate
+    // encoding on its own, so the handler has to opt in.
     static void Compressed(IHttpClientBuilder b) =>
         b.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
         {

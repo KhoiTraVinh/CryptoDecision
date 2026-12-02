@@ -4,11 +4,9 @@ namespace CryptoDecision.BotService.Exchanges;
 public sealed record OkxCredentials(string ApiKey, string Secret, string Passphrase);
 
 /// <summary>
-/// Where <see cref="OkxSignedClient"/> gets the credentials to sign with.
-///
-/// Introduced so the account being traded can be the CUSTOMER's, supplied through the
-/// app, instead of the operator's in environment variables. The signing code should not
-/// know or care which of those it is holding.
+/// Where <see cref="OkxSignedClient"/> gets the credentials to sign with: the operator's
+/// from configuration, or a customer's linked through the app. The signing code does not
+/// know which it holds.
 /// </summary>
 public interface IOkxCredentialSource
 {
@@ -34,9 +32,7 @@ public interface IOkxCredentialSource
 }
 
 /// <summary>
-/// The original behaviour: credentials come from Okx:ApiKey / ApiSecret / Passphrase.
-/// This is what runs when the client API is off, so a deployment that only trades the
-/// operator's own account is unchanged by any of this.
+/// Credentials from Okx:ApiKey / ApiSecret / Passphrase. Used when the client API is off.
 /// </summary>
 public sealed class ConfiguredOkxCredentialSource(OkxOptions opts) : IOkxCredentialSource
 {

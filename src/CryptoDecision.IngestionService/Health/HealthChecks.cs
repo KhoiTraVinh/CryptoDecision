@@ -8,29 +8,15 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 namespace CryptoDecision.IngestionService.Health;
 
 /// <summary>
-/// Reports unhealthy when a feed has stopped delivering data.
-///
-/// The check this service had measured channel depth, which asks whether Kafka is
-/// keeping up and answers the OPPOSITE of the truth for the failure that actually
-/// happens: a dead feed leaves the channel EMPTY, so a service ingesting nothing
-/// reported Healthy indefinitely. The container stayed green, the bot downstream
-/// abstained on FLOW_BARS_STALE, and both a stopped feed and a quiet market looked the
-/// same from every surface.
-///
-/// Both checks are kept because they fail in opposite directions and neither implies the
-/// other: a backed-up channel with data still arriving is a different problem from a
-/// silent socket, and a service can be in either state alone.
+/// Reports unhealthy when a feed has stopped delivering data. Channel depth cannot see
+/// this — a dead feed leaves the channel empty — so both checks are kept: they fail in
+/// opposite directions.
 /// </summary>
 public sealed class FeedLivenessHealthCheck(FeedLiveness liveness) : IHealthCheck
 {
     /// <summary>
-    /// How long a feed may deliver no trades before it is called dead.
-    ///
-    /// SOL-USDT prints continuously on all three venues — the thinnest of them, Bybit,
-    /// still medians roughly $0.89M per 15-minute bucket — so five minutes of complete
-    /// silence is not a quiet market. It is generous on purpose: the cost of being wrong
-    /// here is an alert on a genuinely idle overnight stretch, and the cost of being too
-    /// generous is the failure this check was written for.
+    /// How long a feed may deliver no trades before it is called dead. SOL-USDT prints
+    /// continuously on all three venues, so five minutes of silence is not a quiet market.
     /// </summary>
     private static readonly TimeSpan DataIdleLimit = TimeSpan.FromMinutes(5);
 
