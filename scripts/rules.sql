@@ -1,30 +1,11 @@
--- What each entry rule is actually worth, read separately.
+-- What each entry path is actually worth, read separately.
 --
---     ssh ec2 "cd ~/cryptodecision && docker exec -i postgres psql -U crypto -d crypto \
---              < scripts/rules.sql"
+--     ssh user@192.168.1.254 "cd ~/cryptodecision && docker exec -i postgres \
+--         psql -U crypto -d crypto" < scripts/rules.sql
 --
--- Why this file exists
--- --------------------
--- Four or five hypotheses are open on one trade stream at once, and they are not
--- separable by eye:
---
---     H9   the 2.1x ratio entry              strategy = XVENUE_FLOW, entry_path = RATIO
---     H11  the >=$20M news-print waiver      strategy = XVENUE_FLOW, entry_path = HIGH_VOLUME
---     H12  dynamic TP/SL                     affects every row; no column marks it
---     H13  CandleReversal in parallel        strategy = CANDLE_REVERSAL
---
--- The rule at the top of HYPOTHESES.md is one live change at a time, precisely so this
--- situation does not arise. It has arisen anyway, so the next best thing is to read each
--- rule on its own rows. `strategy` and `entry_path` make three of the four a one-predicate
--- query. H12 is the one that cannot be split this way — it changes the barriers on every
--- trade, so its counterfactual has to be simulated offline, which is what its decision
--- rule says.
---
--- It replaces flow-vs-passive.sql, which banded forward returns by |z| and labelled the
--- band ">= 1.5" as "bot ENTERS". EnterZ has been 1.0 since 2026-08-27 and no deployed
--- rule has read z at all since the entry moved to FlowRatio, so both halves of that
--- label were wrong. The measurement underneath was real; it was measuring a statistic
--- nothing trades on.
+-- HV trades split by `entry_path`: HIGH_VOLUME (first entry of a news print) and
+-- HIGH_VOLUME_REVERSAL (the flow turning over). Retired strategies still show under
+-- their own `strategy` names.
 --
 -- R is recovered as pnl_pct / stop_pct, since the stop distance is what one R is. Rows
 -- without stored geometry cannot be expressed in R and are counted separately rather
@@ -146,10 +127,7 @@ ORDER BY 1, 2, 4 DESC;
 
 \echo ''
 \echo '════════ 4. The position book against every limit ════════'
-\echo '-- Four nested caps, checked in this order, all before the gate is asked anything.'
-\echo '-- A rule that never seems to trade is usually not abstaining -- it is losing the'
-\echo '-- slot to a rule that signals more often, because slots are first come first'
-\echo '-- served and are NOT reserved per strategy.'
+\echo '-- Position caps, checked in this order. BINDING means a signal now would be refused.'
 -- The caps are read through row_to_json rather than as columns, so this file runs
 -- against a database that has not had sql/032 and sql/033 applied yet. Naming a column
 -- that does not exist aborts the statement with "column does not exist"; extracting a
@@ -164,33 +142,29 @@ WITH o AS (
 ),
 c AS (SELECT row_to_json(b) AS j FROM bot_config b WHERE b.id = 1),
 lim AS (
-    SELECT (j ->> 'max_open_total')::INT               AS total,
-           (j ->> 'max_open_trades_per_strategy')::INT AS per_strategy,
+    SELECT (j ->> 'max_open_trades_per_strategy')::INT AS per_strategy,
            (j ->> 'max_open_per_side')::INT            AS per_side,
            (j ->> 'max_open_high_volume')::INT         AS high_volume
     FROM c
 ),
 rows AS (
-    SELECT 1 AS ord, 'open across all strategies' AS limit_name,
-           (SELECT COUNT(*) FROM o)::INT AS current, total AS cap FROM lim
+    SELECT 1 AS ord, 'open per strategy (worst strategy)' AS limit_name,
+           COALESCE((SELECT MAX(n) FROM (SELECT COUNT(*) n FROM o GROUP BY strategy) x), 0)::INT AS current,
+           per_strategy AS cap FROM lim
     UNION ALL
-    SELECT 2, 'open per strategy (worst strategy)',
-           COALESCE((SELECT MAX(n) FROM (SELECT COUNT(*) n FROM o GROUP BY strategy) x), 0)::INT,
-           per_strategy FROM lim
-    UNION ALL
-    SELECT 3, 'open per strategy per side (worst)',
+    SELECT 2, 'open per strategy per side (worst)',
            COALESCE((SELECT MAX(n) FROM (SELECT COUNT(*) n FROM o GROUP BY strategy, side) x), 0)::INT,
            per_side FROM lim
     UNION ALL
-    SELECT 4, 'open from the high-volume waiver',
-           (SELECT COUNT(*) FROM o WHERE entry_path = 'HIGH_VOLUME')::INT,
+    SELECT 3, 'open news-print (HV) positions',
+           (SELECT COUNT(*) FROM o WHERE entry_path IN ('HIGH_VOLUME', 'HIGH_VOLUME_REVERSAL'))::INT,
            high_volume FROM lim
 )
 SELECT limit_name,
        current,
        COALESCE(cap::TEXT, 'not migrated') AS cap,
        CASE
-           WHEN cap IS NULL   THEN 'column missing -- apply sql/032 and sql/033'
+           WHEN cap IS NULL   THEN 'column missing'
            WHEN cap = 0       THEN 'disabled'
            WHEN current >= cap THEN 'BINDING'
            ELSE ''
@@ -202,7 +176,6 @@ FROM rows ORDER BY ord;
 SELECT active_strategies::TEXT AS active_strategies,
        enabled,
        paper_mode,
-       use_dynamic_tp_sl,
        max_entries_per_day,
        cooldown_seconds
 FROM bot_config WHERE id = 1;

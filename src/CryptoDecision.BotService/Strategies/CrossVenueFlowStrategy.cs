@@ -6,8 +6,9 @@ using CryptoDecision.Shared.Signals;
 namespace CryptoDecision.BotService.Strategies;
 
 /// <summary>
-/// Entry on a cross-venue news print (15-minute notional past a threshold, with the heavier
-/// side); exit on volatility-scaled levels fixed at entry.
+/// HV, the news-print rule: once spot volume across the three venues reaches
+/// <see cref="FlowSignalOptions.RatioHighVolumeUsd"/> in 15 minutes, enter with the side
+/// that traded more. Exits on a stop and target fixed at entry, or on the hold limit.
 ///
 /// Entry conditions are conjunctive and each can veto with a named reason, so a strong
 /// reading on one input can never carry an entry past another that is absent or stale.
@@ -20,58 +21,18 @@ public sealed class CrossVenueFlowStrategy(
     /// <summary>Default name, used when the options block does not set one.</summary>
     public const string StrategyName = "XVENUE_FLOW";
 
-    /// <summary>
-    /// This instance's name, taken from its options block. Every per-strategy limit in
-    /// TradingBotService keys off it, so two instances must never share a name.
-    /// </summary>
+    /// <summary>This instance's name. Every per-strategy limit in TradingBotService keys off it.</summary>
     public string Name => tuning.Name;
 
     /// <inheritdoc />
     public string DescribeRule() =>
         (tuning.Signal.RatioHighVolumeUsd > 0m
-            ? $"a closed 15m bucket, settled {tuning.Signal.RatioSettleMinutes} min, " +
-              $"trading >= ${tuning.Signal.RatioHighVolumeUsd / 1_000_000m:F1}M at ANY " +
-              "ratio -> enter WITH the heavier side. Expect ~0.9 signals/day."
-            : "RatioHighVolumeUsd is 0, so THIS STRATEGY CANNOT ENTER AT ALL.") +
-        " " + DescribeExitPolicy() +
-        "PRICE IS NOT READ, so every price and z threshold is inert.";
-
-    /// <summary>States at startup which mechanisms can close a position early.</summary>
-    private string DescribeExitPolicy() =>
-        DescribeRatchet() +
-        (!tuning.UseFlowOfiExit
-            ? "EARLY EXIT OFF: only the stop, the target and the max-hold cap close a " +
-              "position. "
-            : $"EARLY EXIT: the {tuning.FlowOfiBars}-bucket OFI rule, every cycle. It " +
-              "closes when aggregate buy/sell imbalance over those buckets turns against " +
-              "the position. No model is consulted; there is none. ");
-
-    private string DescribeRatchet() =>
-        !tuning.UseRatchetExit
-            ? "RATCHET: OFF (H42, 2026-10-16). Nothing closes a position on giveback from " +
-              "its peak; the 3h max hold and the stop are what bound a position that turns. " +
-              "It was worth +5.17R at a 12-hour hold and -4.98R at a 3-hour one. "
-            : $"RATCHET: once a position reaches {tuning.RatchetArmR:F2}R of favourable " +
-              $"excursion it is closed if it gives back {tuning.RatchetGivebackPct:P0} of that " +
-              "peak, checked every cycle with no model call (H25). ";
-
-    /// <summary>
-    /// Where the target really sits once <c>use_dynamic_tp_sl</c> is on.
-    ///
-    /// The widening scales the barrier by <c>1 + 10 x excursion</c>, capped at 2, and the
-    /// excursion is the trade's own peak, so the target retreats as price advances. They
-    /// meet at <c>x = t / (1 - 10t)</c>; at or above t = 5% the cap binds and the target
-    /// is simply 2t.
-    /// </summary>
-    internal static decimal EffectiveTargetPct(decimal storedTargetPct, bool dynamicOn)
-    {
-        if (!dynamicOn || storedTargetPct <= 0m) return storedTargetPct;
-
-        // The two branches agree exactly at t = 5%, so this is continuous.
-        return storedTargetPct < 0.05m
-            ? storedTargetPct / (1m - 10m * storedTargetPct)
-            : storedTargetPct * 2m;
-    }
+            ? $"15 minutes of spot volume >= ${tuning.Signal.RatioHighVolumeUsd / 1_000_000m:F1}M " +
+              "(read live off raw trades, or from a closed bucket after " +
+              $"{tuning.Signal.RatioSettleMinutes} min) -> enter WITH the heavier side. "
+            : "RatioHighVolumeUsd is 0, so THIS STRATEGY CANNOT ENTER AT ALL. ") +
+        $"Exit: stop floored at {tuning.MinStopPct ?? 0m:P2}, target {tuning.TargetRiskMultiple:F2}x " +
+        "the stop, or the hold limit. Price is not read for the signal.";
 
     /// <inheritdoc />
     public StrategyRiskProfile? DescribeRisk(BotOptions opts)
@@ -84,23 +45,11 @@ public sealed class CrossVenueFlowStrategy(
         if (tuning.MaxStopPct is { } cap && cap > 0m && stopPct > cap) stopPct = cap;
         if (stopPct <= 0m) return null;
 
-        // The stop is reported at its stored width: the dynamic widening only applies
-        // once a trade is in profit, so it cannot be stated up front.
-        var dyn = opts.UseDynamicTpSl;
-
-        var stored    = stopPct * (decimal)tuning.TargetRiskMultiple;
-        var effective = EffectiveTargetPct(stored, dyn);
-
         return new StrategyRiskProfile(
-            Name, stopPct, effective,
+            Name, stopPct, stopPct * (decimal)tuning.TargetRiskMultiple,
             $"ATR geometry: stop floored at {stopPct:P2} (fee floor {feeFloor:P2}, noise " +
             $"floor {tuning.MinStopPct ?? 0m:P2}), target {tuning.TargetRiskMultiple:F2}x " +
-            "the stop. A larger ATR widens both together, so the ratio holds." +
-            (dyn
-                ? $" use_dynamic_tp_sl is ON, so the {stored:P2} target RETREATS as price " +
-                  $"advances and is only reachable at {effective:P2}; the stop may widen to " +
-                  "2x the same way, measured at 1.04x when stops actually fired."
-                : ""));
+            "the stop. A larger ATR widens both together, so the ratio holds.");
     }
 
     public async Task<EntryDecision> EvaluateEntryAsync(StrategyContext ctx, CancellationToken ct)
@@ -124,10 +73,7 @@ public sealed class CrossVenueFlowStrategy(
                     $"{tuning.MaxBarAge.TotalMinutes:F0} min limit. Ingestion or aggregation has " +
                     "stopped; trading on this would be trading on the past.");
 
-            var candles = await flowRepo.GetRecentCandlesAsync(
-                opts.Symbol, tuning.AtrLookbackMinutes, ct);
-
-            var verdict = await ScoreFlowRatioLiveFirstAsync(opts.Symbol, set, ct);
+            var verdict = await ScoreLiveFirstAsync(opts.Symbol, set, ct);
 
             if (!verdict.Actionable)
             {
@@ -140,13 +86,13 @@ public sealed class CrossVenueFlowStrategy(
                     Flow:      verdict);
             }
 
+            var candles    = await flowRepo.GetRecentCandlesAsync(opts.Symbol, tuning.AtrLookbackMinutes, ct);
             var volatility = Volatility.Measure(candles, tuning.AtrBarMinutes);
 
             if (!volatility.IsUsable)
                 return Refuse("NO_VOLATILITY_READ",
                     $"Only {candles.Count} candle(s) available, so the stop cannot be scaled to " +
-                    "the market. Refusing rather than falling back to a fixed percentage — a stop " +
-                    "of the wrong width is what this strategy exists to stop doing.");
+                    "the market. Refusing rather than falling back to a fixed percentage.");
 
             var geometry = VolatilityStops.Resolve(
                 entryPrice:         ctx.CurrentPrice,
@@ -163,12 +109,11 @@ public sealed class CrossVenueFlowStrategy(
                     $"Stop {geometry.StopPct:P2} against target {geometry.TargetPct:P2} is " +
                     $"{geometry.RewardRisk:F2}:1 after fees, under the {tuning.MinRewardRisk:F2}:1 " +
                     $"minimum (ATR {volatility.AtrPct:F2}%).");
+
             log.LogInformation(
-                "[XFlow] {Symbol} {Side} — z={Z:F2}, {Agree}/{Part} venues, dispersion {Disp:F1}bps, " +
-                "stop {Stop:P2} target {Target:P2} ({Rr:F2}:1, ATR {Atr:F2}%)",
-                opts.Symbol, verdict.Side, verdict.AggregateZ, verdict.AgreeingVenues,
-                verdict.ParticipatingVenues, verdict.DispersionBps,
-                geometry.StopPct, geometry.TargetPct, geometry.RewardRisk, volatility.AtrPct);
+                "[XFlow] {Symbol} {Side} — stop {Stop:P2} target {Target:P2} ({Rr:F2}:1, ATR {Atr:F2}%)",
+                opts.Symbol, verdict.Side, geometry.StopPct, geometry.TargetPct,
+                geometry.RewardRisk, volatility.AtrPct);
 
             return new EntryDecision(
                 Pass:       true,
@@ -187,6 +132,102 @@ public sealed class CrossVenueFlowStrategy(
                 Rationale: $"EVALUATION_FAILED: {ex.Message}",
                 Flow:      FlowVerdict.Abstain("EVALUATION_FAILED", ex.Message));
         }
+    }
+
+    /// <summary>
+    /// Exit on the stop and target fixed when the position was opened. Levels are read from
+    /// the trade, never recomputed: that would move the stop under a position already open.
+    /// Both also rest on the exchange as an OCO, so they fire while the bot is down.
+    /// </summary>
+    public Task<ExitDecision> EvaluateExitAsync(
+        BotTrade trade, decimal currentPrice, BotOptions opts, CancellationToken ct)
+    {
+        var isLong = trade.Side != "SHORT";
+
+        decimal stopPrice, targetPrice;
+
+        if (trade.HasGeometry)
+        {
+            stopPrice   = trade.StopPrice!.Value;
+            targetPrice = trade.TargetPrice!.Value;
+        }
+        else
+        {
+            // Not the stop this entry was sized against, so it is logged.
+            log.LogWarning(
+                "[XFlow] Trade {Id} has no stored stop or target; falling back to the configured " +
+                "{Sl:P2}/{Tp:P2}. That is not the geometry this entry was sized against.",
+                trade.Id, opts.StopLossPct, opts.TakeProfitPct);
+
+            stopPrice   = isLong ? trade.EntryPrice * (1m - opts.StopLossPct)   : trade.EntryPrice * (1m + opts.StopLossPct);
+            targetPrice = isLong ? trade.EntryPrice * (1m + opts.TakeProfitPct) : trade.EntryPrice * (1m - opts.TakeProfitPct);
+        }
+
+        // Stop before target when one reading clears both: the conservative resolution.
+        if (isLong ? currentPrice <= stopPrice : currentPrice >= stopPrice)
+            return Task.FromResult(new ExitDecision(true, "SL", currentPrice));
+
+        if (isLong ? currentPrice >= targetPrice : currentPrice <= targetPrice)
+            return Task.FromResult(new ExitDecision(true, "TP", currentPrice));
+
+        return Task.FromResult(new ExitDecision(false, null, currentPrice));
+    }
+
+    /// <summary>
+    /// Checks the rolling 15 minutes first, then the last settled bucket.
+    ///
+    /// Size is already true the moment the prints land, so waiting up to 18 minutes for a
+    /// bucket to close and settle would let a trade open and close inside the very bucket
+    /// whose volume should have triggered it.
+    /// </summary>
+    private async Task<FlowVerdict> ScoreLiveFirstAsync(string symbol, FlowBarSet set, CancellationToken ct)
+    {
+        var threshold = tuning.Signal.RatioHighVolumeUsd;
+
+        if (threshold > 0m)
+        {
+            var live = await flowRepo.GetLiveBucketVolumeAsync(symbol, ct);
+
+            if (live.TotalUsd >= threshold)
+            {
+                // With no dominant side, `ofi > 0 ? LONG : SHORT` would silently pick SHORT.
+                if (live.Ofi == 0.0)
+                    return FlowVerdict.Abstain(
+                        "BUCKET_PERFECTLY_BALANCED",
+                        "The rolling 15 minutes to now have traded " +
+                        $"${live.TotalUsd / 1_000_000m:F2}M with buy and sell exactly equal, so " +
+                        "there is no dominant side to enter with.",
+                        0.0, 0.0, 0, set.ByVenue.Count, 0.0);
+
+                var ratio = (1.0 + Math.Abs(live.Ofi)) / (1.0 - Math.Abs(live.Ofi));
+                var side  = live.Ofi > 0 ? "LONG" : "SHORT";
+
+                log.LogWarning(
+                    "[XFlow] LIVE news print: {Vol:F2}M in the rolling 15 minutes to {Now:HH:mm:ss}, " +
+                    "past the {Threshold:F1}M threshold. Entering {Side}.",
+                    live.TotalUsd / 1_000_000m, DateTime.UtcNow, threshold / 1_000_000m, side);
+
+                return new FlowVerdict(
+                    Actionable:          true,
+                    Side:                side,
+                    AggregateOfi:        live.Ofi,
+                    AggregateZ:          0.0,
+                    AgreeingVenues:      0,
+                    ParticipatingVenues: set.ByVenue.Count,
+                    DispersionBps:       0.0,
+                    AbstainCode:         "",
+                    Reason:              "The rolling 15 minutes to now have traded " +
+                                         $"${live.TotalUsd / 1_000_000m:F2}M, at or above the " +
+                                         $"${threshold / 1_000_000m:F1}M news-print threshold. " +
+                                         $"Entering WITH the heavier side at {ratio:F2}:1 " +
+                                         $"{(live.Ofi > 0 ? "buy" : "sell")} " +
+                                         $"(OFI {live.Ofi:+0.000;-0.000}). Read live off raw trades.",
+                    EntryPath:           EntryPaths.HighVolume,
+                    TriggerValue:        ratio);
+            }
+        }
+
+        return CrossVenueFlowScorer.ScoreFlowRatio(set.ByVenue, DateTime.UtcNow, tuning.Signal);
     }
 
     private EntryDecision Refuse(string code, string message)
@@ -220,8 +261,7 @@ public sealed class CrossVenueFlowStrategy(
             _repeatCount++;
 
             if (_repeatCount % RestateEveryCycles == 0)
-                log.LogInformation(
-                    "[XFlow] still {Code} after {Count} cycles: {Reason}",
+                log.LogInformation("[XFlow] still {Code} after {Count} cycles: {Reason}",
                     code, _repeatCount, reason);
             else
                 log.LogDebug("[XFlow] still {Code} ({Count} cycles): {Reason}",
@@ -241,306 +281,16 @@ public sealed class CrossVenueFlowStrategy(
         _lastAbstainCode = code;
         _repeatCount     = 0;
     }
-
-    /// <summary>
-    /// Exit on the stop and target fixed when the position was opened.
-    ///
-    /// Levels are read from the trade, never recomputed from a fresh volatility reading or
-    /// from bot_config: either would move the stop under a position already open.
-    /// </summary>
-    public async Task<ExitDecision> EvaluateExitAsync(
-        BotTrade trade, decimal currentPrice, BotOptions opts, CancellationToken ct)
-    {
-        var rawChange = (currentPrice - trade.EntryPrice) / trade.EntryPrice;
-        var changePct = trade.Side == "SHORT" ? -rawChange : rawChange;
-
-        // A trade without stored geometry falls back to the configured percentages, which
-        // is not the stop it was sized against, so it is logged.
-        if (!trade.HasGeometry)
-        {
-            log.LogWarning(
-                "[XFlow] Trade {Id} has no stored stop or target; falling back to the configured " +
-                "{Sl:P2}/{Tp:P2}. That is not the geometry this entry was sized against.",
-                trade.Id, opts.StopLossPct, opts.TakeProfitPct);
-
-            if (changePct >= opts.TakeProfitPct) return Exit("TP", currentPrice);
-            if (changePct <= -opts.StopLossPct)  return Exit("SL", currentPrice);
-            return new ExitDecision(false, null, currentPrice);
-        }
-
-        var isLong    = trade.Side != "SHORT";
-        var stopPrice = trade.StopPrice!.Value;
-        var tgtPrice  = trade.TargetPrice!.Value;
-
-        // Reported on the decision for the caller to persist; never read back here.
-        decimal? dynamicStop = null, dynamicTarget = null;
-
-        // Dynamic widening: both barriers scale outward with the trade's favourable
-        // excursion, capped at 2x. Widening the stop raises the loss a position can take
-        // beyond what it was sized for.
-        //
-        // The scaled levels are recomputed from the STORED ones every cycle and must never
-        // be written back to target_price/stop_price: the scale reads its own input, so
-        // writing it back compounds every cycle until the position effectively has no stop.
-        if (opts.UseDynamicTpSl && trade.PeakPrice.HasValue)
-        {
-            var excursion = isLong
-                ? (trade.PeakPrice.Value - trade.EntryPrice) / trade.EntryPrice
-                : (trade.EntryPrice - trade.PeakPrice.Value) / trade.EntryPrice;
-
-            // Only favourable travel widens anything.
-            if (excursion > 0m)
-            {
-                var scale = Math.Clamp(1m + excursion * 10m, 1m, 2m);
-
-                var stopDist = Math.Abs(trade.EntryPrice - stopPrice) * scale;
-                var tgtDist  = Math.Abs(tgtPrice - trade.EntryPrice) * scale;
-
-                stopPrice = isLong ? trade.EntryPrice - stopDist : trade.EntryPrice + stopDist;
-                tgtPrice  = isLong ? trade.EntryPrice + tgtDist  : trade.EntryPrice - tgtDist;
-
-                dynamicStop   = stopPrice;
-                dynamicTarget = tgtPrice;
-
-                if (scale > 1.01m)
-                    log.LogInformation(
-                        "[XFlow] Trade {Id} dynamic scale {Scale:F2}x on {Exc:P2} excursion: " +
-                        "stop {Stop:F4}, target {Target:F4} (stored target was {Stored:F4}). " +
-                        "Risk now up to {Risk:F2}x what this position was sized for.",
-                        trade.Id, scale, excursion, stopPrice, tgtPrice,
-                        trade.TargetPrice!.Value, scale);
-            }
-        }
-
-        // Stop before target when one reading clears both: the conservative resolution.
-        var hitStop = isLong ? currentPrice <= stopPrice : currentPrice >= stopPrice;
-        if (hitStop) return Exit("SL", currentPrice, dynamicStop, dynamicTarget);
-
-        var hitTarget = isLong ? currentPrice >= tgtPrice : currentPrice <= tgtPrice;
-        if (hitTarget) return Exit("TP", currentPrice, dynamicStop, dynamicTarget);
-
-        // Ratchet: close a position that gives back RatchetGivebackPct of its peak
-        // excursion once that peak has reached RatchetArmR.
-        if (tuning.UseRatchetExit && trade.PeakPrice.HasValue)
-        {
-            // R is measured against the STORED stop, the distance the position was sized
-            // on. The widened stop would make the arm threshold drift as the trade travels.
-            var riskDist = Math.Abs(trade.EntryPrice - trade.StopPrice!.Value);
-
-            if (riskDist > 0m)
-            {
-                var peakR = (isLong
-                    ? trade.PeakPrice.Value - trade.EntryPrice
-                    : trade.EntryPrice - trade.PeakPrice.Value) / riskDist;
-
-                var nowR = (isLong
-                    ? currentPrice - trade.EntryPrice
-                    : trade.EntryPrice - currentPrice) / riskDist;
-
-                if (peakR >= tuning.RatchetArmR)
-                {
-                    var floorR = peakR * (1m - tuning.RatchetGivebackPct);
-
-                    if (nowR <= floorR)
-                    {
-                        log.LogInformation(
-                            "[XFlow] Trade {Id} {Side} RATCHET exit at {Now:F3}R: peak was " +
-                            "{Peak:F3}R, floor {Floor:F3}R ({Give:P0} giveback, armed at {Arm:F2}R). " +
-                            "Entry {Entry:F4}, peak {PeakPx:F4}, now {Price:F4}.",
-                            trade.Id, trade.Side, nowR, peakR, floorR,
-                            tuning.RatchetGivebackPct, tuning.RatchetArmR,
-                            trade.EntryPrice, trade.PeakPrice.Value, currentPrice);
-
-                        return Exit("RATCHET", currentPrice, dynamicStop, dynamicTarget);
-                    }
-                }
-            }
-        }
-
-        // OFI exit: close when the aggregate imbalance over the last FlowOfiBars closed
-        // buckets turns against the position.
-        if (!tuning.UseFlowOfiExit)
-            return new ExitDecision(false, null, currentPrice, dynamicStop, dynamicTarget);
-
-        var reversal = await OfiTurnedAgainstAsync(trade, ct);
-
-        if (reversal is not null)
-        {
-            log.LogInformation(
-                "[XFlow] Trade {Id} {Side} closing on OFI reversal at {Change:P2}: {Why}",
-                trade.Id, trade.Side, changePct, reversal);
-
-            return Exit("OFI_REVERSAL", currentPrice, dynamicStop, dynamicTarget);
-        }
-
-        return new ExitDecision(false, null, currentPrice, dynamicStop, dynamicTarget);
-    }
-
-    /// <summary>
-    /// Has the aggregate imbalance over the last <see cref="FlowStrategyOptions.FlowOfiBars"/>
-    /// closed buckets turned against this position, after having been with it?
-    ///
-    /// The "after having been with it" condition stops a window that mostly predates the
-    /// entry from closing the trade on its first bucket. Stateless: every cycle re-reads
-    /// the buckets since entry. Returns a sentence, or null when the answer is no or
-    /// unknown — not knowing never closes a position its stop already protects.
-    /// </summary>
-    private async Task<string?> OfiTurnedAgainstAsync(BotTrade trade, CancellationToken ct)
-    {
-        var bars = Math.Max(1, tuning.FlowOfiBars);
-
-        try
-        {
-            // One bucket per elapsed quarter hour, plus the window, plus slack for the
-            // bucket still filling. Capped so a stuck position cannot ask for an unbounded read.
-            var elapsed = DateTime.UtcNow - trade.OpenedAt;
-            var since   = (int)Math.Ceiling(Math.Max(0, elapsed.TotalMinutes) / 15.0);
-            var needed  = Math.Min(since + bars + 2, 96);
-
-            var set = await flowRepo.GetRecentAsync(trade.Symbol, needed, ct);
-            if (set.VenueCount == 0) return null;
-
-            var age = set.Age(DateTime.UtcNow);
-            if (age > tuning.MaxBarAge)
-            {
-                log.LogWarning(
-                    "[XFlow] OFI exit skipped for trade {Id}: newest bucket is {Age:F0} min old, " +
-                    "past the {Limit:F0} min limit. Holding; the stop still applies.",
-                    trade.Id, age.TotalMinutes, tuning.MaxBarAge.TotalMinutes);
-                return null;
-            }
-
-            var closed = CrossVenueFlowScorer.OfiByClosedBucket(set.ByVenue, DateTime.UtcNow, needed);
-            if (closed.Count < bars) return null;
-
-            // ofi = (b-s)/(b+s)  =>  b = v(1+ofi)/2,  s = v(1-ofi)/2
-            var buy  = closed.Select(x => x.VolumeUsd * (1m + (decimal)x.Ofi) / 2m).ToArray();
-            var sell = closed.Select(x => x.VolumeUsd * (1m - (decimal)x.Ofi) / 2m).ToArray();
-
-            var isLong = trade.Side != "SHORT";
-            bool wasFavourable = false;
-            double latestOfi = 0.0;
-            DateTime latestBucket = default;
-            decimal windowVol = 0m;
-
-            for (var i = bars - 1; i < closed.Count; i++)
-            {
-                // Only readings whose bucket closed after the position opened count.
-                if (closed[i].Bucket.AddMinutes(15) <= trade.OpenedAt) continue;
-
-                decimal b = 0m, s = 0m;
-                for (var j = i - bars + 1; j <= i; j++) { b += buy[j]; s += sell[j]; }
-
-                var total = b + s;
-                if (total <= 0m) continue;
-
-                var ofi = (double)((b - s) / total);
-                var withTrade = isLong ? ofi > 0.0 : ofi < 0.0;
-
-                if (withTrade) wasFavourable = true;
-                else if (wasFavourable)
-                {
-                    latestOfi    = ofi;
-                    latestBucket = closed[i].Bucket;
-                    windowVol    = total;
-
-                    return $"{bars}-bucket imbalance turned {(isLong ? "sell" : "buy")}-side at " +
-                           $"{latestBucket:HH:mm} — OFI {latestOfi:+0.000;-0.000} on " +
-                           $"${windowVol / 1_000_000m:F1}M over {bars * 15} minutes, after having " +
-                           $"favoured this {trade.Side} earlier in the hold.";
-                }
-            }
-
-            return null;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // A failed read never closes a position; the stop does not depend on it.
-            log.LogError(ex, "[XFlow] OFI exit check failed for trade {Id}; holding.", trade.Id);
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Checks the bucket in progress first, then falls back to the settled one.
-    ///
-    /// Size is already true the moment the prints land, so waiting up to 18 minutes for a
-    /// bucket to close and settle would let a trade open and close inside the very bucket
-    /// whose volume should have stopped it. Re-entry on the same spike is bounded by the
-    /// existing caps (max_open_high_volume, max_open_per_side, cooldown_seconds).
-    /// </summary>
-    private async Task<FlowVerdict> ScoreFlowRatioLiveFirstAsync(
-        string symbol, FlowBarSet set, CancellationToken ct)
-    {
-        var threshold = tuning.Signal.RatioHighVolumeUsd;
-
-        if (threshold > 0m)
-        {
-            var live = await flowRepo.GetLiveBucketVolumeAsync(symbol, ct);
-
-            if (live.TotalUsd >= threshold)
-            {
-                // With no dominant side, `ofi > 0 ? LONG : SHORT` would silently pick SHORT.
-                if (live.Ofi == 0.0)
-                    return FlowVerdict.Abstain(
-                        "BUCKET_PERFECTLY_BALANCED",
-                        "The rolling 15 minutes to now have traded " +
-                        $"${live.TotalUsd / 1_000_000m:F2}M with buy and sell exactly equal, so " +
-                        "there is no dominant side to enter with.",
-                        0.0, 0.0, 0, set.ByVenue.Count, 0.0);
-
-                var ratio = (1.0 + Math.Abs(live.Ofi)) / (1.0 - Math.Abs(live.Ofi));
-
-                log.LogWarning(
-                    "[XFlow] LIVE news print: {Vol:F2}M in the rolling 15 minutes to {Now:HH:mm:ss}, " +
-                    "past the {Threshold:F1}M threshold. Entering {Side} now rather than waiting " +
-                    "for a bucket to close and settle, which costs up to 18 minutes.",
-                    live.TotalUsd / 1_000_000m, DateTime.UtcNow,
-                    threshold / 1_000_000m, live.Ofi > 0 ? "LONG" : "SHORT");
-
-                return new FlowVerdict(
-                    Actionable:          true,
-                    Side:                live.Ofi > 0 ? "LONG" : "SHORT",
-                    AggregateOfi:        live.Ofi,
-                    AggregateZ:          0.0,
-                    AgreeingVenues:      0,
-                    ParticipatingVenues: set.ByVenue.Count,
-                    DispersionBps:       0.0,
-                    AbstainCode:         "",
-                    Reason:              "The rolling 15 minutes to now have traded " +
-                                         $"${live.TotalUsd / 1_000_000m:F2}M, at or above the " +
-                                         $"${threshold / 1_000_000m:F1}M news-print threshold. " +
-                                         $"Entering WITH the heavier side at {ratio:F2}:1 " +
-                                         $"{(live.Ofi > 0 ? "buy" : "sell")} " +
-                                         $"(OFI {live.Ofi:+0.000;-0.000}) — a lead of " +
-                                         $"{Math.Abs(live.Ofi) * 100:F1}% of the notional so far. " +
-                                         "Read LIVE off raw trades, not a settled bucket. Volume " +
-                                         "is the whole signal here; price is not consulted.",
-                    EntryPath:           EntryPaths.HighVolume,
-                    TriggerValue:        ratio);
-            }
-        }
-
-        return CrossVenueFlowScorer.ScoreFlowRatio(set.ByVenue, DateTime.UtcNow, tuning.Signal);
-    }
-
-    private static ExitDecision Exit(
-        string reason, decimal price,
-        decimal? dynamicStop = null, decimal? dynamicTarget = null) =>
-        new(true, reason, price, dynamicStop, dynamicTarget);
 }
 
-/// <summary>
-/// Everything <see cref="CrossVenueFlowStrategy"/> can be tuned by. One options block is
-/// one strategy instance.
-/// </summary>
+/// <summary>Everything <see cref="CrossVenueFlowStrategy"/> can be tuned by.</summary>
 public sealed class FlowStrategyOptions
 {
     public const string Section = "FlowStrategy";
 
     /// <summary>
     /// Strategy name. Must match an entry in bot_config.active_strategies and is written to
-    /// bot_trades.strategy. Every per-strategy limit keys off it, so it must be unique.
+    /// bot_trades.strategy.
     /// </summary>
     public string Name { get; set; } = CrossVenueFlowStrategy.StrategyName;
 
@@ -552,13 +302,10 @@ public sealed class FlowStrategyOptions
     /// </summary>
     public TimeSpan MaxBarAge { get; set; } = TimeSpan.FromMinutes(35);
 
-    /// <summary>Minutes of 1-minute candles to load. 1440 = 24 hours.</summary>
+    /// <summary>Minutes of 1-minute candles the ATR is measured over.</summary>
     public int AtrLookbackMinutes { get; set; } = FlowGeometryDefaults.AtrLookbackMinutes;
 
-    /// <summary>
-    /// Bar size the true range is measured on, in minutes. Must be comparable to the
-    /// holding period, not the polling interval.
-    /// </summary>
+    /// <summary>Bar size the true range is measured on, in minutes.</summary>
     public int AtrBarMinutes { get; set; } = FlowGeometryDefaults.AtrBarMinutes;
 
     public double StopAtrMultiple    { get; set; } = FlowGeometryDefaults.StopAtrMultiple;
@@ -579,26 +326,6 @@ public sealed class FlowStrategyOptions
     /// </summary>
     public decimal? MaxStopPct { get; set; } = null;
 
-    /// <summary>
-    /// Floor under the stop distance, as a fraction of entry. Null leaves only the fee floor.
-    /// </summary>
+    /// <summary>Floor under the stop distance, as a fraction of entry. Null leaves only the fee floor.</summary>
     public decimal? MinStopPct { get; set; } = FlowGeometryDefaults.MinStopPct;
-
-    /// <summary>
-    /// Close a position when the imbalance over the last <see cref="FlowOfiBars"/> closed
-    /// buckets turns against it, after having favoured it earlier in the hold.
-    /// </summary>
-    public bool UseFlowOfiExit { get; set; } = true;
-
-    /// <summary>Closed 15-minute buckets summed for the OFI exit. 10 = 150 minutes.</summary>
-    public int FlowOfiBars { get; set; } = 10;
-
-    /// <summary>Close a position that has given back too much of its best excursion.</summary>
-    public bool UseRatchetExit { get; set; } = true;
-
-    /// <summary>Favourable excursion, in R against the stored stop, before the ratchet arms.</summary>
-    public decimal RatchetArmR { get; set; } = 0.25m;
-
-    /// <summary>Fraction of the peak the position may give back before it is closed.</summary>
-    public decimal RatchetGivebackPct { get; set; } = 0.40m;
 }

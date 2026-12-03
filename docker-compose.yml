@@ -365,17 +365,17 @@ services:
       Okx__Leverage:                   "${OKX_LEVERAGE:-3}"
       Okx__MarginMode:                 "${OKX_MARGIN_MODE:-isolated}"
 
-      # ── XVENUE_FLOW exit geometry ───────────────────────────────────────────
+      # ── HV (XVENUE_FLOW) ───────────────────────────────────────────────────
       #
-      # stop = max(fee floor, MinStopPct), target = stop x TargetRiskMultiple. A wider
-      # stop is not riskier here: notional is fixed, and a narrow stop pays the same
-      # round trip on more frequent stop-outs. No early exit: a position closes on the
-      # stop, the target, or bot_config.max_hold_minutes.
-      FlowStrategy__TargetRiskMultiple: "${TARGET_RISK_MULTIPLE:-0.75}"
-      FlowStrategy__MinStopPct:         "${MIN_STOP_PCT:-0.020}"
-      FlowStrategy__UseRatchetExit:     "${USE_RATCHET_EXIT:-false}"
-      FlowStrategy__RatchetGivebackPct: "${RATCHET_GIVEBACK:-0.40}"
-      FlowStrategy__UseFlowOfiExit:     "${USE_FLOW_OFI_EXIT:-false}"
+      # Entry: 15 minutes of spot volume across the three venues at or above
+      # HV_THRESHOLD_USD, with the heavier side.
+      # Exit: stop = max(fee floor, MinStopPct), target = stop x TargetRiskMultiple, or
+      # the hold limit (bot_config.high_volume_max_hold_minutes). A wider stop is not
+      # riskier here: notional is fixed, and a narrow stop pays the same round trip on
+      # more frequent stop-outs.
+      FlowStrategy__Signal__RatioHighVolumeUsd: "${HV_THRESHOLD_USD:-16000000}"
+      FlowStrategy__TargetRiskMultiple:         "${TARGET_RISK_MULTIPLE:-2.0}"
+      FlowStrategy__MinStopPct:                 "${MIN_STOP_PCT:-0.020}"
 
     depends_on:
       postgres:

@@ -44,19 +44,6 @@ builder.Services.AddSingleton<FlowStrategyOptions>(sp =>
 });
 builder.Services.AddSingleton<ITradingStrategy, CrossVenueFlowStrategy>();
 
-builder.Services.AddSingleton<VolumeBreakoutOptions>(sp =>
-{
-    var options = new VolumeBreakoutOptions();
-    builder.Configuration.GetSection(VolumeBreakoutOptions.Section).Bind(options);
-    return options;
-});
-builder.Services.AddSingleton<ITradingStrategy, VolumeBreakoutStrategy>();
-builder.Services.AddHttpClient(VolumeBreakoutStrategy.HttpClientName, c =>
-{
-    c.BaseAddress = new Uri("https://fapi.binance.com");
-    c.Timeout = TimeSpan.FromSeconds(10);
-});
-
 // ─── Which account is this process? ───────────────────────────────────────────
 // One process per trading account. Unset means account 1, the operator. A value that is
 // present but not a positive integer is fatal: falling back to account 1 would trade a

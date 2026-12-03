@@ -14,8 +14,8 @@ public sealed record FlowSignalOptions(
     int     RatioSettleMinutes            = 3)
 {
     /// <summary>
-    /// How many closed buckets to load. The OFI exit window and the readiness view in
-    /// sql/021 both depend on 48, so changing it is not a tidy-up.
+    /// How many closed buckets to load. The readiness view in sql/021 depends on 48, so
+    /// changing it is not a tidy-up.
     /// </summary>
     public int MinimumBars => 48;
 }
@@ -62,7 +62,7 @@ public static class EntryPaths
 /// </param>
 /// <param name="TriggerValue">
 /// How strongly the rule fired, in that rule's own units (buy:sell ratio for the news-print
-/// rule, σ above baseline for the volume breakout). Never compare across strategies.
+/// rule). Never compare across strategies.
 /// </param>
 public sealed record FlowVerdict(
     bool     Actionable,
@@ -223,9 +223,7 @@ public static class CrossVenueFlowScorer
             $"The {bucket.Bucket:HH:mm} bucket traded " +
             $"${bucket.VolumeUsd / 1_000_000m:F2}M, under the " +
             $"${options.RatioHighVolumeUsd / 1_000_000m:F1}M news-print threshold. It leans " +
-            $"{ratio:F2}:1 {(ofi > 0 ? "buy" : "sell")}, which this rule no longer acts on — " +
-            "the ratio path was deleted on 2026-10-08 after H29 had held it at 999:1 since " +
-            "09-28. Size is the only trigger.",
+            $"{ratio:F2}:1 {(ofi > 0 ? "buy" : "sell")}; the lean alone is not a trigger, size is.",
             ofi, 0.0, 0, venues, 0.0);
     }
 }
@@ -249,8 +247,8 @@ public static class FlowGeometryDefaults
     public const double StopAtrMultiple = 1.5;
 
     /// <summary>
-    /// Target distance as a multiple of the stop distance. Production overrides this to
-    /// 1.0 through <c>*__TargetRiskMultiple</c>.
+    /// Target distance as a multiple of the stop distance. Overridable through
+    /// <c>FlowStrategy__TargetRiskMultiple</c> (TARGET_RISK_MULTIPLE in .env).
     /// </summary>
     public const double TargetRiskMultiple = 2.0;
 

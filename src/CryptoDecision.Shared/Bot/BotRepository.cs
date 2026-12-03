@@ -183,11 +183,35 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
     /// <summary>The one column list every <see cref="BotTrade"/> query selects.</summary>
     private const string TradeColumns = """
         id, symbol, side, strategy, entry_price, exit_price, quantity, notional_usd,
-        pnl_usd, pnl_pct, status, opened_at, closed_at, close_reason, peak_price,
+        pnl_usd, pnl_pct, status, opened_at, closed_at, close_reason,
         mode, exchange, entry_order_id, exit_order_id, fee_usd, exit_algo_id,
         leverage, margin_mode, stop_price, target_price, atr_pct_at_entry,
         entry_path
         """;
+
+    /// <summary>
+    /// When each strategy last opened a position, open or closed. Seeds the entry cooldown at
+    /// startup, so a restart cannot cut a long cooldown short.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, DateTime>> GetLastEntryTimesAsync(CancellationToken ct = default)
+    {
+        const string sql = """
+            SELECT strategy, MAX(opened_at)
+            FROM bot_trades
+            WHERE account_id = @accountId
+            GROUP BY strategy
+            """;
+
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd  = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("accountId", account.Id);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var result = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        while (await reader.ReadAsync(ct))
+            result[reader.GetString(0)] = DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc);
+        return result;
+    }
 
     /// <summary>
     /// Every position still OPEN, oldest first, with no row limit: an open position can be
@@ -212,38 +236,6 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         while (await reader.ReadAsync(ct))
             result.Add(MapRow(reader));
         return result;
-    }
-
-    /// <summary>Stores the trade's best price since entry (read by the widening and the ratchet).</summary>
-    public async Task UpdatePeakPriceAsync(long tradeId, decimal peakPrice, CancellationToken ct = default)
-    {
-        const string sql = "UPDATE bot_trades SET peak_price = @peak WHERE id = @id";
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd  = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("peak", NpgsqlDbType.Numeric, peakPrice);
-        cmd.Parameters.AddWithValue("id",   tradeId);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
-
-    /// <summary>
-    /// Records where the dynamic widening currently has the barriers. Write-only: feeding
-    /// these back into the widening would compound it every cycle. Null means not applicable.
-    /// </summary>
-    public async Task UpdateDynamicLevelsAsync(
-        long tradeId, decimal? stopPrice, decimal? targetPrice, CancellationToken ct = default)
-    {
-        const string sql = """
-            UPDATE bot_trades
-               SET dynamic_stop_price = @stop, dynamic_target_price = @target
-             WHERE id = @id
-            """;
-
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd  = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("stop",   NpgsqlDbType.Numeric, (object?)stopPrice   ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("target", NpgsqlDbType.Numeric, (object?)targetPrice ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("id",     tradeId);
-        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     public async Task<IReadOnlyList<BotTrade>> GetRecentTradesAsync(
@@ -320,7 +312,6 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
             OpenedAt    = r.GetDateTime(r.GetOrdinal("opened_at")),
             ClosedAt    = Dt("closed_at"),
             CloseReason = Str("close_reason"),
-            PeakPrice   = Dec("peak_price"),
 
             Mode         = r.GetString(r.GetOrdinal("mode")),
             Exchange     = r.GetString(r.GetOrdinal("exchange")),

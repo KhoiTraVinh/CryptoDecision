@@ -15,19 +15,13 @@ public sealed record BotTrade
     public string    Status      { get; set;  } = "OPEN";   // OPEN | CLOSED | STOPPED
     public DateTime  OpenedAt    { get; init; }
     public DateTime? ClosedAt    { get; set;  }
-    public string?   CloseReason { get; set;  }             // e.g. TP, SL, EXCHANGE_SL, TIMEOUT, HV_REGIME
+    public string?   CloseReason { get; set;  }             // e.g. TP, SL, EXCHANGE_SL, EXCHANGE_TP, HV_TIMEOUT
 
     /// <summary>
     /// Which entry path opened this position (see EntryPaths). Null means unknown, never
     /// a particular path, so an unmarked row cannot consume a path-limited slot.
     /// </summary>
     public string?   EntryPath   { get; set;  }
-
-    /// <summary>
-    /// Best price since entry: the high for a LONG, the low for a SHORT. Read by the
-    /// dynamic widening and the ratchet.
-    /// </summary>
-    public decimal?  PeakPrice   { get; set;  }
 
     // Mode and Exchange travel with the trade because paper_mode can flip while positions
     // are open, and an exit must go back to the venue its entry filled on.
@@ -73,16 +67,6 @@ public sealed record BotTrade
 
     /// <summary>ATR as a percent of price when the geometry was set.</summary>
     public decimal? AtrPctAtEntry { get; init; }
-
-    /// <summary>
-    /// Where the dynamic widening currently has the barriers, or null. Written for an
-    /// operator to read and never read back: <see cref="StopPrice"/> and
-    /// <see cref="TargetPrice"/> stay the anchor, or the scale would compound every cycle.
-    /// </summary>
-    public decimal? DynamicStopPrice   { get; set; }
-
-    /// <inheritdoc cref="DynamicStopPrice"/>
-    public decimal? DynamicTargetPrice { get; set; }
 
     /// <summary>True when this trade committed real funds.</summary>
     public bool IsLive => Mode == "LIVE";
@@ -147,18 +131,6 @@ public sealed record BotOptions
     /// </summary>
     public int          HighVolumeTpLockMinutes  { get; set; } = 240;
 
-    /// <summary>
-    /// While a news-print position is open, close and suspend every other strategy. Keyed
-    /// on the strategy holding the position. Can be switched off live with an UPDATE.
-    /// </summary>
-    public bool         SuspendOnHighVolume      { get; set; } = true;
-
-    /// <summary>
-    /// Concurrent open positions across every strategy for the configured symbol. 0 disables.
-    /// Slots are first come, first served.
-    /// </summary>
-    public int          MaxOpenTotal             { get; set; } = 5;
-
     /// <remarks>
     /// Only used when a strategy supplies no stop distance, and by RiskEngine's exposure
     /// estimate. Otherwise <see cref="RiskPctPerTrade"/> decides the notional.
@@ -213,9 +185,6 @@ public sealed record BotOptions
 
     /// <summary>Seconds between evaluation cycles — the granularity of every bot-side exit.</summary>
     public int     EvalIntervalSeconds { get; set; } = 30;
-
-    /// <summary>Scale the stop and target outward with the trade's favourable excursion.</summary>
-    public bool    UseDynamicTpSl      { get; set; } = false;
 
     /// <summary>
     /// Ceiling on entries opened per UTC day for this symbol and mode. Bounds round-trip

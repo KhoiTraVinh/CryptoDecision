@@ -200,30 +200,26 @@ echo
 
 # -- 5. Whether a signal could become a trade even if one fired ---------------
 #
-# A signal is only half the question. Four nested position caps sit between an
-# actionable verdict and an order, all checked before the gate, and from the outside a
-# bot blocked by one of them looks identical to a bot with nothing to trade -- which is
-# the confusion this whole script exists to remove.
+# A signal is only half the question. Position caps sit between an actionable verdict
+# and an order, and from the outside a bot blocked by one of them looks identical to a
+# bot with nothing to trade.
 #
-# Caps are read via row_to_json so this section still prints against a database that has
-# not had sql/032 and sql/033 applied. Naming a missing column aborts the statement;
-# a missing json key is NULL, which prints as "not migrated" and is the more useful
-# answer during a half-finished deploy.
+# Caps are read via row_to_json, so a missing column prints "not migrated" instead of
+# aborting the statement.
 bold "5. POSITION BOOK -- can a signal even become a trade?"
 $PSQLT <<SQL
 WITH o AS (SELECT COALESCE(strategy,'?') s, COALESCE(entry_path,'(unmarked)') p, side
            FROM bot_trades WHERE status='OPEN'),
 c AS (SELECT row_to_json(b) j FROM bot_config b WHERE b.id=1),
-l AS (SELECT (j->>'max_open_total')::int t, (j->>'max_open_trades_per_strategy')::int ps,
+l AS (SELECT (j->>'max_open_trades_per_strategy')::int ps,
              (j->>'max_open_per_side')::int pd, (j->>'max_open_high_volume')::int hv FROM c),
 r AS (
-  SELECT 1 ord, 'all strategies' lim, (SELECT count(*) FROM o)::int cur, t cap FROM l
-  UNION ALL SELECT 2, 'per strategy',
-    COALESCE((SELECT max(n) FROM (SELECT count(*) n FROM o GROUP BY s) x),0)::int, ps FROM l
-  UNION ALL SELECT 3, 'per strategy per side',
+  SELECT 1 ord, 'per strategy' lim,
+    COALESCE((SELECT max(n) FROM (SELECT count(*) n FROM o GROUP BY s) x),0)::int cur, ps cap FROM l
+  UNION ALL SELECT 2, 'per side',
     COALESCE((SELECT max(n) FROM (SELECT count(*) n FROM o GROUP BY s,side) x),0)::int, pd FROM l
-  UNION ALL SELECT 4, 'high-volume waiver',
-    (SELECT count(*) FROM o WHERE p='HIGH_VOLUME')::int, hv FROM l)
+  UNION ALL SELECT 3, 'high-volume (HV)',
+    (SELECT count(*) FROM o WHERE p IN ('HIGH_VOLUME','HIGH_VOLUME_REVERSAL'))::int, hv FROM l)
 SELECT lim AS limit_on, cur AS open, COALESCE(cap::text,'--') AS cap,
        CASE WHEN cap IS NULL THEN 'not migrated'
             WHEN cap = 0 THEN 'disabled'
@@ -232,45 +228,9 @@ SELECT lim AS limit_on, cur AS open, COALESCE(cap::text,'--') AS cap,
 FROM r ORDER BY ord;
 SQL
 
-# The four rows above are NESTED, and the table cannot say so on its own.
-#
-# Read as a table they look like four independent budgets that add up, and that reading
-# is wrong in a way that matters: they are four gates in series, each one able only to
-# refuse, none able to grant a slot. The high-volume waiver in particular is a SUBSET of
-# the per-strategy count -- a waiver entry occupies one of the strategy's own positions,
-# never a fifth one.
-#
-# This is not hypothetical. On 2026-09-12 the table was read as "2x2 plus one free
-# high-volume slot = 6" -- exactly the arithmetic ACCOUNT_LIMIT_INERT exists to
-# contradict, and read that way by someone who knew the code. A monitor whose layout
-# leads a reader to the wrong model of the system is the failure this script was written
-# to remove, one level up.
-#
-# So the reachable maximum is computed and printed. It is the only number on this screen
-# that answers "how many positions can actually exist at once".
-POS=$($PSQL <<SQL
-WITH c AS (SELECT row_to_json(b) j FROM bot_config b WHERE b.id=1),
-l AS (SELECT (j->>'max_open_total')::int t, (j->>'max_open_trades_per_strategy')::int ps,
-             (j->>'max_open_per_side')::int pd,
-             COALESCE(json_array_length(j->'active_strategies'), 1) n FROM c),
--- Per side is the tighter bound whenever it is set, because there are only two sides.
-e AS (SELECT n, t, ps, pd,
-             LEAST(ps, CASE WHEN pd > 0 THEN pd * 2 ELSE ps END) per_strat FROM l),
-f AS (SELECT n, t, ps, pd, per_strat, n * per_strat reachable FROM e)
-SELECT concat_ws(' ', n, ps, pd, COALESCE(t,0), reachable,
-                 CASE WHEN t > 0 THEN LEAST(t, reachable) ELSE reachable END)
-FROM f WHERE per_strat IS NOT NULL;
-SQL
-) || POS=""
-
-if [ -n "$POS" ]; then
-    read -r fNS fPS fPD fTOT fREACH fCAP <<<"$POS"
-    dim "reachable maximum $fCAP  --  $fNS strateg(ies) x min(per-strategy $fPS, per-side $fPD x 2 sides)"
-    if [ "${fTOT:-0}" -gt 0 ] && [ "${fTOT:-0}" -gt "${fREACH:-0}" ]; then
-        dim "all-strategies cap $fTOT can never bind -- this is what [Risk] ACCOUNT_LIMIT_INERT reports"
-    fi
-    dim "the high-volume waiver is a SUBSET of those $fCAP, never an extra slot"
-fi
+# The rows are gates in series, not budgets that add up: each can only refuse. An HV
+# position occupies one of the strategy's own slots, never an extra one.
+dim "the caps are gates in series: an HV position uses a per-strategy slot, never an extra one"
 
 $PSQLT <<SQL
 SELECT COALESCE(strategy,'?') AS strategy, COALESCE(entry_path,'(unmarked)') AS via,
@@ -280,12 +240,10 @@ FROM bot_trades WHERE status='OPEN' ORDER BY opened_at;
 SQL
 $PSQLT <<SQL
 SELECT active_strategies::text AS trading, enabled, paper_mode,
-       use_dynamic_tp_sl AS dyn_tpsl, max_entries_per_day AS cap_per_day,
+       max_entries_per_day AS cap_per_day,
        cooldown_seconds AS cooldown_s
 FROM bot_config WHERE id=1;
 SQL
-dim "slots are first come, first served and NOT reserved per strategy -- a rule that"
-dim "signals often will hold them against one that signals rarely"
 }
 
 if [ "${1:-}" = "-w" ]; then

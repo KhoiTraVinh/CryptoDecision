@@ -27,13 +27,10 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
                    COALESCE(high_volume_max_hold_minutes, 60) AS high_volume_max_hold_minutes,
                    COALESCE(high_volume_reversal_max_hold_minutes, 180) AS high_volume_reversal_max_hold_minutes,
                    daily_loss_limit_pct, eval_interval_seconds,
-                   COALESCE(use_dynamic_tp_sl, FALSE) AS use_dynamic_tp_sl,
                    COALESCE(max_entries_per_day, 6) AS max_entries_per_day,
                    COALESCE(risk_pct_per_trade, 0.01) AS risk_pct_per_trade,
                    COALESCE(max_open_per_side, 0) AS max_open_per_side,
                    COALESCE(max_open_high_volume, 1) AS max_open_high_volume,
-                   COALESCE(suspend_on_high_volume, TRUE) AS suspend_on_high_volume,
-                   COALESCE(max_open_total, 5) AS max_open_total,
                    COALESCE(max_consecutive_losses, 5) AS max_consecutive_losses,
                    COALESCE(fixed_notional_usd, 0) AS fixed_notional_usd
             FROM bot_config WHERE id = @accountId
@@ -64,13 +61,10 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
             HighVolumeReversalMaxHoldMinutes = r.GetInt32(r.GetOrdinal("high_volume_reversal_max_hold_minutes")),
             DailyLossLimitPct        = r.GetDecimal(r.GetOrdinal("daily_loss_limit_pct")),
             EvalIntervalSeconds      = r.GetInt32(r.GetOrdinal("eval_interval_seconds")),
-            UseDynamicTpSl           = r.GetBoolean(r.GetOrdinal("use_dynamic_tp_sl")),
             MaxEntriesPerDay         = r.GetInt32(r.GetOrdinal("max_entries_per_day")),
             RiskPctPerTrade          = r.GetDecimal(r.GetOrdinal("risk_pct_per_trade")),
             MaxOpenPerSide           = r.GetInt32(r.GetOrdinal("max_open_per_side")),
             MaxOpenHighVolume        = r.GetInt32(r.GetOrdinal("max_open_high_volume")),
-            SuspendOnHighVolume      = r.GetBoolean(r.GetOrdinal("suspend_on_high_volume")),
-            MaxOpenTotal             = r.GetInt32(r.GetOrdinal("max_open_total")),
             MaxConsecutiveLosses     = r.GetInt32(r.GetOrdinal("max_consecutive_losses")),
             FixedNotionalUsd         = r.GetDecimal(r.GetOrdinal("fixed_notional_usd")),
         };

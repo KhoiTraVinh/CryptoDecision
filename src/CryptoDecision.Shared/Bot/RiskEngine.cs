@@ -136,24 +136,7 @@ public static class RiskEngine
 
         // ── Aggregate exposure ──
         var strategyCount = Math.Max(1, opts.ActiveStrategies?.Count ?? 1);
-        var perStrategy   = strategyCount * Math.Max(1, opts.MaxOpenTradesPerStrategy);
-
-        // The account-wide ceiling is the real bound whenever it is lower.
-        var maxConcurrent = opts.MaxOpenTotal > 0
-            ? Math.Min(perStrategy, opts.MaxOpenTotal)
-            : perStrategy;
-
-        // A ceiling above what the per-strategy caps allow can never bind.
-        if (opts.MaxOpenTotal > 0 && opts.MaxOpenTotal > perStrategy)
-        {
-            findings.Add(new RiskFinding(
-                RiskSeverity.Warning,
-                "ACCOUNT_LIMIT_INERT",
-                $"max_open_total is {opts.MaxOpenTotal} but at most {perStrategy} position(s) can " +
-                $"be open ({strategyCount} strategies × {opts.MaxOpenTradesPerStrategy}), so the " +
-                "account-wide ceiling can never bind. Lower it below that, or accept that the " +
-                "per-strategy limits are the only ones in force."));
-        }
+        var maxConcurrent = strategyCount * Math.Max(1, opts.MaxOpenTradesPerStrategy);
 
         // Notional per position, sized the way orders are: risk-based sizing uses
         // capital × risk_pct / stop_pct, not position_pct.

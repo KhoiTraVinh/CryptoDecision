@@ -1,384 +1,155 @@
 # CryptoDecision
 
-An order-flow strategy on SOL perpetuals. It collects every taker trade from three
-exchanges, aggregates them into disjoint 15-minute flow buckets in PostgreSQL, and enters
-**with** the side that dominated the last closed bucket — when it dominated by enough, on
-enough volume. Exits are a fixed-percentage stop and target plus a flow-reversal rule.
+A news-print strategy on the SOL perpetual. Every taker trade from Binance, Bybit and OKX
+spot is collected and summed into 15-minute flow buckets in PostgreSQL. When 15 minutes of
+volume crosses a threshold, the bot enters **with** the side that traded more, on OKX, with
+a stop and target resting on the exchange.
 
-**It is in paper mode.** Two of the three switches that reach real funds are already open —
-`Okx__EnableLiveTrading=true` and `Okx__DemoTrading=false`, pointing at **real funds** with
-a $30-per-order ceiling. `bot_config.paper_mode` is the only one still closed. See
-[Arming](#arming) and [Status, honestly](#status-honestly) before opening it: 45 closed
-trades sit at +0.003R with the account net negative, two trades carry the entire result,
-and the strategy has never been observed in a sustained trend.
-
-Paper is sized and filled to match live: `$100 capital × 0.60% risk / 2% stop = $30
-notional = $10 margin at 3x`, filled on the **real top of book** — the entry rests on its
-own side like the live post-only order, the exit crosses like the live OCO — and charged
-maker 2 bps in, taker 5 bps out. **One gap remains and it is not small:** the live
-post-only entry can fail to fill, and measured on 68 recorded signals that drops 29% of
-them — the *better* 29%, at +0.014R against −0.023R. Live will take fewer trades than paper
-and worse ones. Do not read paper P&L as a forecast of live.
+It trades **real funds** on the operator's OKX account.
 
 ```
 Binance ┐
 Bybit   ├─WebSocket─▶ Ingestion ─Kafka─▶ Processor ─▶ PostgreSQL
 OKX     ┘                                              │  trades → flow_bars_15m
-                                                       │
                                                        ▼
-                                                Bot (2 strategies, both live)
-                                                 │ scorer → geometry → sizing
-                                                 │ LLM reviews OPEN positions (not entries)
-                                                 ▼
-                                             OKX  ─ post-only entry + OCO exit
+                                   Bot (one container per account)
+                                     │ HV signal → stop/target → sizing
+                                     ▼
+                                   OKX  ─ post-only entry + OCO exit
 ```
-
-`api` and `dashboard` have been deleted. They sat behind a `ui` profile and were never
-deployed; the API's only client was the dashboard, and of the six endpoints it served the
-dashboard called one. The Python prediction service that used to sit behind an `ensemble`
-profile is gone for the same reason — nothing in the entry path read its output.
-
-There is no UI. The bot is started, stopped and configured with SQL against `bot_config`,
-and everything it wants to tell you is in that row or in `bot_trades`, `signal_outcomes`
-and `flow_bars_15m`. See **Operating the bot** below.
 
 ## Services
 
-| Service | Runtime | Role | Deployed |
-|---|---|---|---|
-| **Ingestion** | .NET 9 worker | 3 exchange WebSockets → Channels → Kafka | yes |
-| **Processor** | .NET 9 worker | Kafka → `COPY` → `flow_bars_15m` + daily features | yes |
-| **Bot** | .NET 9 worker | Scorer → risk engine → OKX orders (or paper) | yes |
-| **Polymarket** | .NET 9 worker | Esports/entry-only bot: rests 1c bids on match winners. No database, no exit — see `src/CryptoDecision.PolymarketService/README.md` | yes |
-| **Kafka** | KRaft, no ZooKeeper | Trade + kline transport | yes |
-| **PostgreSQL** | 16 | `trades` partitioned daily, 7-day retention | yes |
+| Service | Runtime | Role |
+|---|---|---|
+| **Ingestion** | .NET 9 worker | 3 exchange WebSockets → Channels → Kafka |
+| **Processor** | .NET 9 worker | Kafka → `COPY` → `trades`, `flow_bars_15m`, `klines_1m`; owns the base schema |
+| **Bot** (`bot`, `bot-customer`) | .NET 9 worker | HV → risk engine → OKX orders (or paper). One container per trading account |
+| **Polymarket** | .NET 9 worker | Separate esports bot; see `src/CryptoDecision.PolymarketService/README.md` |
+| **Kafka** | KRaft | Trade + kline transport |
+| **PostgreSQL** | 16 | `trades` partitioned daily, 7-day retention |
+| **cloudflared** | quick tunnel | Public HTTPS for the phone app's client API |
 
-Exchanges: **Binance, Bybit, OKX**. Each has its own WebSocket client and a normalizer
-onto one internal trade shape. Orders go to OKX only, and the price feed is deliberately
-OKX too — a stop derived from a different venue's book is a stop for a market the position
-is not in.
+Orders go to OKX only, and the price feed is OKX too: a stop derived from another venue's
+book is a stop for a market the position is not in.
 
-## The strategies
+## The strategy: HV
 
-Each strategy is an `ITradingStrategy` registered in `Program.cs` under a unique name.
-Scoring for the flow rule lives in `CrossVenueFlowScorer`, a pure function over its inputs.
+One strategy trades: `XVENUE_FLOW`, the news-print rule ("HV"), implemented by
+`CrossVenueFlowStrategy` with scoring in `CrossVenueFlowScorer`. Which registered strategies
+trade is `bot_config.active_strategies`, a database edit rather than a redeploy.
 
-| name | section | rule | live? |
-|---|---|---|---|
-| `XVENUE_FLOW` | `FlowStrategy` | news print — order flow | yes, ~1/day |
+Strategies tried and removed, with their measurements, are in git history and
+`HYPOTHESES.md`: `CANDLE_REVERSAL` (buy a 0.60% dip; −0.10%/trade over 2,438 backtested
+trades) and `VOLUME_BREAKOUT` (trend + up-bar volume spike, 4×ATR stop / 5R target; commit
+`4ae724b`).
 
-`CANDLE_REVERSAL` (buy a 0.60% dip) was removed on 2026-12-02: a 2-year backtest over
-2,438 trades lost −0.10% per trade in every period, and no filter, stop/target geometry or
-threshold made it positive.
+### Entry
 
-Which of them trade is `bot_config.active_strategies`, a database edit rather than a
-redeploy. A name there with no registration logs "Unknown strategy" every cycle and trades
-nothing; a registration missing from there is idle. The two names must differ —
-`StrategyEvaluator` keys its lookup on `Name`, so a collision throws at startup.
+When the spot volume of the three venues over 15 minutes reaches `HV_THRESHOLD_USD`
+(default **$16M**), HV enters **with the side that traded more**, however narrow the lead.
+Price is not read for the signal.
 
-### XVENUE_FLOW — two ways in
+- **Live first.** The rolling 15 minutes is read straight off raw trades every cycle, so
+  the entry does not wait up to 18 minutes for a bucket to close and settle.
+- **Settled fallback.** Otherwise the last closed `flow_bars_15m` bucket is scored once it
+  has settled for `RatioSettleMinutes` (3).
+- **Reversal leg.** An entry on the opposite side to the previous HV trade is the flow
+  turning over; it is recorded as `HIGH_VOLUME_REVERSAL` and gets its own hold limit.
 
-Take the last closed 15-minute bucket and wait `RatioSettleMinutes` (3) for the
-aggregation worker to fold in late trades. Price is not consulted at all. There are two
-entry paths and `bot_trades.entry_path` records which one fired:
-
-    RATIO        notional >= RatioMinVolumeUsd ($2.5M)
-                 AND dominant side >= RatioMinimum x the other (2.5x, = |OFI| 0.429)
-                 SWITCHED OFF as H16 on 2026-09-18 after 12 trades at -4.477R by
-                 raising RatioMinimum to 99.0, and switched back ON as H18 on
-                 2026-09-19 -- by operator override, with H16's own restore
-                 condition measured and NOT met. See H18.
-
-    HIGH_VOLUME  notional >= RatioHighVolumeUsd ($20M)
-                 -> the ratio test is WAIVED, entry takes whichever side traded more,
-                    however narrow the lead
-
-    Both sides now run the SAME thresholds (H23, 2026-09-20): RatioMinimum 2.1 -> 2.5
-                 and RatioMinVolumeUsd $3M -> $2.5M, which is what H22 had set for the
-                 short side alone. The ratio move is INSIDE its own sweep -- 1.8/2.1/2.5
-                 were a measured plateau and 2.5 is its top edge. The volume move is
-                 NOT: $2.5M reaches into the band that measured -0.012R at 2:1, and is
-                 carried on the argument that a 2.5:1 ratio excludes most of that band
-                 anyway. Coverage over 30 days: ratio path 64 -> 27 signals, waiver
-                 unchanged at 51. Fourth change to this rule in one day -- H20, H21,
-                 H22, H23. See those entries for the count and the decision rules.
-
-The waiver exists to catch a news print, where a stampede has size on both sides and never
-produces a 2.1:1 lean — measured, ratio falls as volume rises, and only 1 of the 42 buckets
-over $20M also cleared 2.1:1. It is **H11, shipped against its own first measurement**;
-read that entry before trusting it.
-
-`entry_path` is a column and not a substring of `entry_rationale`, because the code
-branches on it and this repository has already paid once for recovering a branch condition
-from prose.
-
-Refusals carry named codes:
+`bot_trades.entry_path` records which path fired. Refusals carry named codes:
 
 | code | meaning |
 |---|---|
-| `BUCKET_NOT_SETTLED` | bucket closed under `RatioSettleMinutes` ago; the worker is still writing it |
-| `VOLUME_TOO_THIN` | under the notional floor — a 2:1 lean on $2M is what a quiet hour looks like |
-| `SHORT_VOLUME_TOO_THIN` | sell-dominated and under a SHORT-specific notional floor — UNREACHABLE while the two sides are equal (H23) |
-| `SHORT_RATIO_TOO_LOW` | sell-dominated and under a SHORT-specific ratio — UNREACHABLE while the two sides are equal (H23) |
-| `RATIO_TOO_LOW` | neither side dominates by enough, and the bucket is under the waiver |
-| `BUCKET_PERFECTLY_BALANCED` | waiver volume reached with buy exactly equal to sell — no side to take |
-| `ONE_SIDED_BUCKET` | no volume on one side at all; a data fault, not a market state |
-| `NO_CLOSED_BUCKET` | nothing to score yet |
-| `FLOW_BARS_STALE` | newest bucket older than `MaxBarAge` — ingestion has stopped |
+| `BELOW_NEWS_PRINT` | under the threshold |
+| `BUCKET_NOT_SETTLED` | the bucket closed less than `RatioSettleMinutes` ago |
+| `BUCKET_PERFECTLY_BALANCED` | threshold reached with buy exactly equal to sell |
+| `ONE_SIDED_BUCKET` | no volume on one side at all; a data fault |
+| `NO_CLOSED_BUCKET` / `NO_FLOW_BARS` | nothing to score yet |
+| `FLOW_BARS_STALE` | newest bucket older than `MaxBarAge`; ingestion has stopped |
 
-### The early exit, and the model that used to make the call
+`strategy_verdicts` holds the current verdict, written every cycle.
 
-**There is no early exit in the running configuration.** `UseFlowOfiExit` is false on both
-strategy sections (H44, 2026-10-16), so a position is closed by the stop, the target, or
-the 3-hour max hold, and by nothing else.
+### Limits between a signal and an order
 
-Between 2026-09-20 and 2026-10-25 this section described a language model deciding it.
-`AiExitReviewer` was handed a position and asked CUT or HOLD, and a CUT closed it as
-`LLM_EXIT`. It was measured and it lost: **30 closes for −$3.74**, the worst line in the
-book. H44 switched it off; the code was removed on 2026-10-25 along with the Ollama
-container, which by then had served 13,220 requests to its own healthcheck and zero to
-`/api/generate`.
+    max_open_trades_per_strategy   2
+    max_open_per_side              1   never two positions the same way
+    max_open_high_volume           1   one news-print position at a time
+    cooldown_seconds           86400   one entry a day; seeded from the last trade at startup
+    max_entries_per_day           20
+    same-side loss block      60 min   after a losing trade on that side
+    target lock                        after a target exit, the same side waits for the flow to turn
 
-The entry gate before it scored no better. Of 320 signals it refused 138, and the refusals
-averaged **+0.065R** against **−0.051R** for the ones it admitted — it was rejecting the
-better half. H30 deleted it on 2026-09-29.
-
-What that leaves, and what turning the switch back on now means
----------------------------------------------------------------
-The 10/15-bucket `OFI_REVERSAL` rule still exists. It sums buy and sell notional over the
-last `FlowOfiBars` closed buckets and closes when the imbalance points against the trade.
-It used to sit UNDER the reviewer — reachable only when a review was due and the model
-could not answer — so setting `UseFlowOfiExit` true now means something different from
-what it meant before: the rule runs every cycle, on its own, which is what it did when it
-measured +4.647R over 30 exits.
-
-Its record is worth reading both ways before switching it on. On the book as it stood at
-H24 it was the only exit with positive R; on the larger book it is also the exit that
-leaves the most behind — 31 exits, +5.395R realised against +9.318R had those positions
-been carried to stop or target.
-
-If a model is ever wanted here again, the shape to use is a shadow verdict written to
-`signal_outcomes` and scored later without acting on it. That is how the entry gate was
-caught, and it is the only reason that failure is a measured number rather than an opinion.
-
-### Position limits
-
-Four nested caps sit between an actionable verdict and an order. All are checked **before
-the gate**, because a gate call costs 24-42 seconds -- measured at 24.0s with no retrieved
-examples in the brief and 34.4s with five -- and there is no point spending it on an entry
-that cannot be placed.
-
-    max_open_total                 5   across every strategy -- INERT, see below
-    max_open_trades_per_strategy   2   within one strategy
-    max_open_per_side              1   within one strategy, one direction
-                                       -> "two at once, never two the same way"
-    max_open_high_volume           1   positions opened through the HIGH_VOLUME waiver
-
-Any of them set to 0 is disabled. The first exists because the other three are scoped by
-strategy name: two strategies at 2 each is 4 and a third makes it 6, with nothing but a
-startup log line noticing.
-
-**`max_open_total` at 5 can never bind** -- two strategies at 2 each is 4 -- and the bot
-says so at every start with `ACCOUNT_LIMIT_INERT`. Lower it below 4 or accept that the
-per-strategy caps are the only ones in force.
-
-**Slots are first come, first served and are not reserved per strategy.** A rule that
-signals several times a day will hold them against one that signals twice. From outside, a
-strategy blocked by a cap is indistinguishable from a strategy with nothing to trade —
-`scripts/flow.sh` section 5 and `scripts/rules.sql` section 4 both exist to tell them
-apart.
-
-### Why the sign is what it is
-
-CandleReversal entered **against** the tape by construction: buying a fall means buying
-while sellers are lifting, and 138 of its 155 signals had the last closed bucket leaning
-the other way. FlowRatio enters with it.
-
-That is not a contradiction of the finding that aggregate OFI carries no direction — that
-figure, -0.015 against the next hour's signed return over 1,496 buckets, is an average over
-the whole distribution. This rule reads only its extreme tail: a 2.1x imbalance occurs in
-about 5% of buckets, 3% with the volume floor. An average of zero constrains a tail very
-little, and nobody had measured the tail on its own.
+All but the last two are `bot_config` columns, applied live without a restart.
 
 ### Exits
 
-    SL   2.00%   floor, from MinStopPct — the noise floor, not the fee floor
-    TP   4.00%   = 2 x stop (TargetRiskMultiple)   *** has NEVER fired, see below ***
-    cap  12 hours
-    OR   the aggregate imbalance over the last N closed buckets turns against the
-         position, having favoured it earlier in the hold -> OFI_REVERSAL
-         N = 15 for XVENUE_FLOW (H15)
+    SL    2.00%   MinStopPct; the noise floor (1.5 x ATR never exceeds it on SOL)
+    TP    4.00%   stop x TargetRiskMultiple (TARGET_RISK_MULTIPLE in .env, 2.0)
+    hold  60 min  high_volume_max_hold_minutes (reversal legs: 180)
 
-**The OFI reversal is the only exit that earns.** Over the 40 trades since the 2.00% stop
-floor shipped: OFI_REVERSAL 30 exits at **+4.647R**, SL 6 exits at **−6.615R**, TIMEOUT 3 at
-−0.424R, TP **zero**. Every barrier is scaled by `1 + 10 × excursion` capped at 2 while
-`use_dynamic_tp_sl` is on, so the target *retreats* as price advances and the stored 4.00%
-is only reachable at 6.67% — which is why TP has never fired. `dynamic_stop_price` and
-`dynamic_target_price` make the live barrier one `SELECT` away; they are write-only, because
-feeding them back into their own input compounds the barrier past +116% in five minutes.
+The stop and target rest on OKX as an OCO from the moment of entry, so they fire while the
+bot is down. The bot also checks them each cycle and closes on the hold limit. There is no
+other exit. With a 60-minute hold a 4% target is touched on roughly 10% of trades; most
+close on the timer.
 
-Neither the OFI exit nor the dynamic barriers are open questions — both are the operator's
-findings from live data, and the "shipped against the evidence" phrasing that used to sit in
-the source came from measurements taken without the OFI exit in the loop.
+Two floors sit under the stop: the **fee** floor (`roundTripFeeRate × MinStopAsFeeMultiple`,
+0.40%) and the **noise** floor (`MinStopPct`, 2.00%).
 
-A **range-boundary geometry** stood beside the ATR one until 2026-09-19 and was deleted with
-the other dormant features. It measured *better* — mean R +0.107 against +0.015 over 1,486
-decision points — and was still off, because entering with the dominant side puts price at
-the edge of its own range and leaves a boundary target sitting on the entry. The tables are
-in `HYPOTHESES.md` under "Removed features"; reach for them if a rule is ever added that
-enters *into* a range.
+## Sizing and risk
 
-Two floors sit under the stop and they are separate claims. The **fee** floor
-(`roundTripFeeRate x MinStopAsFeeMultiple`, 0.40%) says a stop must clear the cost of the
-round trip. The **noise** floor (`MinStopPct`, 2.00%) says it must clear SOL's ordinary
-movement — median 15-minute true range is 1.07%, so the 0.40% that bound every trade for
-weeks was not a barrier that fired when the trade was wrong, it fired when nothing had
-happened. Collapsing the two into one multiple named for fees is what hid that for so long.
+Each order is the account's **amount per trade** (`bot_config.fixed_notional_usd`, set from
+the phone app; $90 on account 1) at `Okx__Leverage` (3x isolated), capped by
+`Okx__MaxOrderNotionalUsd`. With no fixed amount the bot sizes by risk:
+`capital × risk_pct / stop_pct`.
 
-The exit rule is stateless: every cycle re-reads the buckets since entry and re-asks the
-question, and it requires the imbalance to have favoured the trade at some point after
-entry before a turn counts. Without that guard it reads a window that mostly predates the
-trade — the defect that closed two live positions thirty seconds after opening them on
-2026-09-09.
+`RiskEngine.Validate` judges the geometry the strategy will actually place and refuses to
+start on a configuration that cannot profit after fees, logging why and re-checking every
+30 s. Circuit breakers stop trading on the daily loss limit, a consecutive-loss streak or
+realised drawdown. A breach writes `enabled = false` **to the database**, so a restart
+cannot clear it; re-arming is a deliberate `UPDATE`.
 
-**`strategy_verdicts`** holds the current verdict for each active strategy, written every
-cycle — the abstention log is throttled and once left the state 33 minutes stale during a
-2.7% move. It replaced `bot_config.last_verdict_*` in `sql/034`, because one row could not
-hold two strategies' verdicts and whichever ran last silently overwrote the other. Those six
-columns still exist and are read by nothing.
+## Accounts and the client API
 
-## The LLM gate (deleted)
+One bot container per account: `bot` trades account 1 (the operator), `bot-customer`
+account 2. Each reads its own `bot_config` row (`id` = account) and signs with the OKX key
+linked through the phone app (`client_link`, AES-GCM encrypted). The client API listens on
+8090 in `bot` only and is reached through the cloudflared quick tunnel, whose URL changes
+whenever cloudflared restarts.
 
-There is no gate. H30 deleted it on 2026-09-29 and the model it ran on was removed on
-2026-10-25. This heading survives because the question "where does the model decide
-things?" keeps getting asked, and the answer is worth stating once: **nowhere, and the
-measurement is why.**
+## Deploying
 
-The gate was handed one finished proposal and could only refuse it — never direction, size,
-stop or target. It still scored badly. Across 320 signals recorded in `signal_outcomes` it
-refused 138, and those refusals averaged **+0.065R** while the ones it admitted averaged
-**−0.051R**. It was not noise around zero; it was sorting the wrong way.
+A push to `main` runs `.github/workflows/deploy.yml`: it builds the images to GHCR, joins
+the tailnet, rsyncs the compose files, `sql/` and `scripts/` to the LAN box, and runs
+`docker compose` there. The box's `.env` is hand-managed and never written by CI; every
+setting that should survive a deploy belongs there.
 
-Its first version was worse in a more instructive way: it approved 45 of 45 and refused
-nothing, and that was not the model's fault. All four grounds the prompt allowed it to
-refuse on were arithmetically unreachable on this account, and the model said so on every
-call — *"is not subject to any grounds for skipping"*. A bigger model would have changed
-nothing. H17 replaced those grounds with four the account could actually meet, and the
-numbers above are what that version scored.
-
-The full tables are in HYPOTHESES.md under H17 and H30. The part worth carrying forward is
-the method rather than the verdict: `signal_outcomes` records signals that were REFUSED as
-well as taken, and scores both afterwards. Without that column this failure would have been
-invisible, because a gate that refuses well and a gate that refuses badly look identical
-from the trade ledger alone.
-
-## Risk engine
-
-`RiskEngine.Expectancy()` derives what a TP/SL pair actually requires, net of the
-configured round-trip fee (`FlowStrategy:RoundTripFeeRate`, 10 bps — OKX taker is 5 bps a
-side):
-
-```
-TP 2.0% / SL 1.5%  →  1.06:1 after fees, breakeven win rate 48.6%
-TP 0.3% / SL 5.0%  →  0.02:1 after fees, breakeven win rate 98.1%
-```
-
-The bot refuses to start on the second. That is not decoration: it was the shipped
-default, and it needed one loss to undo 52 wins.
-
-It used to validate the `bot_config` TP/SL pair, which neither strategy uses — certifying
-a 2.00%/1.50% setup while every position ran a 2.00% stop against a 4.00% target. Each
-strategy now states the geometry it will actually place (`ITradingStrategy.DescribeRisk`)
-and is judged on that, so the startup line is about the configuration that runs:
-
-```
-XVENUE_FLOW: target 6.67% / stop 2.00% → 3.13:1, breakeven win rate 24.2%
-```
-
-**6.67%, not the 4.00% stored on the row.** `use_dynamic_tp_sl` scales both barriers by
-`1 + 10 × excursion` (capped at 2), so the target *retreats* as price advances and the two
-only meet where `x = t / (1 − 10t)`. That is why **no trade has ever exited on TP**;
-`dynamic_stop_price` / `dynamic_target_price` exist so the live barrier is one `SELECT`
-away. They are write-only — feeding them back into their own input compounds the barrier
-past +116% in five minutes.
-
-Sizing is fixed-fractional: `notional = capital × risk_pct / stop_pct`, then capped by
-`Okx__MaxOrderNotionalUsd`. At the current settings the two agree exactly, so the ceiling
-never binds:
-
-```
-capital $100 × risk 0.60% / stop 2.00%  =  $30.00 notional
-                                        =  $10 margin at 3x
-                                        =  $0.60 at risk per trade
-```
-
-After the 0.01 lot grid that is 0.26 contracts ≈ $29.05. **If the ceiling ever does bind,
-`risk_pct_per_trade` stops meaning anything** and every order is exactly the ceiling; the
-log says so with both figures.
-
-Circuit breakers stop trading on the daily loss limit, a consecutive-loss streak, or
-realised drawdown. A breach writes `enabled = false` **to the database** — a breaker that a
-container restart clears is not a breaker. Re-arming is manual and deliberate:
-
-```sql
-UPDATE bot_config SET enabled = true WHERE id = 1;
-```
-
-The consecutive-loss streak is scoped to one strategy and a window derived from the entry
-cap. Unscoped, it walked from a new strategy's first losing trade into four losses from a
-strategy retired three days earlier and disabled the bot for fifteen hours.
-
-## Running it
-
-```bash
-docker compose up -d
-```
-
-Startup order is fixed and not incidental: `postgres → db-check → processor → db-migrate
-→ bot`. `DatabaseInitializer` (in Processor) owns the base tables; `sql/*.sql` are
-increments on top of them, so running SQL first fails at `006`.
+Startup order: `postgres → db-check → processor → db-migrate → bot`. `DatabaseInitializer`
+(in Processor) owns the base tables; `sql/*.sql` are increments on top of them.
 
 ## Migrations
 
-`sql/migrate.sh` and the `db-migrate` compose service apply `sql/*.sql` in filename order,
-**once each**, recorded in `schema_migrations` with SHA-256 checksums. This replaced
-`docker-entrypoint-initdb.d`, which only ran on an empty volume and silently stopped at
-`011`. `MIGRATE_BASELINE=1` records without executing; `CHECK_ONLY=1` stops after the
-credential check.
-
-`db-check` runs first and exists to say one thing out loud before anything else starts:
-`POSTGRES_PASSWORD` only applies to an empty volume, so changing the secret against an
-existing one leaves the database on the old password while `pg_isready` still reports
-healthy — and the failure otherwise surfaces three services later as "processor is
-unhealthy".
+`sql/migrate.sh` (the `db-migrate` service) applies `sql/*.sql` in filename order, **once
+each**, recorded in `schema_migrations` with SHA-256 checksums. Never edit an applied file:
+the checksum mismatch fails the deploy. `MIGRATE_BASELINE=1` records without executing;
+`CHECK_ONLY=1` stops after the credential check.
 
 ## Database
 
 | Table | Contents |
 |---|---|
-| `trades` | RANGE-partitioned by `trade_time`, one partition per day, 7-day retention |
-| `flow_bars_15m` | Per-venue 15-minute taker buckets — the strategy's only input |
-| `klines_1m` | 1-minute OHLCV; feeds the ATR reading the stop is scaled from |
-| `bot_config` | Singleton row: commands, heartbeat, and the current verdict |
-| `bot_trades` | Trade history with realised P&L, per-trade stop/target/ATR/gate verdict |
-| `bot_trades_archive` | Trades from retired strategies, kept out of the active series |
-| `daily_feature_table` | return_24h, volatility, volume_change, whale_count, vwap |
-
-`is_whale` is a generated column, `quote_qty > 100000`. On SOL that fires rarely — 116 of
-2.41 M trades in a recent 24 hours, largest single trade $488,913 — so treat it as an
-outlier marker, not a routine signal. The same threshold was calibrated for BTC and
-contributed nothing to the retired MOMENTUM score while appearing to carry 15% of it.
-
-`v_flow_signal_readiness` answers "can the strategy score yet", and `scripts/health.sh`
-reads it. It is the only diagnostic view left: `v_flow_bar_coverage`, `v_whale_summary` and
-`v_partition_sizes` were dropped in sql/038 along with `prediction_table`, `price_alerts`,
-`alert_notifications`, `app_users` and `gate_tuning_log` — every one of them empty, unread
-by code and unread by the scripts. `v_flow_bar_coverage` measured from the first bucket
-ever written and was dragged down by historical gaps, which is why readiness replaced it.
+| `trades` | Raw taker trades, RANGE-partitioned by day, 7-day retention |
+| `flow_bars_15m` | Per-venue 15-minute taker buckets: the strategy's input |
+| `klines_1m` | 1-minute OHLCV; feeds the ATR reading |
+| `bot_config` | One row per account: commands, limits, heartbeat, last refusal |
+| `bot_trades` | Every trade with stop/target, entry path, rationale and realised P&L |
+| `strategy_verdicts` | The current verdict per strategy |
+| `signal_outcomes` | Every actionable signal, taken or refused, and what the market did next |
+| `client_link` | Linked OKX keys per account, encrypted |
 
 ## Arming
 
-Real money needs **three** switches open, and they are separate on purpose:
+Real money needs **three** switches open:
 
 | switch | where | meaning |
 |---|---|---|
@@ -386,240 +157,49 @@ Real money needs **three** switches open, and they are separate on purpose:
 | `Okx__EnableLiveTrading` | env | the arm switch |
 | `Okx__DemoTrading` | env | `true` = OKX's simulated endpoint, not real funds |
 
-Flipping `paper_mode` alone does **not** reach real funds if `DemoTrading` is still true.
-`scripts/health.sh` prints all three together, because knowing two of them is how you
-conclude you are safe when you are not.
-
-The OKX API key is **IP-bound**. Code `50110` means the caller's address is not on its
-allowlist; the bot runs and paper-trades fine, so this only bites the moment `paper_mode`
-goes false. A default EC2 public IP changes on stop/start — allocate an Elastic IP first.
-
-## Operations
-
-```bash
-bash scripts/health.sh
-```
-
-Nine sections, exits non-zero on FAIL. Service expectations are derived from
-`docker compose config --services`, never hardcoded — a hardcoded exclusion list reported
-"0 unhealthy" three times while `db-check` was failing.
-
-`scripts/rules.sql` prices each entry rule on its own rows — by `strategy` and by
-`entry_path` — and checks the position book against all four caps. Run it before believing
-any figure about "the strategy", because more than one rule is producing the trades.
-
-## Measuring a rule
-
-There is no backtester in this repository. `CryptoDecision.Backtest` was deleted on
-2026-09-11; recover it from git history if it is ever wanted back.
-
-It was removed because it had stopped being the thing it claimed to be. Two defects found
-on the day it went: `CrossVenueFlowScorer.Score()` had no `FlowRatio` branch and sent
-every mode except `OfiMagnitude` to the z-score rule, so the tool measured a retired rule
-while reporting the deployed one; and it never passed a `minStopPct`, so it simulated a
-~1.6% stop against a deployed 2.00% floor. Both were invisible — nothing errored, and
-every number it printed looked plausible. That is the third time a validation tool in this
-repository has certified a configuration nobody was running.
-
-Rules are now measured directly against `flow_bars_15m` and `klines_1m`: take the buckets
-a rule would have fired on, walk the 1-minute candles forward from the entry instant, and
-report the result. The three rules that mattered in the old engine still apply and have to
-be applied by hand each time:
-
-- **No lookahead.** Only buckets that had closed at the decision instant.
-- **Entry at the price the bot could actually have got** — the bucket close plus the
-  settle wait, not the price that produced the signal.
-- **The stop is taken first** when one minute's range spans both barriers. 1-minute OHLC
-  does not say which came first, and assuming the favourable one is how a losing policy
-  reports a win rate.
-
-- **Model the whole deployed exit set.** Stop, target, the dynamic widening *and* the OFI
-  reversal. The OFI exit closes 30 of the last 40 trades, so a replay without it measures a
-  strategy that does not exist — and that omission is what produced the "shipped against
-  the evidence" label that sat wrongly on two features for weeks.
-- **Validate the replay against reality before believing its output.** Run it at its
-  no-change setting and compare against the real trades. The one written on 2026-09-19
-  reproduced 93% of exit reasons at mean |ΔR| 0.237 and came out slightly *pessimistic*
-  (−0.079R against an actual +0.149R). The deleted backtester never once did this.
-
-Judge a result on three checks before believing it, all in `HYPOTHESES.md`: it holds
-across a plateau of neighbouring parameter values, it holds in both halves of the sample,
-and it survives discarding the single best trade. Almost nothing measured here has passed
-all three.
-
-**And check where the outliers sit.** The session finding in H19 looked like it did two
-things until the two largest trades were located — both inside the favourable window. Half
-the finding evaporated and half did not, and which half was which is the entire result.
-
-## Status, honestly
-
-The machinery is proven; the signal's edge is not. Those are different claims, and the gap
-between them has not narrowed.
-
-**Verified with real money**, before the account went back to paper: post-only maker
-entries fill, and filled 9.2 bps better than the signal price. Exchange-side OCO arms and
-fires. Per-trade geometry, gate verdict and effective risk persist on the row. Three venues
-have ingested without a gap in `flow_bars_15m`.
-
-**Not established: whether any entry rule here covers its execution cost.** As of
-2026-09-19, **45 closed trades at +0.003R mean, +0.149R total, and the account is net
-negative at −$0.05.** Two trades carry +5.117R of that, so the other 43 come to −4.97R.
-
-The exit breakdown is the thing to read before touching anything:
-
-    OFI_REVERSAL   30  +4.647 R      the only exit producing positive R
-    FLOW_REVERSAL   2  +0.101 R
-    TIMEOUT         3  -0.424 R
-    SL              6  -6.615 R      all of the damage
-    TP              0       —        has never fired
-
-Four levers have now been measured on the deployed exit set. Three are not where the problem
-is. Stop width: 2.00% is the best of six, 1.0% the worst — narrowing it takes stop-outs
-from 12 to 29 and OFI exits from 51 to 30, destroying the exit that earns. Entry timing:
-no pullback depth improves anything, because waiting shrinks losers and winners by the same
-factor and skips winners 11:1. Dynamic barriers: indistinguishable on XVENUE_FLOW,
-mildly better on the (since removed) dip rule.
-
-The fourth is the only one that separated anything. **Entries between 12:00 and 20:00 UTC
-total −10.745R over 32 trades; everything outside that window totals +9.923R over 36.** The
-refusing half survives the outlier check unchanged while the accepting half halves, so it
-ships as evidence behind the gate veto rather than as a reason to trade more. H19.
-
-### The one thing that must be read before any live-money discussion
-
-The predecessor rule, CandleReversal, was measured across the two trending stretches in a
-19-day sample:
-
-    regime                       side    n   win %   total R
-    UPTREND   +13.1% / 2 days   SHORT   19    0.0%   -19.00
-                                LONG    13   38.5%    +7.08
-    DOWNTREND -11.1% / 5 days   LONG    44    9.1%   -27.76
-                                SHORT    7    0.0%    -6.00
-    SIDEWAYS  (everything else)                       +6.44
-
-Zero wins in 26 trades on the fading side of both trends. Chop earned +6.44R; trends lost
-45.68R. FlowRatio enters on the opposite sign, which should help, but it has 28 closed trades at
--0.123R and has still not been observed in a sustained trend.
-
-Six detector families were then tried to tell trend from chop and five failed, for a reason
-that is arithmetic rather than bad luck: a 13% move over two days is 0.068% of drift per
-15-minute bucket against a typical 0.639% true range, a signal-to-noise ratio of 1:10. The
-regime lives at a multi-day scale and the bot lives at a 15-minute one. (RSI(14) on 4h bars
-did pass all three robustness checks as a long-side filter and was declined for reasons
-recorded in `HYPOTHESES.md`.)
-
-### How to read any number in this repository
-
-Roughly **eighty configurations** were measured against a single 19-day window over two
-days. At that density something will always look good. Nothing here is treated as a finding
-unless it holds across a **plateau** of adjacent settings, in **both halves** of the sample,
-and **after discarding its single best trade** — the last because two separate "findings"
-turned out to be one flash crash each.
-
-Three things have ever cleared all three: the 2.00% stop floor, the declined RSI filter,
-and — negatively — the finding that entry timing is not a lever, which failed at every
-pullback depth tried.
-
-`HYPOTHESES.md` records every parameter changed without proof, with its decision rule fixed
-in advance. Read the decision rule before reading the result.
-
-One correction worth carrying: H10, the OFI reversal exit, was long described as "shipped
-against its own evidence". That label came from a measurement taken **without the OFI exit
-in the loop**, which is the exact error `measure-the-deployed-exit` warns about. On the
-configuration that actually runs it is the only exit producing positive R. The same applies
-to `use_dynamic_tp_sl`. Neither is an open question.
+The OKX key is **IP-bound**: code `50110` means the caller's public address is not on its
+allowlist.
 
 ## Operating the bot
 
-There is no API and no UI. `bot_config` is the control surface — one row, id 1.
+`bot_config` is the control surface.
 
 ```sql
--- start / stop
+-- start / stop account 1
 UPDATE bot_config SET enabled = true  WHERE id = 1;
 UPDATE bot_config SET enabled = false WHERE id = 1;
 
--- is it alive, and what did it last decide?
-SELECT enabled, paper_mode, symbol, last_heartbeat, last_eval_at,
-       open_trade_count, total_trades, total_pnl_usd,
-       last_verdict_code, last_verdict_detail, last_verdict_at,
-       last_refusal_reason, last_refusal_at, refusal_count,
-       last_sizing_note
+-- is it alive, and why did it last refuse?
+SELECT enabled, paper_mode, active_strategies, last_heartbeat, open_trade_count,
+       total_trades, total_pnl_usd, last_refusal_reason, last_refusal_at, last_sizing_note
 FROM bot_config WHERE id = 1;
+
+-- what is HV seeing right now?
+SELECT code, detail, updated_at FROM strategy_verdicts;
 ```
 
-The worker picks up `enabled` within one poll (`eval_interval_seconds`, default 30) and
-refuses to start on a configuration `RiskEngine.Validate` calls impossible — it logs why
-and re-checks every 30 s, so fixing the row is enough.
+The worker picks up changes within one poll (`eval_interval_seconds`, default 30).
 
-A tripped circuit breaker writes `enabled = false` itself and does **not** re-arm on its
-own. That is deliberate: re-arming is the `UPDATE` above, run by a person who has looked
-at the trades first.
+Scripts:
 
-Everything else worth reading is in `bot_trades` (what was traded and why),
-`signal_outcomes` (every signal including the refused ones, and what the market did next),
-and `flow_bars_15m` (the evidence the scorer runs on).
-
-`scripts/flow.sh` is the one to reach for: it shows every closed bucket with its volume,
-buy/sell split, imbalance and OFI, and scores each against the deployed thresholds — read
-from the running container, not from this checkout, because `src/` is not deployed. It
-replaced `z.sh` on 2026-09-11. `z.sh` reconstructed the ZScore statistic, which no rule
-has read since the entry moved to FlowRatio, and it was flagging entry conditions on
-buckets the bot was correctly ignoring. A monitor that reports signals the strategy does
-not act on makes an idle bot look broken and would make a broken one look busy.
-
-`scripts/rules.sql` is the one to run before believing any result. Several hypotheses are
-open on a single trade stream at once, and it splits them: by `strategy` and by
-`entry_path`, with the repository's three checks — both sample halves, and after
-discarding the single best trade — evaluated per rule, and the position book against every
-cap. It replaced `flow-vs-passive.sql` on 2026-09-12, which banded forward returns by |z|
-and labelled the band `>= 1.5` as "bot ENTERS": `EnterZ` has been 1.0 since 2026-08-27 and
-no deployed rule has read z since the entry moved to FlowRatio, so both halves of that
-label were wrong.
-
-One hypothesis it cannot split is dynamic TP/SL, which changes the barriers on every trade
-and leaves no column behind. Its counterfactual has to be simulated offline — the feature
-is stateless and recomputed from stored levels, so replaying the same signals with it on
-and off is exact.
-
-`scripts/gate-report.sql` prices what the gate's refusals were worth. It still runs, but
-its premise is currently empty: the gate has refused nothing, so there is nothing to
-price.
-
-Both SQL files read the newer `bot_config` caps through `row_to_json` rather than by
-column name, so they still print against a database that has not had `sql/032` and
-`sql/033` applied. Naming a missing column aborts the statement; a missing JSON key is
-NULL and prints as "not migrated" — which is the more useful answer during exactly the
-half-finished deploy where you would want to run them.
+- `scripts/health.sh` — service health, the three arming switches, verdicts; non-zero on FAIL.
+- `scripts/flow.sh` — every closed bucket with its volume, split and imbalance, scored
+  against the deployed threshold.
+- `scripts/rules.sql` — results by `strategy` and `entry_path`, both sample halves and
+  without the best trade, plus the position book against every cap.
 
 ## Known constraints
 
 **Postgres is the control surface and has no application-level auth.** Anything that can
-reach `5432` can start the bot. On the EC2 host `5432` is published in compose but not
-reachable from outside — use an SSH tunnel rather than opening it.
+reach `5432` can start the bot. Keep it off the network; use an SSH tunnel.
 
-**OKX aggregates same-side positions** on one instrument, so two bot trades of 0.08 show in
-the OKX app as one 0.16 position at the weighted average entry. Both views are correct and
-per-trade reduce-only OCOs sum correctly, but the OKX app cannot show you the split —
-`bot_trades` is where the individual positions live.
+**OKX aggregates same-side positions** on one instrument, so two bot trades show in the OKX
+app as one position at the weighted average entry. `bot_trades` holds the individual
+positions; per-trade reduce-only OCOs sum correctly.
 
-**`sql/023` does not describe the running configuration.** It is the only record of
-`bot_config` in the repo and it seeds `{XVENUE_FLOW}` alone, `use_dynamic_tp_sl FALSE`,
-`allow_entry_without_gate FALSE`, `max_entries_per_day 4`, capital 60 and risk 0.01.
-Production runs both strategies, dynamic barriers ON, the gate fallback ON, 20 entries a
-day, capital 100 and risk 0.006. **A fresh database comes up as a different bot, silently,
-and no migration records the live values.** Read `bot_config` before believing any
-configuration statement — including the ones in this file.
+**Closing a position by hand in the OKX app cancels its OCO.** The bot then records the trade
+as `RECONCILE_EXTERNAL` with the exchange's P&L. It does not stop the next entry.
 
-**`sql/*.sql` cannot build a database from empty.** 006 runs `ALTER TABLE bot_trades` and
-008 is what creates `bot_trades`, so applying the set in filename order stops at 006. This
-is exactly what `migrate.sh` exists to prevent -- its own header says a new instance would
-otherwise "boot with a schema missing flow_bars_15m" -- and it does not currently deliver
-it. Not fixed by renumbering, because the checksum ledger forbids editing applied files;
-it needs a new migration that creates the table if absent, or a documented bootstrap step.
-Found 2026-09-19 while testing sql/036 against a throwaway postgres:16.
-
-**Sixteen orphaned `bot_config` columns were dropped in `sql/036`**, after the two scripts
-that still read `last_verdict_*` as a fallback were changed to read `strategy_verdicts`
-directly. Left in place, that fallback would have done more than stop working: health.sh
-would error on the missing columns, get an empty result, and skip the branch that prints
-the LIVE per-strategy verdicts.
+**`sql/*.sql` cannot build a database from empty** in filename order (006 alters a table
+008 creates); `DatabaseInitializer` creating the base tables first is what makes a fresh
+start work.

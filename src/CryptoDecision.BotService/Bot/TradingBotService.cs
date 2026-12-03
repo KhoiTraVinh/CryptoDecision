@@ -192,6 +192,24 @@ public sealed class TradingBotService(
             throw;
         }
 
+        // Seeded from closed trades too: the box restarts daily, and seeding from open
+        // positions alone would let every restart skip a cooldown measured in hours.
+        try
+        {
+            var lastEntries = await repo.GetLastEntryTimesAsync(ct);
+            state.SeedLastEntries(lastEntries);
+
+            foreach (var (strategy, at) in lastEntries)
+                log.LogInformation("[TradingBot] {Strategy} last entered at {At:O}; cooldown runs from there.",
+                    strategy, at);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex,
+                "[TradingBot] Could not read last entry times; the entry cooldown starts empty " +
+                "after this restart.");
+        }
+
         if (open.Count == 0)
         {
             log.LogInformation("[TradingBot] No open positions to recover.");
@@ -358,8 +376,8 @@ public sealed class TradingBotService(
         // ── Circuit breakers ──────────────────────────────────────────────────
         // Judged on this symbol and execution mode only: paper profits must not offset
         // real losses, and a paper losing streak must not halt a live bot.
-        var mode         = opts.PaperMode ? "PAPER" : "LIVE";
-        var todayPnl     = await repo.GetTodayPnlAsync(opts.Symbol, mode, ct);
+        var mode     = opts.PaperMode ? "PAPER" : "LIVE";
+        var todayPnl = await repo.GetTodayPnlAsync(opts.Symbol, mode, ct);
 
         var accountTrades = (await repo.GetRecentTradesAsync(500, ct))
             .Where(t => string.Equals(t.Symbol, opts.Symbol, StringComparison.OrdinalIgnoreCase))
@@ -369,10 +387,6 @@ public sealed class TradingBotService(
         var closedTrades = accountTrades
             .Where(t => t.Status is "CLOSED" or "STOPPED")
             .ToList();
-
-        // By UTC day, matching the daily loss limit.
-        var entriesToday = accountTrades
-            .Count(t => t.OpenedAt.Date == DateTime.UtcNow.Date);
 
         var breach = RiskEngine.CheckCircuitBreakers(
             closedTrades, opts, todayPnl, opts.MaxConsecutiveLosses);
@@ -424,17 +438,15 @@ public sealed class TradingBotService(
         var currentPrice = await strategy.GetCurrentPriceAsync(opts, ct);
 
         // No price skips the whole cycle, including exit management, so say so and record
-        // it against every strategy. The exchange-side OCO still protects open positions.
-        if (currentPrice is null)
+        // it. The exchange-side OCO still protects open positions.
+        if (currentPrice is not { } price)
         {
-            var openCount = openTrades.Count;
-
             log.LogError(
                 "[TradingBot] No price for {Symbol} from {Exchange}, so this cycle is skipped " +
                 "entirely: no entry evaluation, and no exit management for {Open} open position(s). " +
                 "Exchange-side OCO still protects them. See the [Price] warning above for the venue " +
                 "error.",
-                opts.Symbol, opts.Exchange, openCount);
+                opts.Symbol, opts.Exchange, openTrades.Count);
 
             foreach (var strat in opts.ActiveStrategies)
                 await SafeRecordAsync(
@@ -442,105 +454,24 @@ public sealed class TradingBotService(
                         strat, opts.Symbol,
                         "NO_PRICE",
                         $"No price available for {opts.Symbol} from {opts.Exchange}. The cycle " +
-                        $"was skipped, so nothing was evaluated and {openCount} open position(s) " +
-                        "went unmanaged this pass; the exchange OCO is what is protecting them.",
+                        $"was skipped, so nothing was evaluated and {openTrades.Count} open " +
+                        "position(s) went unmanaged this pass; the exchange OCO is protecting them.",
                         0.0, 0, 0, ct),
                     "no-price verdict");
 
             return;
         }
 
-        // Peak price feeds the dynamic widening and the ratchet.
-        foreach (var trade in openTrades)
-        {
-            var newPeak = trade.Side == "SHORT"
-                ? Math.Min(currentPrice.Value, trade.PeakPrice ?? trade.EntryPrice)
-                : Math.Max(currentPrice.Value, trade.PeakPrice ?? trade.EntryPrice);
-
-            if (trade.PeakPrice != newPeak)
-            {
-                trade.PeakPrice = newPeak;
-                await repo.UpdatePeakPriceAsync(trade.Id, newPeak, ct);
-            }
-        }
-
         // ── Exits ─────────────────────────────────────────────────────────────
-        // While a news-print (high-volume) position is open, positions of every OTHER
-        // strategy are closed as HV_REGIME and those strategies open nothing until it
-        // closes. Keyed on the strategy holding the position, never on a strategy name.
-        // Disable live with bot_config.suspend_on_high_volume = false.
-        var hvHolder = opts.SuspendOnHighVolume
-            ? openTrades.FirstOrDefault(t => EntryPaths.IsWaiver(t.EntryPath))
-            : null;
-
         foreach (var trade in openTrades)
-        {
-            var suspended = hvHolder is not null
-                && !string.Equals(trade.Strategy, hvHolder.Strategy, StringComparison.OrdinalIgnoreCase)
-                && !strategy.TradesHighVolume(trade.Strategy);
-
-            ExitDecision decision;
-
-            if (suspended)
-            {
-                decision = new ExitDecision(true, "HV_REGIME", currentPrice.Value);
-
-                log.LogInformation(
-                    "[TradingBot] Trade {Id} ({Strat} {Side}) is closed as HV_REGIME: trade {HvId} " +
-                    "is open on {HvStrat} through the high-volume waiver, and a >=$20M bucket is a " +
-                    "4.2x-volatility state this rule is not built for. It opens nothing further " +
-                    "until trade {HvId} closes.",
-                    trade.Id, trade.Strategy, trade.Side, hvHolder!.Id, hvHolder.Strategy, hvHolder.Id);
-            }
-            else
-            {
-                decision = await strategy.EvaluateExitAsync(trade, currentPrice.Value, opts, clockTrusted, ct);
-            }
-
-            // Persist where the dynamic widening has the barriers, for an operator to read.
-            // Written only on change and never read back as an input.
-            if (decision.DynamicStopPrice   != trade.DynamicStopPrice ||
-                decision.DynamicTargetPrice != trade.DynamicTargetPrice)
-            {
-                trade.DynamicStopPrice   = decision.DynamicStopPrice;
-                trade.DynamicTargetPrice = decision.DynamicTargetPrice;
-
-                await SafeRecordAsync(
-                    repo.UpdateDynamicLevelsAsync(
-                        trade.Id, decision.DynamicStopPrice, decision.DynamicTargetPrice, ct),
-                    "dynamic exit levels");
-            }
-
-            if (decision.ShouldExit)
-            {
-                log.LogInformation("[TradingBot] Closing trade {Id} at ${Price} reason={Reason}",
-                    trade.Id, currentPrice, decision.Reason);
-
-                try
-                {
-                    var closed = await orderEngine.CloseTradeAsync(trade, currentPrice.Value, decision.Reason!, ct);
-
-                    // A partial fill returns the trade still OPEN with the remainder, so
-                    // the status decides, not the fact that the call returned.
-                    if (closed.Status == "CLOSED" || closed.Status == "STOPPED")
-                    {
-                        state.RemoveOpenTrade(trade.Id);
-                        state.RecordClose(closed.PnlUsd ?? 0m);
-                    }
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    // The trade stays in state so the next cycle retries the exit.
-                    log.LogError(ex,
-                        "[TradingBot] Exit for trade {Id} failed ({Reason}). The position is still " +
-                        "open and will be retried next cycle.", trade.Id, decision.Reason);
-                }
-            }
-        }
+            await ManageExitAsync(trade, price, opts, clockTrusted, ct);
 
         // ── Entries ───────────────────────────────────────────────────────────
 
         // The daily cap stops entries, not the bot: open positions still need exits.
+        // By UTC day, matching the daily loss limit.
+        var entriesToday = accountTrades.Count(t => t.OpenedAt.Date == DateTime.UtcNow.Date);
+
         if (opts.MaxEntriesPerDay > 0 && entriesToday >= opts.MaxEntriesPerDay)
         {
             log.LogInformation(
@@ -556,327 +487,276 @@ public sealed class TradingBotService(
             return;
         }
 
-        // Ceiling across all strategies. Counted from live state, since the exit loop above
-        // may already have closed positions. Slots are first come, first served.
-        if (opts.MaxOpenTotal > 0)
-        {
-            var openTotal = state.GetOpenTrades()
-                .Count(t => string.Equals(t.Symbol, opts.Symbol, StringComparison.OrdinalIgnoreCase));
+        foreach (var strat in opts.ActiveStrategies)
+            await TryEnterAsync(strat, opts, price, accountTrades, closedTrades, ct);
+    }
 
-            if (openTotal >= opts.MaxOpenTotal)
+    /// <summary>Asks the strategy whether to close one position, and closes it if so.</summary>
+    private async Task ManageExitAsync(
+        BotTrade trade, decimal price, BotOptions opts, bool clockTrusted, CancellationToken ct)
+    {
+        var decision = await strategy.EvaluateExitAsync(trade, price, opts, clockTrusted, ct);
+        if (!decision.ShouldExit) return;
+
+        log.LogInformation("[TradingBot] Closing trade {Id} at ${Price} reason={Reason}",
+            trade.Id, price, decision.Reason);
+
+        try
+        {
+            var closed = await orderEngine.CloseTradeAsync(trade, price, decision.Reason!, ct);
+
+            // A partial fill returns the trade still OPEN with the remainder, so the status
+            // decides, not the fact that the call returned.
+            if (closed.Status is "CLOSED" or "STOPPED")
+            {
+                state.RemoveOpenTrade(trade.Id);
+                state.RecordClose(closed.PnlUsd ?? 0m);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The trade stays in state so the next cycle retries the exit.
+            log.LogError(ex,
+                "[TradingBot] Exit for trade {Id} failed ({Reason}). The position is still " +
+                "open and will be retried next cycle.", trade.Id, decision.Reason);
+        }
+    }
+
+    /// <summary>
+    /// One strategy's entry for this cycle: position and cooldown limits, the strategy's
+    /// verdict, the per-side and news-print limits, then the order. Every refusal is
+    /// recorded with its reason; none of them stamps the cooldown.
+    /// </summary>
+    private async Task TryEnterAsync(
+        string strat, BotOptions opts, decimal price,
+        IReadOnlyList<BotTrade> accountTrades, IReadOnlyList<BotTrade> closedTrades,
+        CancellationToken ct)
+    {
+        // Live state, not the cycle-start snapshot: the exit pass may have changed it.
+        var stratTrades = state.GetOpenTrades()
+            .Where(t => string.Equals(t.Symbol, opts.Symbol, StringComparison.OrdinalIgnoreCase))
+            .Where(t => string.Equals(t.Strategy, strat, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (stratTrades.Count >= opts.MaxOpenTradesPerStrategy) return;
+
+        if (state.GetLastEntryAt(strat) is { } lastEntry
+            && (DateTime.UtcNow - lastEntry).TotalSeconds < opts.CooldownSeconds)
+            return;
+
+        var decision = await strategy.ShouldEnterAsync(strat, opts, price, ct);
+
+        // Persisted every cycle so the current state is one query away; the strategy log
+        // is throttled.
+        await SafeRecordAsync(
+            configRepo.RecordVerdictAsync(
+                strat, opts.Symbol,
+                decision.Flow?.AbstainCode is { Length: > 0 } code
+                    ? code
+                    : decision.Pass ? "ACTIONABLE" : "NO_FLOW_VERDICT",
+                decision.Rationale ?? "(no rationale)",
+                decision.Flow?.AggregateZ ?? 0.0,
+                decision.Flow?.AgreeingVenues ?? 0,
+                decision.Flow?.ParticipatingVenues ?? 0,
+                ct),
+            "verdict");
+
+        if (!decision.Pass) return;
+
+        // Recorded before any limit is checked, so refused signals are counted too.
+        var signalId = await SafeSignalAsync(opts, strat, decision, price);
+
+        if (await RefusedByLimitsAsync(strat, decision, opts, stratTrades, accountTrades, closedTrades, ct))
+            return;
+
+        // On the news-print path the side is the sign of the flow, so an entry on the
+        // opposite side to the previous one is the flow turning over.
+        var lastHv = EntryPaths.IsWaiver(decision.Flow?.EntryPath) ? LastNewsPrint(accountTrades) : null;
+        var isReversal = lastHv is not null
+            && !string.Equals(lastHv.Side, decision.Side, StringComparison.OrdinalIgnoreCase);
+
+        log.LogInformation("[TradingBot] Opening {Strat} ({Side}) position {Num}/{Max} for {Symbol}{Rationale}",
+            strat, decision.Side, stratTrades.Count + 1, opts.MaxOpenTradesPerStrategy, opts.Symbol,
+            decision.Rationale != null ? $" [{decision.Rationale}]" : "");
+
+        try
+        {
+            // Geometry goes into the engine because the exchange-side OCO is armed inside it.
+            // The entry path is written on the INSERT so the row never exists without it.
+            var trade = await orderEngine.OpenPositionAsync(
+                opts.Symbol, strat, decision.Side, price, opts.CapitalUsd, opts.PositionPctOfCapital, ct,
+                decision.Geometry,
+                isReversal ? EntryPaths.HighVolumeReversal : decision.Flow?.EntryPath);
+
+            state.AddOpenTrade(trade);
+            state.SetLastEntryAt(strat, DateTime.UtcNow);
+
+            await RecordOpenedAsync(trade, strat, decision, signalId, opts, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // A refused entry is normal live. No cooldown stamp, since nothing opened. An
+            // unfilled maker entry is expected, so it is a warning, not an error.
+            if (ex is MakerEntryNotFilledException)
+                log.LogWarning("[TradingBot] Entry for {Strat} ({Side}) did not fill: {Message}",
+                    strat, decision.Side, ex.Message);
+            else
+                log.LogError(ex, "[TradingBot] Entry for {Strat} ({Side}) was not placed: {Message}",
+                    strat, decision.Side, ex.Message);
+
+            await SafeRecordAsync(
+                configRepo.RecordEntryRefusalAsync($"{strat} {decision.Side}: {ex.Message}", ct),
+                "entry refusal");
+        }
+    }
+
+    /// <summary>
+    /// The limits an actionable signal must still clear, in order: one position per side,
+    /// no same-side re-entry soon after a loss, the news-print concurrency cap, and the
+    /// news-print target lock. Returns true, after recording why, when one refuses.
+    /// </summary>
+    private async Task<bool> RefusedByLimitsAsync(
+        string strat, EntryDecision decision, BotOptions opts,
+        IReadOnlyList<BotTrade> stratTrades, IReadOnlyList<BotTrade> accountTrades,
+        IReadOnlyList<BotTrade> closedTrades, CancellationToken ct)
+    {
+        var side = decision.Side;
+
+        var sameSide = stratTrades.Count(t => string.Equals(t.Side, side, StringComparison.OrdinalIgnoreCase));
+        if (opts.MaxOpenPerSide > 0 && sameSide >= opts.MaxOpenPerSide)
+        {
+            log.LogInformation(
+                "[TradingBot] {Strat} signalled {Side} but {Count} position(s) on that side are " +
+                "already open, at the {Max} per-side limit. Holding for the opposite side.",
+                strat, side, sameSide, opts.MaxOpenPerSide);
+
+            return await RefuseAsync(
+                $"{strat} {side} blocked: {sameSide} {side} already open (max {opts.MaxOpenPerSide}/side)",
+                "per-side refusal", ct);
+        }
+
+        if (opts.SameSideLossBlockMinutes > 0)
+        {
+            var lastLoss = closedTrades
+                .Where(t => string.Equals(t.Side, side, StringComparison.OrdinalIgnoreCase))
+                .Where(t => (t.PnlUsd ?? 0m) <= 0m)
+                .Select(t => t.ClosedAt ?? t.OpenedAt)
+                .DefaultIfEmpty(DateTime.MinValue)
+                .Max();
+
+            var sinceLoss = DateTime.UtcNow - lastLoss;
+
+            if (lastLoss > DateTime.MinValue && sinceLoss.TotalMinutes < opts.SameSideLossBlockMinutes)
             {
                 log.LogInformation(
-                    "[TradingBot] {Count} position(s) open across all strategies, at the {Max} " +
-                    "limit. No further entries from any strategy until one closes; open positions " +
-                    "are still managed.",
-                    openTotal, opts.MaxOpenTotal);
+                    "[TradingBot] {Strat} signalled {Side} but the last {Side} trade lost {Mins:F0} " +
+                    "min ago, inside the {Block} min same-side block.",
+                    strat, side, side, sinceLoss.TotalMinutes, opts.SameSideLossBlockMinutes);
 
-                await SafeRecordAsync(
-                    configRepo.RecordEntryRefusalAsync(
-                        $"account position limit reached ({openTotal}/{opts.MaxOpenTotal} open " +
-                        "across all strategies)", ct),
-                    "account position limit refusal");
-
-                return;
+                return await RefuseAsync(
+                    $"{strat} {side} blocked: last {side} trade lost {sinceLoss.TotalMinutes:F0} min " +
+                    $"ago (block {opts.SameSideLossBlockMinutes} min)",
+                    "same-side loss block refusal", ct);
             }
         }
 
-        foreach (var strat in opts.ActiveStrategies)
+        if (!EntryPaths.IsWaiver(decision.Flow?.EntryPath)) return false;
+
+        // News-print qualifying buckets cluster, and both sides of one event can qualify.
+        // Only rows that positively carry a news-print path count.
+        var openHighVolume = stratTrades.Count(t => EntryPaths.IsWaiver(t.EntryPath));
+        if (opts.MaxOpenHighVolume > 0 && openHighVolume >= opts.MaxOpenHighVolume)
         {
-            // All counts below read live state, not the cycle-start snapshot: the exit loop
-            // and earlier strategies in this loop may have changed it.
-            if (opts.SuspendOnHighVolume && !strategy.TradesHighVolume(strat))
-            {
-                var hvLive = state.GetOpenTrades().FirstOrDefault(t =>
-                    string.Equals(t.Symbol, opts.Symbol, StringComparison.OrdinalIgnoreCase)
-                    && EntryPaths.IsWaiver(t.EntryPath));
+            log.LogInformation(
+                "[TradingBot] {Strat} signalled {Side} on a news print but {Count} such position(s) " +
+                "are already open, at the {Max} limit.",
+                strat, side, openHighVolume, opts.MaxOpenHighVolume);
 
-                if (hvLive is not null
-                    && !string.Equals(strat, hvLive.Strategy, StringComparison.OrdinalIgnoreCase))
-                {
-                    log.LogInformation(
-                        "[TradingBot] {Strat} is suspended: trade {HvId} is open on {HvStrat} " +
-                        "through the high-volume waiver. No entry until it closes.",
-                        strat, hvLive.Id, hvLive.Strategy);
+            return await RefuseAsync(
+                $"{strat} {side} blocked: {openHighVolume} high-volume position(s) already open " +
+                $"(max {opts.MaxOpenHighVolume})",
+                "high-volume concurrency refusal", ct);
+        }
 
-                    await SafeRecordAsync(
-                        configRepo.RecordEntryRefusalAsync(
-                            $"HV_REGIME_BLOCK: {strat} is suspended while trade {hvLive.Id} is open " +
-                            $"on {hvLive.Strategy} through the $20M high-volume waiver. A bucket that " +
-                            "size is a 4.2x-volatility state and only the rule that detected it trades " +
-                            "in it (H26).", ct),
-                        "high-volume suspension refusal");
+        // After a target exit the same side is locked until the flow turns over;
+        // HighVolumeTpLockMinutes only stops that lock lasting forever (0 = never expires).
+        var lastHv = LastNewsPrint(accountTrades);
+        var tookTarget = lastHv?.CloseReason is "TP" or "EXCHANGE_TP";
+        var lockAgeMinutes = lastHv?.ClosedAt is { } closedAt ? (DateTime.UtcNow - closedAt).TotalMinutes : 0.0;
+        var lockLive = opts.HighVolumeTpLockMinutes <= 0 || lockAgeMinutes < opts.HighVolumeTpLockMinutes;
 
-                    continue;
-                }
-            }
+        if (tookTarget && lockLive && string.Equals(lastHv!.Side, side, StringComparison.OrdinalIgnoreCase))
+        {
+            log.LogInformation(
+                "[TradingBot] {Strat} signalled {Side} on a news print, but trade {LastId} took its " +
+                "target on {Side} {Mins:F0} min ago and the flow has not turned over since.",
+                strat, side, lastHv.Id, side, lockAgeMinutes);
 
-            var stratTrades = state.GetOpenTrades()
-                .Where(t => string.Equals(t.Symbol, opts.Symbol, StringComparison.OrdinalIgnoreCase))
-                .Where(t => string.Equals(t.Strategy, strat, StringComparison.OrdinalIgnoreCase))
-                .ToList();
+            return await RefuseAsync(
+                $"{strat} {side} blocked: trade {lastHv.Id} took target on {side} " +
+                $"{lockAgeMinutes:F0} min ago; re-entry needs the flow to reverse",
+                "high-volume target-lock refusal", ct);
+        }
 
-            if (stratTrades.Count < opts.MaxOpenTradesPerStrategy)
-            {
-                bool cooldownOk = true;
-                var lastEntry = state.GetLastEntryAt(strat);
-                if (lastEntry.HasValue)
-                {
-                    var elapsed = DateTime.UtcNow - lastEntry.Value;
-                    if (elapsed.TotalSeconds < opts.CooldownSeconds) cooldownOk = false;
-                }
+        return false;
+    }
 
-                if (cooldownOk)
-                {
-                    var decision = await strategy.ShouldEnterAsync(strat, opts, stratTrades, currentPrice.Value, ct);
+    private static BotTrade? LastNewsPrint(IReadOnlyList<BotTrade> accountTrades) =>
+        accountTrades
+            .Where(t => EntryPaths.IsWaiver(t.EntryPath))
+            .OrderByDescending(t => t.OpenedAt)
+            .FirstOrDefault();
 
-                    // Persisted every cycle so the current state is one query away; the
-                    // strategy's own log is throttled.
-                    await SafeRecordAsync(
-                        configRepo.RecordVerdictAsync(
-                            strat, opts.Symbol,
-                            decision.Flow?.AbstainCode is { Length: > 0 } code
-                                ? code
-                                : decision.Pass ? "ACTIONABLE" : "NO_FLOW_VERDICT",
-                            decision.Rationale ?? "(no rationale)",
-                            decision.Flow?.AggregateZ ?? 0.0,
-                            decision.Flow?.AgreeingVenues ?? 0,
-                            decision.Flow?.ParticipatingVenues ?? 0,
-                            ct),
-                        "verdict");
+    private async Task<bool> RefuseAsync(string reason, string what, CancellationToken ct)
+    {
+        await SafeRecordAsync(configRepo.RecordEntryRefusalAsync(reason, ct), what);
+        return true;
+    }
 
-                    if (decision.Pass)
-                    {
-                        // Recorded before any limit is checked, so refused signals are
-                        // counted too. One row per 15-minute bucket.
-                        var signalId = await SafeSignalAsync(
-                            opts, strat, decision, currentPrice.Value);
+    /// <summary>
+    /// Bookkeeping after a fill: links the signal, records the sizing and the evidence, and
+    /// persists the exit levels re-anchored onto the real fill price.
+    /// </summary>
+    private async Task RecordOpenedAsync(
+        BotTrade trade, string strat, EntryDecision decision, long? signalId,
+        BotOptions opts, CancellationToken ct)
+    {
+        if (signalId is { } takenId)
+            await SafeRecordAsync(signals.AttachTradeAsync(takenId, trade.Id, ct), "signal to trade link");
 
-                        // The limits below are refusals, not entries, so none of them
-                        // stamps the cooldown.
+        // What sizing produced after the venue lot grid.
+        await SafeRecordAsync(
+            configRepo.RecordSizingNoteAsync(
+                $"{trade.Quantity} {opts.Symbol} @ ${trade.EntryPrice} " +
+                $"= ${trade.NotionalUsd:F2} ({strat} {decision.Side})", ct),
+            "sizing note");
 
-                        // One position per side.
-                        var sameSide = stratTrades.Count(t =>
-                            string.Equals(t.Side, decision.Side, StringComparison.OrdinalIgnoreCase));
+        await SafeRecordAsync(
+            repo.RecordEntryEvidenceAsync(trade.Id, decision.Composite, decision.Rationale, ct),
+            "entry evidence");
 
-                        if (opts.MaxOpenPerSide > 0 && sameSide >= opts.MaxOpenPerSide)
-                        {
-                            log.LogInformation(
-                                "[TradingBot] {Strat} signalled {Side} but {Count} position(s) on that " +
-                                "side are already open, at the {Max} per-side limit. Holding for the " +
-                                "opposite side. ({Total}/{MaxTotal} positions open overall.)",
-                                strat, decision.Side, sameSide, opts.MaxOpenPerSide,
-                                stratTrades.Count, opts.MaxOpenTradesPerStrategy);
+        if (decision.Geometry is not { } signalGeometry) return;
 
-                            await SafeRecordAsync(
-                                configRepo.RecordEntryRefusalAsync(
-                                    $"{strat} {decision.Side} blocked: {sameSide} {decision.Side} " +
-                                    $"already open (max {opts.MaxOpenPerSide}/side)", ct),
-                                "per-side refusal");
+        // The exit levels are what exit evaluation reads, so a failed write is escalated
+        // rather than swallowed. The distances are the decision; the prices follow the fill.
+        var geometry = signalGeometry.RebaseTo(trade.EntryPrice, decision.Side);
 
-                            continue;
-                        }
+        try
+        {
+            await repo.RecordEntryGeometryAsync(
+                trade.Id, geometry.StopPrice, geometry.TargetPrice, (decimal)geometry.AtrPctUsed, ct);
 
-                        // Don't re-enter a side within SameSideLossBlockMinutes of a loss on it.
-                        if (opts.SameSideLossBlockMinutes > 0)
-                        {
-                            var sinceLoss = closedTrades
-                                .Where(t => string.Equals(t.Side, decision.Side, StringComparison.OrdinalIgnoreCase))
-                                .Where(t => (t.PnlUsd ?? 0m) <= 0m)
-                                .Select(t => t.ClosedAt ?? t.OpenedAt)
-                                .DefaultIfEmpty(DateTime.MinValue)
-                                .Max();
-
-                            var elapsedLoss = DateTime.UtcNow - sinceLoss;
-
-                            if (sinceLoss > DateTime.MinValue
-                                && elapsedLoss.TotalMinutes < opts.SameSideLossBlockMinutes)
-                            {
-                                log.LogInformation(
-                                    "[TradingBot] {Strat} signalled {Side} but the last {Side} trade " +
-                                    "lost {Mins:F0} min ago, inside the {Block} min same-side block. " +
-                                    "Not digging.",
-                                    strat, decision.Side, decision.Side, elapsedLoss.TotalMinutes,
-                                    opts.SameSideLossBlockMinutes);
-
-                                await SafeRecordAsync(
-                                    configRepo.RecordEntryRefusalAsync(
-                                        $"{strat} {decision.Side} blocked: last {decision.Side} trade " +
-                                        $"lost {elapsedLoss.TotalMinutes:F0} min ago (block " +
-                                        $"{opts.SameSideLossBlockMinutes} min)", ct),
-                                    "same-side loss block refusal");
-
-                                continue;
-                            }
-                        }
-
-                        // At most MaxOpenHighVolume news-print positions at once: qualifying
-                        // buckets cluster, and both sides of one event can qualify. Only rows
-                        // that positively carry a waiver path count; a null entry_path is
-                        // unknown, not this path.
-                        if (opts.MaxOpenHighVolume > 0
-                            && EntryPaths.IsWaiver(decision.Flow?.EntryPath))
-                        {
-                            var openHighVolume = stratTrades.Count(t =>
-                                EntryPaths.IsWaiver(t.EntryPath));
-
-                            if (openHighVolume >= opts.MaxOpenHighVolume)
-                            {
-                                log.LogInformation(
-                                    "[TradingBot] {Strat} signalled {Side} through the high-volume " +
-                                    "waiver but {Count} such position(s) are already open, at the " +
-                                    "{Max} limit. Holding. The ratio path is unaffected.",
-                                    strat, decision.Side, openHighVolume, opts.MaxOpenHighVolume);
-
-                                await SafeRecordAsync(
-                                    configRepo.RecordEntryRefusalAsync(
-                                        $"{strat} {decision.Side} blocked: {openHighVolume} " +
-                                        $"high-volume position(s) already open " +
-                                        $"(max {opts.MaxOpenHighVolume})", ct),
-                                    "high-volume concurrency refusal");
-
-                                continue;
-                            }
-                        }
-
-                        // News-print entries: on this path the side is the sign of the flow,
-                        // so an entry on the opposite side to the previous one is the flow
-                        // turning over (recorded as HighVolumeReversal). After a target exit,
-                        // the same side is locked until the flow turns; HighVolumeTpLockMinutes
-                        // only stops that lock lasting forever (0 = never expires).
-                        var isWaiverReversal = false;
-
-                        if (EntryPaths.IsWaiver(decision.Flow?.EntryPath))
-                        {
-                            var lastHv = accountTrades
-                                .Where(t => EntryPaths.IsWaiver(t.EntryPath))
-                                .OrderByDescending(t => t.OpenedAt)
-                                .FirstOrDefault();
-
-                            // Every opposite-side entry counts as a reversal, not only post-TP ones.
-                            isWaiverReversal = lastHv is not null
-                                && !string.Equals(lastHv.Side, decision.Side, StringComparison.OrdinalIgnoreCase);
-
-                            var tookTarget = lastHv?.CloseReason is "TP" or "EXCHANGE_TP";
-
-                            var lockAgeMinutes = lastHv?.ClosedAt is { } closedAt
-                                ? (DateTime.UtcNow - closedAt).TotalMinutes
-                                : 0.0;
-
-                            var lockLive = opts.HighVolumeTpLockMinutes <= 0
-                                        || lockAgeMinutes < opts.HighVolumeTpLockMinutes;
-
-                            if (tookTarget && lockLive
-                                && string.Equals(lastHv!.Side, decision.Side, StringComparison.OrdinalIgnoreCase))
-                            {
-                                log.LogInformation(
-                                    "[TradingBot] {Strat} signalled {Side} through the high-volume " +
-                                    "waiver, but trade {LastId} took its target on {Side} {Mins:F0} " +
-                                    "min ago and the flow has not turned over since. Volume above " +
-                                    "the threshold is not enough — the same side needs the OTHER " +
-                                    "side's flow first.",
-                                    strat, decision.Side, lastHv.Id, decision.Side, lockAgeMinutes);
-
-                                await SafeRecordAsync(
-                                    configRepo.RecordEntryRefusalAsync(
-                                        $"{strat} {decision.Side} blocked: trade {lastHv.Id} took " +
-                                        $"target on {decision.Side} {lockAgeMinutes:F0} min ago; " +
-                                        "waiver re-entry needs the flow to reverse", ct),
-                                    "high-volume target-lock refusal");
-
-                                continue;
-                            }
-                        }
-
-                        log.LogInformation("[TradingBot] Opening {Strat} ({Side}) position {Num}/{Max} for {Symbol}{Rationale}",
-                            strat, decision.Side, stratTrades.Count + 1, opts.MaxOpenTradesPerStrategy, opts.Symbol,
-                            decision.Rationale != null ? $" [{decision.Rationale}]" : "");
-
-                        try
-                        {
-                            // Geometry goes into the engine because the exchange-side OCO is
-                            // armed inside it. The entry path is written on the INSERT so the
-                            // row never exists without it.
-                            var trade = await orderEngine.OpenPositionAsync(
-                                opts.Symbol, strat, decision.Side, currentPrice.Value, opts.CapitalUsd, opts.PositionPctOfCapital, ct,
-                                decision.Geometry,
-                                isWaiverReversal
-                                    ? EntryPaths.HighVolumeReversal
-                                    : decision.Flow?.EntryPath);
-
-                            state.AddOpenTrade(trade);
-                            state.SetLastEntryAt(strat, DateTime.UtcNow);
-
-                            if (signalId is { } takenId)
-                                await SafeRecordAsync(
-                                    signals.AttachTradeAsync(takenId, trade.Id, ct),
-                                    "signal to trade link");
-
-                            // What sizing produced after the venue's lot grid.
-                            await SafeRecordAsync(
-                                configRepo.RecordSizingNoteAsync(
-                                    $"{trade.Quantity} {opts.Symbol} @ ${trade.EntryPrice} " +
-                                    $"= ${trade.NotionalUsd:F2} ({strat} {decision.Side})", ct),
-                                "sizing note");
-
-                            await SafeRecordAsync(
-                                repo.RecordEntryEvidenceAsync(
-                                    trade.Id, decision.Composite,
-                                    decision.Rationale, ct),
-                                "entry evidence");
-
-                            // The exit levels are what exit evaluation reads, so a failed
-                            // write is escalated rather than swallowed. The position is open
-                            // either way and must stay managed.
-                            if (decision.Geometry is { } signalGeometry)
-                            {
-                                // Re-anchored onto the actual fill price: the distances are
-                                // the decision, the prices follow the real fill.
-                                var geometry = signalGeometry.RebaseTo(trade.EntryPrice, decision.Side);
-
-                                try
-                                {
-                                    await repo.RecordEntryGeometryAsync(
-                                        trade.Id, geometry.StopPrice, geometry.TargetPrice,
-                                        (decimal)geometry.AtrPctUsed, ct);
-
-                                    trade.StopPrice   = geometry.StopPrice;
-                                    trade.TargetPrice = geometry.TargetPrice;
-                                }
-                                catch (Exception ex) when (ex is not OperationCanceledException)
-                                {
-                                    log.LogCritical(ex,
-                                        "[TradingBot] Trade {Id} is OPEN but its stop ({Stop}) and target " +
-                                        "({Target}) could not be persisted. The bot will manage it with " +
-                                        "the configured {Sl:P2}/{Tp:P2} instead, which is not what this " +
-                                        "entry was sized against. Set the levels by hand or close it.",
-                                        trade.Id, geometry.StopPrice, geometry.TargetPrice,
-                                        opts.StopLossPct, opts.TakeProfitPct);
-                                }
-                            }
-                        }
-                        catch (Exception ex) when (ex is not OperationCanceledException)
-                        {
-                            // A refused entry is normal live. Caught per strategy so the others
-                            // still run; no cooldown stamp since nothing opened. An unfilled
-                            // maker entry is expected, so it is a warning, not an error.
-                            if (ex is MakerEntryNotFilledException)
-                                log.LogWarning(
-                                    "[TradingBot] Entry for {Strat} ({Side}) did not fill: {Message}",
-                                    strat, decision.Side, ex.Message);
-                            else
-                                log.LogError(ex,
-                                    "[TradingBot] Entry for {Strat} ({Side}) was not placed: {Message}",
-                                    strat, decision.Side, ex.Message);
-
-                            await SafeRecordAsync(
-                                configRepo.RecordEntryRefusalAsync(
-                                    $"{strat} {decision.Side}: {ex.Message}", ct),
-                                "entry refusal");
-                        }
-                    }
-                }
-            }
+            trade.StopPrice   = geometry.StopPrice;
+            trade.TargetPrice = geometry.TargetPrice;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogCritical(ex,
+                "[TradingBot] Trade {Id} is OPEN but its stop ({Stop}) and target ({Target}) could " +
+                "not be persisted. The bot will manage it with the configured {Sl:P2}/{Tp:P2} " +
+                "instead, which is not what this entry was sized against. Set the levels by hand " +
+                "or close it.",
+                trade.Id, geometry.StopPrice, geometry.TargetPrice, opts.StopLossPct, opts.TakeProfitPct);
         }
     }
 

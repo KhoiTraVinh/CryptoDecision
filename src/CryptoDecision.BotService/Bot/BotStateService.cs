@@ -14,7 +14,7 @@ public sealed class BotStateService
     private List<BotTrade>   _openTrades   = new();
     private DateTime?        _lastEvalAt   = null;
     private DateTime?        _runningSince = null;
-    private Dictionary<string, DateTime> _lastEntryAtByStrategy = new();
+    private readonly Dictionary<string, DateTime> _lastEntryAtByStrategy = new(StringComparer.OrdinalIgnoreCase);
 
     // Aggregate stats (in-memory, reconciled from DB on start)
     private decimal _totalPnlUsd = 0m;
@@ -76,14 +76,11 @@ public sealed class BotStateService
     /// </summary>
     public void SeedOpenTrades(IReadOnlyList<BotTrade> openTrades)
     {
-        lock (_lock)
-        {
-            _openTrades = openTrades.ToList();
+        lock (_lock) _openTrades = openTrades.ToList();
 
-            _lastEntryAtByStrategy = openTrades
-                .GroupBy(t => t.Strategy)
-                .ToDictionary(g => g.Key, g => g.Max(t => t.OpenedAt));
-        }
+        SeedLastEntries(openTrades
+            .GroupBy(t => t.Strategy)
+            .ToDictionary(g => g.Key, g => g.Max(t => t.OpenedAt)));
     }
 
     public void RemoveOpenTrade(long id)
@@ -113,6 +110,15 @@ public sealed class BotStateService
     }
 
     public DateTime? LastEvalAt { get { lock (_lock) return _lastEvalAt; } }
+
+    /// <summary>Seeds per-strategy last-entry times, keeping whichever is later.</summary>
+    public void SeedLastEntries(IReadOnlyDictionary<string, DateTime> lastEntries)
+    {
+        lock (_lock)
+            foreach (var (strategy, at) in lastEntries)
+                if (!_lastEntryAtByStrategy.TryGetValue(strategy, out var known) || at > known)
+                    _lastEntryAtByStrategy[strategy] = at;
+    }
 
     public void SetLastEntryAt(string strategy, DateTime dt)
     {
