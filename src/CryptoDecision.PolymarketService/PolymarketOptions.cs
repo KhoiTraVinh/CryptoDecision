@@ -288,6 +288,13 @@ public sealed class PolymarketOptions
     public string NegRiskExchangeAddress { get; set; } = "0xC5d563A36AE78145C45a50134d48A1215220f80a";
 
     /// <summary>
+    /// The exchange for markets the CLOB lists as version "v2" (EIP-712 domain version "3"),
+    /// neg-risk or not. Which exchange a token uses is read from its id; see
+    /// ClobClient.ExchangeFor.
+    /// </summary>
+    public string V2ExchangeAddress { get; set; } = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa";
+
+    /// <summary>
     /// Read-only Polygon RPC endpoints, tried in order, used at startup to check the on-chain
     /// balance and approval. The CLOB's /balance-allowance cannot be trusted for a pUSD
     /// account, and free endpoints refuse traffic unpredictably. Empty by default for the

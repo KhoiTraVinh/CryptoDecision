@@ -25,15 +25,11 @@ public sealed class PolymarketSigner
 
     private readonly EthECKey _key;
     private readonly int _chainId;
-    private readonly ExchangeDomain _exchange;
-    private readonly ExchangeDomain _negRiskExchange;
 
     public string Address { get; }
 
-    public PolymarketSigner(string privateKey, int chainId, ExchangeDomain exchange, ExchangeDomain negRiskExchange)
+    public PolymarketSigner(string privateKey, int chainId)
     {
-        _exchange = exchange;
-        _negRiskExchange = negRiskExchange;
         if (string.IsNullOrWhiteSpace(privateKey))
             throw new ArgumentException("private key is empty", nameof(privateKey));
 
@@ -156,10 +152,8 @@ public sealed class PolymarketSigner
     /// what was signed: domain separator, contents hash, the contents type string, and
     /// its length as a big-endian uint16.
     /// </summary>
-    public string SignOrderAsDepositWallet(OrderStruct order, bool negRisk)
+    public string SignOrderAsDepositWallet(OrderStruct order, ExchangeDomain exchange)
     {
-        var exchange = negRisk ? _negRiskExchange : _exchange;
-
         var orderHash = Keccak(Concat(
             Keccak(Utf8(ModernOrderType)),
             Word(new BigInteger(order.Salt)),
@@ -233,16 +227,15 @@ public sealed class PolymarketSigner
     }
 
     /// <summary>
-    /// Signs the exchange Order struct. <paramref name="negRisk"/> selects the verifying
-    /// contract: a neg-risk market signed against the ordinary exchange produces a valid
-    /// signature for the wrong contract, and is rejected.
+    /// Signs the exchange Order struct against <paramref name="exchange"/>, the verifying
+    /// contract the market trades on. Signing against the wrong exchange produces a valid
+    /// signature for the wrong contract, and the CLOB rejects it with "signature does not
+    /// match order hash".
     /// </summary>
-    public string SignOrder(OrderStruct order, bool negRisk)
+    public string SignOrder(OrderStruct order, ExchangeDomain exchange)
     {
         if (order.SignatureType == SignatureTypePoly1271)
-            return SignOrderAsDepositWallet(order, negRisk);
-
-        var exchange = negRisk ? _negRiskExchange : _exchange;
+            return SignOrderAsDepositWallet(order, exchange);
 
         // Two different structs, not two versions of one: the modern contracts dropped
         // taker/expiration/nonce/feeRateBps and added timestamp/metadata/builder. Signing

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -28,6 +29,10 @@ public sealed class ClobClient(
     private ApiCreds? _creds;
     private ExchangeDomain? _regularDomain;
     private ExchangeDomain? _negRiskDomain;
+    private ExchangeDomain? _v2Domain;
+
+    /// <summary>Bits 40-103 of a token id; all zero on a v2 market's tokens.</summary>
+    private static readonly BigInteger V2TokenMask = ((BigInteger.One << 64) - 1) << 40;
 
     public string? SignerAddress => _signer?.Address;
 
@@ -152,10 +157,11 @@ public sealed class ClobClient(
         // Ask each exchange for its own EIP-712 domain before signing anything against
         // it. The pre-2026 contracts do not implement ERC-5267, so a null falls back to
         // the documented v1 domain and nothing changes for them.
-        var regular = _regularDomain = await ResolveDomainAsync(_opt.ExchangeAddress, ct);
-        var negRisk = _negRiskDomain = await ResolveDomainAsync(_opt.NegRiskExchangeAddress, ct);
+        _regularDomain = await ResolveDomainAsync(_opt.ExchangeAddress, ct);
+        _negRiskDomain = await ResolveDomainAsync(_opt.NegRiskExchangeAddress, ct);
+        _v2Domain      = await ResolveDomainAsync(_opt.V2ExchangeAddress, ct);
 
-        _signer = new PolymarketSigner(_opt.PrivateKey, _opt.ChainId, regular, negRisk);
+        _signer = new PolymarketSigner(_opt.PrivateKey, _opt.ChainId);
         log.LogInformation("Wallet {Address} loaded (signature type {SigType})", _signer.Address, _opt.SignatureType);
 
         _creds = await CreateOrDeriveApiKeyAsync(ct);
@@ -352,7 +358,7 @@ public sealed class ClobClient(
 
         var makerUsd = Math.Round(size * limit, amountDecimals, MidpointRounding.AwayFromZero);
 
-        var exchange = negRisk ? _negRiskDomain! : _regularDomain!;
+        var exchange = ExchangeFor(tokenId, negRisk);
 
         var order = new OrderStruct
         {
@@ -375,7 +381,7 @@ public sealed class ClobClient(
             Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
         };
 
-        var signature = _signer.SignOrder(order, negRisk);
+        var signature = _signer.SignOrder(order, exchange);
 
         var payload = new SignedOrderPayload
         {
@@ -531,6 +537,23 @@ public sealed class ClobClient(
 
     private static string? Str(JsonElement p, string name) =>
         p.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    /// <summary>
+    /// The exchange an order for <paramref name="tokenId"/> must be signed against. Markets
+    /// the CLOB lists as version "v2" carry tokens with bits 40-103 zero, and they trade on
+    /// the v2 exchange (domain version "3") whatever their neg-risk flag, as in the official
+    /// client (@polymarket/client 0.21). Signing a v2 token against a v1 exchange is
+    /// rejected with "signature does not match order hash".
+    /// </summary>
+    private ExchangeDomain ExchangeFor(string tokenId, bool negRisk)
+    {
+        if (IsV2Token(tokenId)) return _v2Domain!;
+        return negRisk ? _negRiskDomain! : _regularDomain!;
+    }
+
+    internal static bool IsV2Token(string tokenId) =>
+        BigInteger.TryParse(tokenId, NumberStyles.None, CultureInfo.InvariantCulture, out var id)
+        && (id & V2TokenMask).IsZero;
 
     /// <summary>
     /// Price and amount decimals per tick size, straight out of the official client's
