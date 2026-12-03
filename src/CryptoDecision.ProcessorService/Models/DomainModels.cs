@@ -44,18 +44,3 @@ public sealed record KlineBatch(
     Kline          Kline
 );
 
-/// <summary>
-/// Daily feature row written to daily_feature_table.
-/// Computed from the day's trade and kline data.
-/// </summary>
-public sealed record DailyFeature(
-    string   Symbol,
-    DateOnly Date,
-    decimal  Return24h,      // (close - open) / open * 100
-    decimal  Volatility,     // (high - low) / open * 100
-    decimal  VolumeChange,   // today's vol vs yesterday's vol (%)
-    int      WhaleCount,     // trades where quoteQty > 100k USDT
-    decimal  TotalVolume,
-    decimal  Vwap,           // volume-weighted average price
-    DateTimeOffset ComputedAt
-);

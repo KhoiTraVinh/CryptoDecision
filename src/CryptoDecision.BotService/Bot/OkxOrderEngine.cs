@@ -1,5 +1,4 @@
 using CryptoDecision.BotService.Exchanges;
-using CryptoDecision.BotService.Infrastructure;
 using CryptoDecision.Shared.Bot;
 using CryptoDecision.Shared.Signals;
 
@@ -30,7 +29,6 @@ public sealed class OkxOrderEngine(
     OkxOptions         okxOptions,
     IOkxCredentialSource credentials,
     BotRepository      repo,
-    IFeatureRepository featureRepo,
     BotStateService    state,
     ILogger<OkxOrderEngine> log) : IOrderEngine
 {
@@ -83,7 +81,7 @@ public sealed class OkxOrderEngine(
 
     public async Task<BotTrade> OpenPositionAsync(
         string symbol, string strategy, string side, decimal price, decimal capitalUsd,
-        decimal positionPct, CancellationToken ct,
+        CancellationToken ct,
         StopGeometry? geometry = null,
         string? entryPath = null)
     {
@@ -108,31 +106,25 @@ public sealed class OkxOrderEngine(
         // leverage change can never silently multiply exposure. Shared with the paper engine.
         var sizingOpts = state.Options;
 
-        var sized = await EntrySizing.ResolveAsync(
-            featureRepo, symbol, capitalUsd, positionPct, sizingOpts.RiskPctPerTrade,
-            okxOptions.MaxOrderNotionalUsd, geometry, sizingOpts.FixedNotionalUsd, ct);
+        var sized = EntrySizing.Resolve(
+            capitalUsd, sizingOpts.RiskPctPerTrade, okxOptions.MaxOrderNotionalUsd,
+            geometry, sizingOpts.FixedNotionalUsd);
 
-        var size     = sized.Size;
         var notional = sized.NotionalUsd;
 
-        if (sizingOpts.FixedNotionalUsd > 0m)
+        if (!sized.RiskBased)
             log.LogInformation(
                 "[OKX] Size set in the app: {Amount} per trade over a {Stop:P2} stop = " +
                 "{Notional} notional, {RiskUsd:F2} USD at risk.",
                 sizingOpts.FixedNotionalUsd, geometry!.StopPct, notional,
                 notional * geometry.StopPct);
-        else if (sized.RiskBased)
+        else
             log.LogInformation(
                 "[OKX] Risk-based size: {Risk:P2} of {Capital} capital over a {Stop:P2} stop = " +
                 "{Notional} notional, {RiskUsd:F2} USD at risk.",
                 sizingOpts.RiskPctPerTrade, capitalUsd, geometry!.StopPct, sized.AskedNotionalUsd,
                 capitalUsd * sizingOpts.RiskPctPerTrade);
-        else if (size.VolatilityScalar < 1.0)
-            log.LogInformation(
-                "[OKX] Vol-adjusted size: vol={Vol:F1}% scalar={Scalar:P0} notional={Notional} " +
-                "(from {Pct:P0} of {Capital})",
-                sized.VolatilityPct, size.VolatilityScalar, sized.AskedNotionalUsd,
-                positionPct, capitalUsd);
+
         if (sized.CapBound)
         {
             // Restate the risk after the cap: while it binds, risk_pct_per_trade no longer
@@ -154,7 +146,7 @@ public sealed class OkxOrderEngine(
         if (notional < okxOptions.MinOrderNotionalUsd)
             throw new InvalidOperationException(
                 $"Order notional ${notional} is below the ${okxOptions.MinOrderNotionalUsd} minimum. " +
-                "Raise capital_usd or position_pct, or the exchange will reject the order as dust.");
+                "Raise the amount per trade, or the exchange will reject the order as dust.");
 
         // notional → base units → contracts, floored onto the contract grid.
         var targetBase = notional / price;
@@ -195,7 +187,7 @@ public sealed class OkxOrderEngine(
             throw new InvalidOperationException(
                 $"After flooring to the {instrument.LotSize} lot grid the order is ${actualNotional:F2}, " +
                 $"below the ${okxOptions.MinOrderNotionalUsd} minimum, and one lot up would breach the " +
-                $"${okxOptions.MaxOrderNotionalUsd} per-order ceiling. Raise capital_usd or position_pct.");
+                $"${okxOptions.MaxOrderNotionalUsd} per-order ceiling. Raise the amount per trade or the ceiling.");
 
         // Margin is checked against the order actually being sent.
         var marginNeeded = actualNotional / okxOptions.Leverage;

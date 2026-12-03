@@ -236,8 +236,8 @@ services:
         condition: service_healthy
       # Waits for ProcessorService, which owns the base schema.
       #
-      # DatabaseInitializer creates trades, klines_1m, daily_feature_table,
-      # prediction_table, bot_trades and the bot_config columns, and it runs before
+      # DatabaseInitializer creates trades, klines_1m,
+      # bot_trades and the bot_config columns, and it runs before
       # host.RunAsync() — so a healthy processor means those tables exist. The sql/
       # files are increments on top of that and several of them (006 onward) alter
       # tables they do not create.

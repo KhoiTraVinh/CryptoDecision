@@ -27,7 +27,6 @@ var ds = new NpgsqlDataSourceBuilder(pgConnStr).Build();
 builder.Services.AddSingleton(ds);
 
 // ─── Repositories ─────────────────────────────────────────────────────────────
-builder.Services.AddSingleton<IFeatureRepository, FeatureRepository>();
 builder.Services.AddSingleton<IFlowBarRepository, FlowBarRepository>();
 
 // Every signal, refused or not, and what the market did next.

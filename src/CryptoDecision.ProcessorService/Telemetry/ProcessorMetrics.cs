@@ -22,9 +22,6 @@ public sealed class ProcessorMetrics : IDisposable
     /// <summary>Duration of each BulkInsert operation (COPY + ON CONFLICT INSERT).</summary>
     public readonly Histogram<double> BulkInsertDurationMs;
 
-    /// <summary>Daily feature rows upserted per symbol.</summary>
-    public readonly Counter<long> FeaturesComputed;
-
     public ProcessorMetrics()
     {
         _meter               = new Meter(MeterName, "1.0.0");
@@ -40,10 +37,6 @@ public sealed class ProcessorMetrics : IDisposable
             "bulk_insert_duration_ms",
             unit:        "ms",
             description: "End-to-end duration of COPY + idempotent INSERT per batch");
-        FeaturesComputed     = _meter.CreateCounter<long>(
-            "features_computed_total",
-            unit:        "rows",
-            description: "Daily feature rows upserted per symbol");
     }
 
     public void Dispose() => _meter.Dispose();

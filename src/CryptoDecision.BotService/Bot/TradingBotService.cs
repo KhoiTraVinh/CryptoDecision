@@ -295,8 +295,9 @@ public sealed class TradingBotService(
         if (!opts.PaperMode)
             log.LogWarning(
                 "[TradingBot] LIVE MODE on {Exchange}: orders placed from here commit real funds. " +
-                "Capital ${Capital}, {Pct:P0} per position, up to {Max} positions per strategy.",
-                opts.Exchange, opts.CapitalUsd, opts.PositionPctOfCapital, opts.MaxOpenTradesPerStrategy);
+                "Capital ${Capital}, amount per trade ${Amount} (0 = risk-based), up to {Max} " +
+                "positions per strategy.",
+                opts.Exchange, opts.CapitalUsd, opts.FixedNotionalUsd, opts.MaxOpenTradesPerStrategy);
 
         // Each strategy is judged on the geometry it will actually place, not on
         // bot_config's take_profit_pct/stop_loss_pct.
@@ -584,7 +585,7 @@ public sealed class TradingBotService(
             // Geometry goes into the engine because the exchange-side OCO is armed inside it.
             // The entry path is written on the INSERT so the row never exists without it.
             var trade = await orderEngine.OpenPositionAsync(
-                opts.Symbol, strat, decision.Side, price, opts.CapitalUsd, opts.PositionPctOfCapital, ct,
+                opts.Symbol, strat, decision.Side, price, opts.CapitalUsd, ct,
                 decision.Geometry,
                 isReversal ? EntryPaths.HighVolumeReversal : decision.Flow?.EntryPath);
 

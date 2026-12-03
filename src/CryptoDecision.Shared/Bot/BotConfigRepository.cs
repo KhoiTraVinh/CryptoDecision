@@ -22,7 +22,7 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
     {
         const string sql = """
             SELECT enabled, paper_mode, symbol, exchange, active_strategies,
-                   capital_usd, max_open_trades_per_strategy, position_pct,
+                   capital_usd, max_open_trades_per_strategy,
                    take_profit_pct, stop_loss_pct, cooldown_seconds, max_hold_minutes,
                    COALESCE(high_volume_max_hold_minutes, 60) AS high_volume_max_hold_minutes,
                    COALESCE(high_volume_reversal_max_hold_minutes, 180) AS high_volume_reversal_max_hold_minutes,
@@ -52,7 +52,6 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
             ActiveStrategies         = ((string[])r.GetValue(r.GetOrdinal("active_strategies"))).ToList(),
             CapitalUsd               = r.GetDecimal(r.GetOrdinal("capital_usd")),
             MaxOpenTradesPerStrategy = r.GetInt32(r.GetOrdinal("max_open_trades_per_strategy")),
-            PositionPctOfCapital     = r.GetDecimal(r.GetOrdinal("position_pct")),
             TakeProfitPct            = r.GetDecimal(r.GetOrdinal("take_profit_pct")),
             StopLossPct              = r.GetDecimal(r.GetOrdinal("stop_loss_pct")),
             CooldownSeconds          = r.GetInt32(r.GetOrdinal("cooldown_seconds")),

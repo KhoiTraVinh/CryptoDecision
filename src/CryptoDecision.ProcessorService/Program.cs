@@ -27,15 +27,13 @@ try
     // ─── Settings ─────────────────────────────────────────────────────────────
     builder.Services.Configure<ConsumerSettings>(
         builder.Configuration.GetSection(ConsumerSettings.Section));
-    builder.Services.Configure<FeatureSettings>(
-        builder.Configuration.GetSection(FeatureSettings.Section));
+    builder.Services.Configure<PartitionSettings>(
+        builder.Configuration.GetSection(PartitionSettings.Section));
     builder.Services.Configure<FlowBarSettings>(
         builder.Configuration.GetSection(FlowBarSettings.Section));
 
-    // Validated before any worker runs. Both collections default to empty (the binder
+    // Validated before any worker runs. The collection defaults to empty (the binder
     // appends), so a missing section would idle the whole pipeline while reporting healthy.
-    builder.Configuration.GetSection(FeatureSettings.Section).Get<FeatureSettings>()
-        ?.Validate();
     builder.Configuration.GetSection(FlowBarSettings.Section).Get<FlowBarSettings>()
         ?.Validate();
 
@@ -57,7 +55,6 @@ try
     // ─── Repositories ─────────────────────────────────────────────────────────
     builder.Services.AddSingleton<DatabaseInitializer>();
     builder.Services.AddSingleton<TradeRepository>();
-    builder.Services.AddSingleton<FeatureRepository>();
 
     // ─── Health checks ─────────────────────────────────────────────────────────
     builder.Services.AddHealthChecks()
@@ -70,7 +67,7 @@ try
     // ─── Workers ─────────────────────────────────────────────────────────────
     builder.Services.AddHostedService<TradeProcessorWorker>();
     builder.Services.AddHostedService<KlineProcessorWorker>();
-    builder.Services.AddHostedService<FeatureAggregationWorker>();
+    builder.Services.AddHostedService<PartitionMaintenanceWorker>();
     builder.Services.AddHostedService<FlowBarAggregationWorker>();
     builder.Services.AddHostedService<HealthCheckHttpServer>();
 

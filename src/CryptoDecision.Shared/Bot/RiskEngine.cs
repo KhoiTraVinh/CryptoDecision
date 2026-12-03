@@ -138,11 +138,14 @@ public static class RiskEngine
         var strategyCount = Math.Max(1, opts.ActiveStrategies?.Count ?? 1);
         var maxConcurrent = strategyCount * Math.Max(1, opts.MaxOpenTradesPerStrategy);
 
-        // Notional per position, sized the way orders are: risk-based sizing uses
-        // capital × risk_pct / stop_pct, not position_pct.
-        var notionalPctPerPosition = geometry is { StopPct: > 0m } sized
-            ? opts.RiskPctPerTrade / sized.StopPct
-            : opts.PositionPctOfCapital;
+        // Notional per position, sized the way orders are (EntrySizing): the app's fixed
+        // amount when set, otherwise capital × risk_pct / stop_pct.
+        var stopPct = geometry?.StopPct ?? 0m;
+        var fixedAmount = opts.FixedNotionalUsd > 0m && opts.CapitalUsd > 0m;
+
+        var notionalPctPerPosition = fixedAmount
+            ? opts.FixedNotionalUsd / opts.CapitalUsd
+            : stopPct > 0m ? opts.RiskPctPerTrade / stopPct : 0m;
 
         var maxExposurePct = maxConcurrent * notionalPctPerPosition;
 
@@ -150,10 +153,10 @@ public static class RiskEngine
         var lever     = leverage > 0m ? leverage : 1m;
         var marginPct = maxExposurePct / lever;
 
-        var sizingBasis = geometry is { StopPct: > 0m } b
-            ? $"risk {opts.RiskPctPerTrade:P2} over a {b.StopPct:P2} stop = " +
-              $"{notionalPctPerPosition:P0} of capital per position"
-            : $"{opts.PositionPctOfCapital:P0} of capital per position";
+        var sizingBasis = fixedAmount
+            ? $"${opts.FixedNotionalUsd:F0} per trade = {notionalPctPerPosition:P0} of capital per position"
+            : $"risk {opts.RiskPctPerTrade:P2} over a {stopPct:P2} stop = " +
+              $"{notionalPctPerPosition:P0} of capital per position";
 
         if (marginPct > 1m)
         {

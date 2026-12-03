@@ -4,7 +4,7 @@ namespace CryptoDecision.ProcessorService.Persistence;
 
 /// <summary>
 /// Owns the base schema: trades (RANGE-partitioned daily by trade_time, so old days drop
-/// as whole partitions and recent-window queries prune), klines_1m and daily_feature_table,
+/// as whole partitions and recent-window queries prune) and klines_1m,
 /// plus the bot_config / bot_trades columns the bot selects by name. Everything is
 /// IF NOT EXISTS, so it is safe on a fresh volume and on a preserved one.
 /// </summary>
@@ -22,7 +22,6 @@ public sealed class DatabaseInitializer(
             await CreateExtensionsAsync(conn, ct);
             await CreateTradesTableAsync(conn, ct);
             await CreateKlinesTableAsync(conn, ct);
-            await CreateDailyFeatureTableAsync(conn, ct);
             await EnsureBotConfigColumnsAsync(conn, ct);
             await EnsureBotTradesAsync(conn, ct);
             await EnsureDailyPartitionsAsync(conn, ct);
@@ -109,27 +108,6 @@ public sealed class DatabaseInitializer(
             """, ct);
     }
 
-    private static async Task CreateDailyFeatureTableAsync(NpgsqlConnection conn, CancellationToken ct)
-    {
-        await Exec(conn, """
-            CREATE TABLE IF NOT EXISTS daily_feature_table (
-                id              BIGSERIAL      PRIMARY KEY,
-                symbol          VARCHAR(20)    NOT NULL,
-                date            DATE           NOT NULL,
-                return_24h      NUMERIC(10, 6) NOT NULL,   -- % return
-                volatility      NUMERIC(10, 6) NOT NULL,   -- (H-L)/O * 100
-                volume_change   NUMERIC(10, 6) NOT NULL,   -- % vs prior day
-                whale_count     INT            NOT NULL,   -- trades >100k USDT
-                total_volume    NUMERIC(30, 8) NOT NULL,
-                vwap            NUMERIC(20, 8) NOT NULL,
-                computed_at     TIMESTAMPTZ    NOT NULL DEFAULT now(),
-                UNIQUE (symbol, date)
-            );
-            CREATE INDEX IF NOT EXISTS ix_daily_feature_symbol_date
-                ON daily_feature_table (symbol, date DESC);
-            """, ct);
-    }
-
     /// <summary>
     /// Add bot_config columns the bot reads. BotConfigRepository selects them by name, so a
     /// missing one fails the whole config read and the bot never starts; mirroring them here
@@ -180,13 +158,8 @@ public sealed class DatabaseInitializer(
                         -- fails the entire config read, and the bot polls every five
                         -- seconds forever without ever starting.
                         ADD COLUMN IF NOT EXISTS max_open_high_volume INTEGER NOT NULL DEFAULT 1,
-                        -- Ceiling across ALL strategies. Mirrored from sql/033 for the
-                        -- reason in this method's summary: BotConfigRepository selects it
-                        -- by name, so a database without it fails the whole config read
-                        -- and the bot never starts.
-                        ADD COLUMN IF NOT EXISTS max_open_total INTEGER NOT NULL DEFAULT 5,
                         -- Separate leash for the LONG side of a waiver entry. Selected
-                        -- by name in BotConfigRepository like the two above, so a
+                        -- by name in BotConfigRepository like the one above, so a
                         -- database without it fails the whole config read and the bot
                         -- never starts — which is why it is mirrored here and not left
                         -- to a migration file alone.
@@ -221,14 +194,12 @@ public sealed class DatabaseInitializer(
                 opened_at    TIMESTAMPTZ    NOT NULL DEFAULT NOW(),
                 closed_at    TIMESTAMPTZ,
                 close_reason TEXT,
-                strategy     TEXT           NOT NULL DEFAULT 'UNKNOWN',
-                peak_price   NUMERIC(20, 8)
+                strategy     TEXT           NOT NULL DEFAULT 'UNKNOWN'
             );
             """, ct);
 
         await Exec(conn, """
             ALTER TABLE bot_trades
-                ADD COLUMN IF NOT EXISTS peak_price     NUMERIC(20, 8),
                 ADD COLUMN IF NOT EXISTS mode           TEXT NOT NULL DEFAULT 'PAPER',
                 ADD COLUMN IF NOT EXISTS exchange       TEXT NOT NULL DEFAULT 'BINANCE',
                 ADD COLUMN IF NOT EXISTS entry_order_id TEXT,

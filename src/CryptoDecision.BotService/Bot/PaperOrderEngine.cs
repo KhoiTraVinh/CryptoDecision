@@ -1,4 +1,3 @@
-using CryptoDecision.BotService.Infrastructure;
 using CryptoDecision.Shared.Bot;
 using CryptoDecision.Shared.Signals;
 
@@ -11,11 +10,11 @@ namespace CryptoDecision.BotService.Bot;
 public interface IOrderEngine
 {
     /// <param name="geometry">
-    /// Stop and target for this entry, or null for the configured percentages. Passed into
+    /// Stop and target for this entry. Required: an entry without one is refused. Passed into
     /// the engine because the exchange-side OCO is armed inside OpenPositionAsync and must
     /// guard the same levels the bot watches.
     /// </param>
-    Task<BotTrade> OpenPositionAsync(string symbol, string strategy, string side, decimal price, decimal capitalUsd, decimal positionPct, CancellationToken ct, StopGeometry? geometry = null, string? entryPath = null);
+    Task<BotTrade> OpenPositionAsync(string symbol, string strategy, string side, decimal price, decimal capitalUsd, CancellationToken ct, StopGeometry? geometry = null, string? entryPath = null);
     Task<BotTrade> CloseTradeAsync(BotTrade trade, decimal exitPrice, string reason, CancellationToken ct);
 
     /// <summary>
@@ -47,7 +46,6 @@ public interface IOrderEngine
 /// </summary>
 public sealed class PaperOrderEngine(
     BotRepository      repo,
-    IFeatureRepository featureRepo,
     BotStateService    state,
     CryptoDecision.BotService.Exchanges.OkxOptions okxOptions,
     // Read-only, for the real top of book. See FillPriceAsync.
@@ -112,17 +110,16 @@ public sealed class PaperOrderEngine(
 
     public async Task<BotTrade> OpenPositionAsync(
         string symbol, string strategy, string side, decimal price, decimal capitalUsd,
-        decimal positionPct, CancellationToken ct,
+        CancellationToken ct,
         StopGeometry? geometry = null,
         string? entryPath = null)
     {
         // Same sizing call as the live engine, including the per-order ceiling, so a paper
         // run rehearses the live one.
-        var sized = await EntrySizing.ResolveAsync(
-            featureRepo, symbol, capitalUsd, positionPct, state.Options.RiskPctPerTrade,
-            okxOptions.MaxOrderNotionalUsd, geometry, state.Options.FixedNotionalUsd, ct);
+        var sized = EntrySizing.Resolve(
+            capitalUsd, state.Options.RiskPctPerTrade, okxOptions.MaxOrderNotionalUsd,
+            geometry, state.Options.FixedNotionalUsd);
 
-        var size     = sized.Size;
         var notional = sized.NotionalUsd;
 
         if (sized.CapBound)
@@ -139,12 +136,6 @@ public sealed class PaperOrderEngine(
         // Notional is the position's value; the fee is a separate cost, as in the live engine.
         var filledNotional = Math.Round(qty * price, 4);
         var entryFee       = Math.Round(filledNotional * EntryFeeRate, 8);
-        // Only fires on the fallback sizing path; risk-based sizing reports 1.0.
-        if (size.VolatilityScalar < 1.0)
-            log.LogInformation(
-                "[PaperBot] Vol-adjusted size: scalar={Scalar:P0} notional={Notional}",
-                size.VolatilityScalar, notional);
-
         var trade = new BotTrade
         {
             Symbol      = symbol,

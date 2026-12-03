@@ -131,12 +131,6 @@ public sealed record BotOptions
     /// </summary>
     public int          HighVolumeTpLockMinutes  { get; set; } = 240;
 
-    /// <remarks>
-    /// Only used when a strategy supplies no stop distance, and by RiskEngine's exposure
-    /// estimate. Otherwise <see cref="RiskPctPerTrade"/> decides the notional.
-    /// </remarks>
-    public decimal PositionPctOfCapital{ get; set; } = 0.10m;   // 10% per trade (1/10th)
-
     /// <summary>
     /// Fraction of capital to lose if the stop is hit: the sizing rule whenever the strategy
     /// supplies a stop distance. Okx:MaxOrderNotionalUsd can only lower the result.
