@@ -561,7 +561,7 @@ public sealed class EsportsEntryWorker(
             if (sold.Contains(p.TokenId)) continue;
 
             var exchange = clob.ExchangeAddressFor(p.TokenId, market.NegRisk);
-            if (!await ExchangeMayMoveOutcomeTokensAsync(exchange, address, ct)) continue;
+            if (!await ExchangeMayMoveOutcomeTokensAsync(clob.OutcomeTokenContractFor(p.TokenId), exchange, address, ct)) continue;
 
             var index = market.TokenIds.ToList().IndexOf(p.TokenId);
             var outcome = index >= 0 && index < market.Outcomes.Count ? market.Outcomes[index] : p.Outcome;
@@ -605,28 +605,30 @@ public sealed class EsportsEntryWorker(
     /// sell needs and a buy does not. Read on-chain and cached for ten minutes, so granting
     /// it takes effect without a restart.
     ///
-    /// Measured 2026-12-04: granted to the v1 and neg-risk exchanges (from earlier manual
-    /// sales on the site) but NOT to exchangeV3, which settles every v2 market - and every
-    /// Dota 2 entry since 2026-12-03 was on a v2 market. Without this check each of those
-    /// sells would be posted, rejected, and retried for nothing.
+    /// The approval lives on the contract that HOLDS the token, and v1 and v2 tokens live
+    /// on different contracts (see PolymarketOptions.V2ConditionalTokensAddress). The first
+    /// build asked the classic contract about v2 tokens and read "not approved" for an
+    /// exchange that had been approved all along, so it would never have sold a single
+    /// Dota 2 position placed after 2026-12-03.
     /// </summary>
-    private async Task<bool> ExchangeMayMoveOutcomeTokensAsync(string exchange, string owner, CancellationToken ct)
+    private async Task<bool> ExchangeMayMoveOutcomeTokensAsync(string tokenContract, string exchange, string owner, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
-        if (_approvals.TryGetValue(exchange, out var c) && now - c.At < TimeSpan.FromMinutes(10)) return c.Approved;
+        var key = tokenContract + "|" + exchange;
+        if (_approvals.TryGetValue(key, out var c) && now - c.At < TimeSpan.FromMinutes(10)) return c.Approved;
 
-        var approved = await chain.IsApprovedForAllAsync(_opt.ConditionalTokensAddress, owner, exchange, ct);
+        var approved = await chain.IsApprovedForAllAsync(tokenContract, owner, exchange, ct);
         if (approved is null) return false;   // no RPC answered: try again next sync, cache nothing
 
-        _approvals[exchange] = (approved.Value, now);
+        _approvals[key] = (approved.Value, now);
 
         if (!approved.Value && now - _approvalWarnedAt > TimeSpan.FromHours(1))
         {
             _approvalWarnedAt = now;
             log.LogWarning(
-                "Take-profit skipped: exchange {Exchange} is not approved to move this wallet's outcome tokens. " +
-                "Selling any position on a new (v2) market once on polymarket.com grants it; the bot picks it up within ten minutes",
-                exchange);
+                "Take-profit skipped: exchange {Exchange} is not approved on token contract {TokenContract} to move this wallet's outcome tokens. " +
+                "Selling a position of that market version once on polymarket.com grants it; the bot picks it up within ten minutes",
+                exchange, tokenContract);
         }
 
         return approved.Value;

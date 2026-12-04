@@ -242,6 +242,15 @@ public sealed class PolymarketOptions
     public string ConditionalTokensAddress { get; set; } = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045";
 
     /// <summary>
+    /// The ERC-1155 contract that holds the outcome tokens of v2 markets - NOT
+    /// <see cref="ConditionalTokensAddress"/>. Found 2026-12-04 from the TransferSingle log
+    /// of a v2 fill: the wallet held 50 shares here and zero on the classic contract.
+    /// Checking approval on the classic contract for a v2 token reads "not approved"
+    /// forever, which is exactly what the first take-profit build did.
+    /// </summary>
+    public string V2ConditionalTokensAddress { get; set; } = "0x006f54f7f9a22e0000cc2ab60031000000ae9fef";
+
+    /// <summary>
     /// Per-game arming ceilings as "Game=price" pairs. CS2 and Valorant collapse in one step
     /// when a map ends; LoL and Dota bleed out over minutes, so a higher ceiling is useful.
     /// Unmatched games fall back to <see cref="ArmBelowAsk"/>.

@@ -556,6 +556,8 @@ services:
       Polymarket__ExchangeAddress:        "${POLY_EXCHANGE_ADDRESS:-0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E}"
       Polymarket__NegRiskExchangeAddress: "${POLY_NEGRISK_EXCHANGE_ADDRESS:-0xC5d563A36AE78145C45a50134d48A1215220f80a}"
       Polymarket__V2ExchangeAddress:      "${POLY_V2_EXCHANGE_ADDRESS:-0xe3333700cA9d93003F00f0F71f8515005F6c00Aa}"
+      # Hop dong ERC-1155 giu token cua thi truong v2 (KHAC hop dong Conditional Tokens cu).
+      Polymarket__V2ConditionalTokensAddress: "${POLY_V2_CTF_ADDRESS:-0x006f54f7f9a22e0000cc2ab60031000000ae9fef}"
     restart: unless-stopped
 
   # ── Cloudflare tunnel: publishes the client API to the customer's phone ─────

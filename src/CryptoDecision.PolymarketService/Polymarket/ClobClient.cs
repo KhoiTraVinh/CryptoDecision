@@ -358,6 +358,13 @@ public sealed class ClobClient(
     /// <summary>The exchange an order on this token is signed against and settled by.</summary>
     public string ExchangeAddressFor(string tokenId, bool negRisk) => ExchangeFor(tokenId, negRisk).Address;
 
+    /// <summary>
+    /// The ERC-1155 contract that actually holds this outcome token. v2 markets moved their
+    /// tokens to a new contract along with the new exchange, so the version decides both.
+    /// </summary>
+    public string OutcomeTokenContractFor(string tokenId) =>
+        IsV2Token(tokenId) ? _opt.V2ConditionalTokensAddress : _opt.ConditionalTokensAddress;
+
     private async Task<OrderResult> PlaceRestingAsync(string tokenId, decimal price, decimal shares, bool negRisk, bool sell, CancellationToken ct)
     {
         if (_signer is null || _creds is null) return new OrderResult(false, 0, 0, null, "not connected");
