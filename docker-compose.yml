@@ -508,6 +508,12 @@ services:
       # Game duoc phep dat lai lenh sau khi SAN tu huy, vd "Dota 2,LoL".
       # De trong = tat han co che. Chi mo cho game co ti le thang khong duoi hoa von.
       Polymarket__ReArmGamesCsv:   "${POLY_REARM_GAMES:-}"
+
+      # Chot loi theo bac thang. De trong POLY_TP_GAMES = tat, giu toi khi tran ket thuc.
+      # Bac "gia:ti le" tinh tren so share goc, vd "0.90:0.5" hoac "0.80:0.25,0.90:0.25".
+      # Lenh ban can san duoc quyen chuyen token ket qua (khac lenh mua) - bot tu kiem tra.
+      Polymarket__TakeProfitGamesCsv:  "${POLY_TP_GAMES:-}"
+      Polymarket__TakeProfitLadderCsv: "${POLY_TP_LADDER:-}"
       Polymarket__ScanIntervalSeconds: "${POLY_SCAN_SECONDS:-5}"
       # Giu true. Tach dong tien cua @greenworld theo so phe nam trong mot market:
       # 25 market om ca hai phe @1c tra ve +$3.243, con 2.139 market chi mot phe lo

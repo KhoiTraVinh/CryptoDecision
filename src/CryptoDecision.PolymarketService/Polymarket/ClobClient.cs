@@ -339,24 +339,51 @@ public sealed class ClobClient(
     /// entire strategy. Returns as soon as the CLOB accepts it; filling may take minutes
     /// or never happen.
     /// </summary>
-    public async Task<OrderResult> PlaceRestingBuyAsync(string tokenId, decimal price, decimal shares, bool negRisk, CancellationToken ct)
+    public Task<OrderResult> PlaceRestingBuyAsync(string tokenId, decimal price, decimal shares, bool negRisk, CancellationToken ct) =>
+        PlaceRestingAsync(tokenId, price, shares, negRisk, sell: false, ct);
+
+    /// <summary>
+    /// Rests a good-til-cancelled SELL of <paramref name="shares"/> we already hold, at
+    /// <paramref name="price"/> or better. Same signing and posting path as a buy - only
+    /// the side and which leg is collateral change - so a sell inherits everything the
+    /// buy path has already been proven against on mainnet.
+    ///
+    /// A sell needs a permission a buy does not: the exchange must be approved to move
+    /// our OUTCOME tokens (ERC-1155 setApprovalForAll on Conditional Tokens), not just to
+    /// spend pUSD. Check <see cref="ExchangeAddressFor"/> against the chain first.
+    /// </summary>
+    public Task<OrderResult> PlaceRestingSellAsync(string tokenId, decimal price, decimal shares, bool negRisk, CancellationToken ct) =>
+        PlaceRestingAsync(tokenId, price, shares, negRisk, sell: true, ct);
+
+    /// <summary>The exchange an order on this token is signed against and settled by.</summary>
+    public string ExchangeAddressFor(string tokenId, bool negRisk) => ExchangeFor(tokenId, negRisk).Address;
+
+    private async Task<OrderResult> PlaceRestingAsync(string tokenId, decimal price, decimal shares, bool negRisk, bool sell, CancellationToken ct)
     {
         if (_signer is null || _creds is null) return new OrderResult(false, 0, 0, null, "not connected");
 
         var tick = await GetTickSizeAsync(tokenId, ct);
         var (priceDecimals, amountDecimals) = RoundingFor(tick);
 
-        // Round the limit DOWN to the tick. A resting bid is a price we are willing to be
-        // filled at, and rounding up would quietly pay more than the level the strategy
-        // was measured on.
-        var limit = Math.Max(tick, Math.Floor(price / tick) * tick);
+        // Round the limit AGAINST ourselves never: a bid rounds DOWN, so it never pays
+        // more than the level the strategy was measured on, and an ask rounds UP, so it
+        // never sells for less than the level the take-profit was measured on.
+        var limit = sell
+            ? Math.Min(1m - tick, Math.Ceiling(price / tick) * tick)
+            : Math.Max(tick, Math.Floor(price / tick) * tick);
         limit = Math.Round(limit, priceDecimals, MidpointRounding.AwayFromZero);
 
-        // Size is always 2dp on Polymarket, rounded down so we never overspend.
+        // Size is always 2dp on Polymarket, rounded down: never spend, or sell, more than
+        // we meant to.
         var size = Math.Floor(shares * 100m) / 100m;
         if (size <= 0) return new OrderResult(false, 0, 0, null, "size rounded to zero");
 
-        var makerUsd = Math.Round(size * limit, amountDecimals, MidpointRounding.AwayFromZero);
+        // The collateral leg. For a sell it is rounded DOWN: it is the least we accept,
+        // and asking for a fraction of a cent more than size*limit would make the amounts
+        // imply a price above our own limit.
+        var usd = sell
+            ? Math.Floor(size * limit * Pow10(amountDecimals)) / Pow10(amountDecimals)
+            : Math.Round(size * limit, amountDecimals, MidpointRounding.AwayFromZero);
 
         var exchange = ExchangeFor(tokenId, negRisk);
 
@@ -374,9 +401,10 @@ public sealed class ClobClient(
                 ? HolderAddress
                 : _signer.Address,
             TokenId = tokenId,
-            MakerAmount = ToBaseUnits(makerUsd),   // collateral we hand over
-            TakerAmount = ToBaseUnits(size),       // shares we receive
-            SideCode = 0,
+            // The maker leg is what we hand over: collateral on a buy, shares on a sell.
+            MakerAmount = ToBaseUnits(sell ? size : usd),
+            TakerAmount = ToBaseUnits(sell ? usd : size),
+            SideCode = sell ? 1 : 0,
             SignatureType = _opt.SignatureType,
             Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
         };
@@ -560,6 +588,13 @@ public sealed class ClobClient(
     /// ROUNDING_CONFIG. Exceeding them makes the signed amounts disagree with what the
     /// exchange recomputes, and the order is rejected.
     /// </summary>
+    private static decimal Pow10(int n)
+    {
+        var v = 1m;
+        for (var i = 0; i < n; i++) v *= 10m;
+        return v;
+    }
+
     private static (int Price, int Amount) RoundingFor(decimal tick) => tick switch
     {
         >= 0.1m    => (1, 3),

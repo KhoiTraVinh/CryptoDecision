@@ -23,6 +23,39 @@ public sealed class DataApiClient(
     /// than returning an empty list: "the API is down" and "you own nothing" must not
     /// look the same to the caller, or a blip turns into a wave of duplicate entries.
     /// </summary>
+    /// <summary>
+    /// Tokens this wallet has ever SOLD, from the most recent page of its activity feed.
+    /// Null when the feed cannot be read: the caller is deciding whether a take-profit has
+    /// already happened, and an unknown answer must stop it rather than permit a second one.
+    /// The activity feed is used, not the trade tape, because the tape omits maker fills -
+    /// and a resting take-profit is always the maker.
+    /// </summary>
+    public async Task<HashSet<string>?> GetSoldTokenIdsAsync(string address, CancellationToken ct)
+    {
+        try
+        {
+            var url = $"{_opt.DataApiUrl}/v2/activity?user={Uri.EscapeDataString(address)}&limit=500";
+            using var response = await http.GetAsync(url, ct);
+            response.EnsureSuccessStatusCode();
+
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                return null;
+
+            var sold = new HashSet<string>();
+            foreach (var a in data.EnumerateArray())
+                if (Str(a, "type") == "TRADE" && Str(a, "side") == "SELL" && Str(a, "token_id") is { Length: > 0 } token)
+                    sold.Add(token);
+
+            return sold;
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "Activity read failed; no take-profit this sync");
+            return null;
+        }
+    }
+
     public async Task<IReadOnlyList<ExchangePosition>> GetPositionsAsync(string address, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(address)) return [];

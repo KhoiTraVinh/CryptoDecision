@@ -61,16 +61,28 @@ public sealed class EsportsEntryWorker(
     /// <summary>Polymarket rejects orders under 5 shares.</summary>
     private const decimal MinOrderShares = 5m;
 
+    /// <summary>When a take-profit ladder was last attempted per token; see PlaceTakeProfitsAsync.</summary>
+    private readonly Dictionary<string, DateTimeOffset> _takeProfitAt = [];
+
+    /// <summary>Per exchange: may it move our outcome tokens, and when that was last read.</summary>
+    private readonly Dictionary<string, (bool Approved, DateTimeOffset At)> _approvals = new(StringComparer.OrdinalIgnoreCase);
+
+    private DateTimeOffset _approvalWarnedAt = DateTimeOffset.MinValue;
+
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         // Also fills the array defaults; see the binding note on PolymarketOptions.
         _opt.Validate();
 
         log.LogInformation(
-            "Esports entry bot starting. Mode={Mode} Stake={Stake} Levels=[{Levels}] MinVolume=${Volume} Games=[{Games}] DailyCap=${Cap} BothSides={Both}",
+            "Esports entry bot starting. Mode={Mode} Stake={Stake} Levels=[{Levels}] MinVolume=${Volume} Games=[{Games}] DailyCap=${Cap} BothSides={Both} TakeProfit={TakeProfit}",
             _opt.DryRun ? "DRY RUN (no orders sent)" : "LIVE (real money)",
             _opt.StakeSummary(), string.Join(", ", _opt.EntryPrices), _opt.MinVolumeUsd,
-            string.Join(", ", _opt.Games), _opt.MaxDailyUsd, _opt.RestBothSides);
+            string.Join(", ", _opt.Games), _opt.MaxDailyUsd, _opt.RestBothSides,
+            _opt.TakeProfitGames.Count == 0
+                ? "off (hold to resolution)"
+                : string.Join(", ", _opt.TakeProfitGames) + ": " +
+                  string.Join(" + ", _opt.TakeProfitLadder.Select(r => $"{r.Fraction:P0} @ {r.Price}")));
 
         log.LogInformation("Arming thresholds: {Arm}", _opt.ArmSummary());
 
@@ -421,6 +433,8 @@ public sealed class EsportsEntryWorker(
 
         var ok = true;
         var ordersRead = false;
+        var sellTokens = new HashSet<string>();
+        var positions = new List<ExchangePosition>();
 
         // ORDER MATTERS: book first, positions second, so the position snapshot is newer. A
         // fill between the two reads then appears as a held position, not as a cancel.
@@ -431,6 +445,9 @@ public sealed class EsportsEntryWorker(
 
             foreach (var o in orders)
             {
+                // A resting take-profit. Tracked apart from the buys so nothing that manages
+                // entries - re-arm, the finished-market cancel - ever touches it.
+                if (o.Side == "SELL") { sellTokens.Add(o.TokenId); continue; }
                 if (o.Side != "BUY") continue;
                 _restingOrders[o.Id] = o.TokenId;
                 _placed.Add(Key(o.TokenId, o.Price));
@@ -456,6 +473,7 @@ public sealed class EsportsEntryWorker(
             {
                 _committedSide[p.ConditionId] = p.TokenId;
                 held.Add(p.TokenId);
+                positions.Add(p);
 
                 // Block every level on a held token: a position does not say which level
                 // bought it, and re-buying after a restart is the worse failure.
@@ -473,9 +491,12 @@ public sealed class EsportsEntryWorker(
         // Re-arming needs both reads; half a picture risks a double buy.
         var rearmed = ordersRead && heldIsComplete ? ReleaseVanishedOrders(held) : 0;
 
+        // Same rule as re-arming: a sell decided on half a picture can sell twice.
+        var takeProfits = ordersRead && heldIsComplete ? await PlaceTakeProfitsAsync(address, positions, sellTokens, ct) : 0;
+
         log.LogInformation(
-            "Exchange sync: {Resting} resting orders, {Markets} markets blocked from re-entry, {Rearmed} re-armed, {Pending} awaiting a second look",
-            _restingOrders.Count, _committedSide.Count, rearmed, _missingOnce.Count);
+            "Exchange sync: {Resting} resting orders, {Markets} markets blocked from re-entry, {Rearmed} re-armed, {Pending} awaiting a second look, {TakeProfitResting} take-profit tokens resting, {TakeProfitPlaced} take-profit sells placed",
+            _restingOrders.Count, _committedSide.Count, rearmed, _missingOnce.Count, sellTokens.Count, takeProfits);
 
         // Only advance the clock on a clean sync, so a failure retries next cycle.
         if (ok) _syncedAt = DateTimeOffset.UtcNow;
@@ -492,6 +513,125 @@ public sealed class EsportsEntryWorker(
     ///
     /// Orders we cancel ourselves are dropped from the map when the cancel is issued.
     /// </summary>
+    /// <summary>
+    /// Places the take-profit ladder on every held position in a take-profit game whose buy
+    /// has finished filling. Each rung is a separate resting sell sized off the position as
+    /// it stands - which is the original size, because a ladder is only ever placed on a
+    /// token that has never been sold.
+    ///
+    /// The rule that matters is "never twice". A ladder is skipped when a sell for the token
+    /// is already resting, when the wallet's activity shows any sale of it, when one was
+    /// placed in the last half hour (the open-order read can lag), and when the sale history
+    /// cannot be read at all. A rung the exchange cancels unfilled leaves no sale behind, so
+    /// the ladder is placed again - the one case where re-placing is correct.
+    /// </summary>
+    private async Task<int> PlaceTakeProfitsAsync(
+        string address, IReadOnlyList<ExchangePosition> positions, IReadOnlySet<string> sellTokens, CancellationToken ct)
+    {
+        if (_opt.TakeProfitGames.Count == 0 || _opt.DryRun) return 0;
+
+        var now = DateTimeOffset.UtcNow;
+        var stillBuying = _restingOrders.Values.ToHashSet();
+        var candidates = new List<(ExchangePosition Position, EsportsMarket Market)>();
+
+        foreach (var p in positions)
+        {
+            if (sellTokens.Contains(p.TokenId)) continue;
+            // Sized off the full position, so wait until the buy has stopped filling.
+            if (stillBuying.Contains(p.TokenId)) continue;
+            if (_takeProfitAt.TryGetValue(p.TokenId, out var at) && now - at < TimeSpan.FromMinutes(30)) continue;
+
+            // Game and neg-risk come from the live scan. A market no longer in it is over,
+            // and there is nothing left to sell into.
+            var market = _markets.FirstOrDefault(m => m.TokenIds.Contains(p.TokenId));
+            if (market is null || !_opt.TakeProfitGames.Contains(market.Game)) continue;
+
+            candidates.Add((p, market));
+        }
+
+        if (candidates.Count == 0) return 0;
+
+        var sold = await dataApi.GetSoldTokenIdsAsync(address, ct);
+        if (sold is null) return 0;
+
+        var placed = 0;
+
+        foreach (var (p, market) in candidates)
+        {
+            if (sold.Contains(p.TokenId)) continue;
+
+            var exchange = clob.ExchangeAddressFor(p.TokenId, market.NegRisk);
+            if (!await ExchangeMayMoveOutcomeTokensAsync(exchange, address, ct)) continue;
+
+            var index = market.TokenIds.ToList().IndexOf(p.TokenId);
+            var outcome = index >= 0 && index < market.Outcomes.Count ? market.Outcomes[index] : p.Outcome;
+
+            // Backed off whatever happens below: a rejection retries in half an hour rather
+            // than every sync.
+            _takeProfitAt[p.TokenId] = now;
+
+            foreach (var (price, fraction) in _opt.TakeProfitLadder)
+            {
+                var shares = Math.Floor(p.Size * fraction * 100m) / 100m;
+                if (shares < MinOrderShares)
+                {
+                    log.LogInformation(
+                        "Take-profit rung {Price} skipped for {Outcome}: {Fraction:P0} of {Held} shares is {Shares}, under the {Min}-share minimum | {Question}",
+                        price, outcome, fraction, p.Size, shares, MinOrderShares, market.Question);
+                    continue;
+                }
+
+                var result = await clob.PlaceRestingSellAsync(p.TokenId, price, shares, market.NegRisk, ct);
+                if (result.Ok)
+                {
+                    placed++;
+                    log.LogInformation(
+                        "TAKE-PROFIT SELL {Shares} x {Outcome} @ {Price} ({Fraction:P0} of {Held} held) | {Game} | order {OrderId} | {Question}",
+                        shares, outcome, price, fraction, p.Size, market.Game, result.OrderId, market.Question);
+                }
+                else
+                {
+                    log.LogWarning("Take-profit sell rejected for {Outcome} @ {Price} on {Question}: {Error}",
+                        outcome, price, market.Question, result.Error);
+                }
+            }
+        }
+
+        return placed;
+    }
+
+    /// <summary>
+    /// Whether the exchange may transfer this wallet's outcome tokens - the permission a
+    /// sell needs and a buy does not. Read on-chain and cached for ten minutes, so granting
+    /// it takes effect without a restart.
+    ///
+    /// Measured 2026-12-04: granted to the v1 and neg-risk exchanges (from earlier manual
+    /// sales on the site) but NOT to exchangeV3, which settles every v2 market - and every
+    /// Dota 2 entry since 2026-12-03 was on a v2 market. Without this check each of those
+    /// sells would be posted, rejected, and retried for nothing.
+    /// </summary>
+    private async Task<bool> ExchangeMayMoveOutcomeTokensAsync(string exchange, string owner, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (_approvals.TryGetValue(exchange, out var c) && now - c.At < TimeSpan.FromMinutes(10)) return c.Approved;
+
+        var approved = await chain.IsApprovedForAllAsync(_opt.ConditionalTokensAddress, owner, exchange, ct);
+        if (approved is null) return false;   // no RPC answered: try again next sync, cache nothing
+
+        _approvals[exchange] = (approved.Value, now);
+
+        if (!approved.Value && now - _approvalWarnedAt > TimeSpan.FromHours(1))
+        {
+            _approvalWarnedAt = now;
+            log.LogWarning(
+                "Take-profit skipped: exchange {Exchange} is not approved to move this wallet's outcome tokens. " +
+                "Selling any position on a new (v2) market once on polymarket.com grants it; the bot picks it up within ten minutes",
+                exchange);
+        }
+
+        return approved.Value;
+    }
+
     private int ReleaseVanishedOrders(IReadOnlySet<string> heldTokens)
     {
         if (_opt.ReArmGames.Count == 0) { _ourOrders.Clear(); _missingOnce.Clear(); return 0; }

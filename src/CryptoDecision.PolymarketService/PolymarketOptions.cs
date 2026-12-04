@@ -208,6 +208,40 @@ public sealed class PolymarketOptions
     public HashSet<string> ReArmGames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Games whose positions get a take-profit ladder, e.g. <c>"Dota 2"</c>. Empty turns the
+    /// whole sell path off and the bot is buy-and-hold, as it was before 2026-12-04.
+    ///
+    /// Measured 2026-12-04 on 1,544 Dota 2 positions bought at 1c (ours and @greenworld's):
+    /// of those that ever traded at 0.80, 84.6% won; at 0.90, 91.7%; at 0.95, 100%. So a
+    /// take-profit is roughly break-even against holding - within about one trade either
+    /// way over the whole sample. What it buys is lower variance, not higher expectancy:
+    /// a comeback to 0.90 that then throws is locked in instead of going to zero. Below
+    /// 0.80 holding wins clearly (by 9-21 cents a share), so no rung should sit there.
+    /// </summary>
+    public string TakeProfitGamesCsv { get; set; } = "";
+
+    /// <summary>Parsed form of <see cref="TakeProfitGamesCsv"/>.</summary>
+    public HashSet<string> TakeProfitGames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Take-profit rungs as <c>price:fraction</c> pairs, e.g. <c>"0.90:0.5"</c> or
+    /// <c>"0.80:0.25,0.90:0.25"</c>. Each fraction is of the position as first filled, and
+    /// each rung is its own resting sell placed the moment the buy completes - so a rung
+    /// fills whenever the market trades through it, with no reaction time involved.
+    /// The fractions must sum to at most 1; whatever is left rides to resolution.
+    /// </summary>
+    public string TakeProfitLadderCsv { get; set; } = "";
+
+    /// <summary>Parsed form of <see cref="TakeProfitLadderCsv"/>, cheapest rung first.</summary>
+    public List<(decimal Price, decimal Fraction)> TakeProfitLadder { get; } = [];
+
+    /// <summary>
+    /// Polymarket's Conditional Tokens (ERC-1155) contract on Polygon. A sell needs the
+    /// exchange approved here to move our outcome tokens - a permission a buy never needs.
+    /// </summary>
+    public string ConditionalTokensAddress { get; set; } = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045";
+
+    /// <summary>
     /// Per-game arming ceilings as "Game=price" pairs. CS2 and Valorant collapse in one step
     /// when a map ends; LoL and Dota bleed out over minutes, so a higher ceiling is useful.
     /// Unmatched games fall back to <see cref="ArmBelowAsk"/>.
@@ -391,6 +425,45 @@ public sealed class PolymarketOptions
             if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
                 throw new InvalidOperationException(
                     $"Polymarket:StakeByGameCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
+
+        if (TakeProfitGames.Count == 0 && !string.IsNullOrWhiteSpace(TakeProfitGamesCsv))
+            foreach (var name in TakeProfitGamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                TakeProfitGames.Add(name);
+
+        foreach (var game in TakeProfitGames)
+            if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    $"Polymarket:TakeProfitGamesCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
+
+        if (TakeProfitLadder.Count == 0 && !string.IsNullOrWhiteSpace(TakeProfitLadderCsv))
+        {
+            foreach (var pair in TakeProfitLadderCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var parts = pair.Split(':', StringSplitOptions.TrimEntries);
+                if (parts.Length != 2
+                    || !decimal.TryParse(parts[0], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var price)
+                    || !decimal.TryParse(parts[1], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var fraction))
+                    throw new InvalidOperationException($"Polymarket:TakeProfitLadderCsv has \"{pair}\", expected price:fraction");
+
+                if (price is <= 0m or >= 1m)
+                    throw new InvalidOperationException($"Polymarket:TakeProfitLadderCsv has price {price}; must be in (0, 1)");
+                if (fraction is <= 0m or > 1m)
+                    throw new InvalidOperationException($"Polymarket:TakeProfitLadderCsv has fraction {fraction}; must be in (0, 1]");
+
+                TakeProfitLadder.Add((price, fraction));
+            }
+
+            TakeProfitLadder.Sort((a, b) => a.Price.CompareTo(b.Price));
+        }
+
+        if (TakeProfitLadder.Sum(r => r.Fraction) > 1m)
+            throw new InvalidOperationException(
+                $"Polymarket:TakeProfitLadderCsv fractions sum to {TakeProfitLadder.Sum(r => r.Fraction)}; must be at most 1");
+
+        // Games without a ladder would silently sell nothing - the failure that looks like a
+        // working feature. Refuse it where the setting is visible.
+        if (TakeProfitGames.Count > 0 && TakeProfitLadder.Count == 0)
+            throw new InvalidOperationException("Polymarket:TakeProfitGamesCsv is set but TakeProfitLadderCsv is empty");
 
         if (ReArmGames.Count == 0 && !string.IsNullOrWhiteSpace(ReArmGamesCsv))
             foreach (var name in ReArmGamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))

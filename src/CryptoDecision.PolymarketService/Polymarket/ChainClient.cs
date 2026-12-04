@@ -185,6 +185,16 @@ public sealed class ChainClient(
         }
     }
 
+    /// <summary>
+    /// ERC-1155 <c>isApprovedForAll(owner, operator)</c>. Null when no RPC answered, which a
+    /// caller must treat as "unknown", never as "no".
+    /// </summary>
+    public async Task<bool?> IsApprovedForAllAsync(string token, string owner, string operatorAddress, CancellationToken ct)
+    {
+        var value = await CallBigAsync(token, "0xe985e9c5" + Pad(owner) + Pad(operatorAddress), ct);
+        return value is null ? null : !value.Value.IsZero;
+    }
+
     private static string Pad(string address) =>
         address.Replace("0x", string.Empty, StringComparison.OrdinalIgnoreCase).ToLowerInvariant().PadLeft(64, '0');
 }
