@@ -61,8 +61,17 @@ public sealed class EsportsEntryWorker(
     /// <summary>Polymarket rejects orders under 5 shares.</summary>
     private const decimal MinOrderShares = 5m;
 
-    /// <summary>When a take-profit ladder was last attempted per token; see PlaceTakeProfitsAsync.</summary>
+    /// <summary>When a take-profit sell for a token was last REJECTED; retried after two minutes, not every sync.</summary>
     private readonly Dictionary<string, DateTimeOffset> _takeProfitAt = [];
+
+    /// <summary>
+    /// Shares this process has put up for sale, per token and rung price. The guard against
+    /// selling a rung twice: once a rung fills, its order leaves the book immediately, but the
+    /// activity feed and the position feed can take a while to show the sale. Without this
+    /// ledger that gap reads as "rung not placed" and the rung is sold again out of the
+    /// share that was meant to ride to resolution.
+    /// </summary>
+    private readonly Dictionary<string, Dictionary<decimal, decimal>> _takeProfitPlaced = [];
 
     /// <summary>Per exchange: may it move our outcome tokens, and when that was last read.</summary>
     private readonly Dictionary<string, (bool Approved, DateTimeOffset At)> _approvals = new(StringComparer.OrdinalIgnoreCase);
@@ -433,7 +442,7 @@ public sealed class EsportsEntryWorker(
 
         var ok = true;
         var ordersRead = false;
-        var sellTokens = new HashSet<string>();
+        var sells = new List<OpenOrder>();
         var positions = new List<ExchangePosition>();
 
         // ORDER MATTERS: book first, positions second, so the position snapshot is newer. A
@@ -447,7 +456,7 @@ public sealed class EsportsEntryWorker(
             {
                 // A resting take-profit. Tracked apart from the buys so nothing that manages
                 // entries - re-arm, the finished-market cancel - ever touches it.
-                if (o.Side == "SELL") { sellTokens.Add(o.TokenId); continue; }
+                if (o.Side == "SELL") { sells.Add(o); continue; }
                 if (o.Side != "BUY") continue;
                 _restingOrders[o.Id] = o.TokenId;
                 _placed.Add(Key(o.TokenId, o.Price));
@@ -492,11 +501,11 @@ public sealed class EsportsEntryWorker(
         var rearmed = ordersRead && heldIsComplete ? ReleaseVanishedOrders(held) : 0;
 
         // Same rule as re-arming: a sell decided on half a picture can sell twice.
-        var takeProfits = ordersRead && heldIsComplete ? await PlaceTakeProfitsAsync(address, positions, sellTokens, ct) : 0;
+        var takeProfits = ordersRead && heldIsComplete ? await PlaceTakeProfitsAsync(address, positions, sells, ct) : 0;
 
         log.LogInformation(
             "Exchange sync: {Resting} resting orders, {Markets} markets blocked from re-entry, {Rearmed} re-armed, {Pending} awaiting a second look, {TakeProfitResting} take-profit tokens resting, {TakeProfitPlaced} take-profit sells placed",
-            _restingOrders.Count, _committedSide.Count, rearmed, _missingOnce.Count, sellTokens.Count, takeProfits);
+            _restingOrders.Count, _committedSide.Count, rearmed, _missingOnce.Count, sells.Select(o => o.TokenId).Distinct().Count(), takeProfits);
 
         // Only advance the clock on a clean sync, so a failure retries next cycle.
         if (ok) _syncedAt = DateTimeOffset.UtcNow;
@@ -514,32 +523,37 @@ public sealed class EsportsEntryWorker(
     /// Orders we cancel ourselves are dropped from the map when the cancel is issued.
     /// </summary>
     /// <summary>
-    /// Places the take-profit ladder on every held position in a take-profit game whose buy
-    /// has finished filling. Each rung is a separate resting sell sized off the position as
-    /// it stands - which is the original size, because a ladder is only ever placed on a
-    /// token that has never been sold.
+    /// Keeps every held position in a take-profit game covered by its ladder, as soon as
+    /// there are shares to cover - not after the buy has finished filling. A buy that fills
+    /// in part and then sits at 1c while the price recovers is exactly the comeback the
+    /// ladder exists for, and waiting for the rest of that buy meant never placing it.
     ///
-    /// The rule that matters is "never twice". A ladder is skipped when a sell for the token
-    /// is already resting, when the wallet's activity shows any sale of it, when one was
-    /// placed in the last half hour (the open-order read can lag), and when the sale history
-    /// cannot be read at all. A rung the exchange cancels unfilled leaves no sale behind, so
-    /// the ladder is placed again - the one case where re-placing is correct.
+    /// Each rung's target is its fraction of the ORIGINAL position (held now plus sold so
+    /// far), and only the shortfall is placed - so later buy fills are topped up, and a
+    /// rung that has filled is never sold again. Three guards, each against selling more
+    /// than intended:
+    ///
+    ///   ledger     - shares this process already put up per rung. A filled rung leaves
+    ///                the book at once but the feeds that show the sale lag behind it;
+    ///                without the ledger that gap reads as "rung missing" and sells it twice.
+    ///   exchange   - resting sells at the rung plus sales attributed to it (cheapest rung
+    ///                first, the order they fill in), so a restart starts from the truth.
+    ///   ceiling    - never more than held minus everything already resting for sale,
+    ///                manual orders included.
+    ///
+    /// Unreadable sale history skips the pass entirely: unknown must never mean "unsold".
     /// </summary>
     private async Task<int> PlaceTakeProfitsAsync(
-        string address, IReadOnlyList<ExchangePosition> positions, IReadOnlySet<string> sellTokens, CancellationToken ct)
+        string address, IReadOnlyList<ExchangePosition> positions, IReadOnlyList<OpenOrder> sells, CancellationToken ct)
     {
         if (_opt.TakeProfitGames.Count == 0 || _opt.DryRun) return 0;
 
         var now = DateTimeOffset.UtcNow;
-        var stillBuying = _restingOrders.Values.ToHashSet();
         var candidates = new List<(ExchangePosition Position, EsportsMarket Market)>();
 
         foreach (var p in positions)
         {
-            if (sellTokens.Contains(p.TokenId)) continue;
-            // Sized off the full position, so wait until the buy has stopped filling.
-            if (stillBuying.Contains(p.TokenId)) continue;
-            if (_takeProfitAt.TryGetValue(p.TokenId, out var at) && now - at < TimeSpan.FromMinutes(30)) continue;
+            if (_takeProfitAt.TryGetValue(p.TokenId, out var at) && now - at < TimeSpan.FromMinutes(2)) continue;
 
             // Game and neg-risk come from the live scan. A market no longer in it is over,
             // and there is nothing left to sell into.
@@ -551,14 +565,39 @@ public sealed class EsportsEntryWorker(
 
         if (candidates.Count == 0) return 0;
 
-        var sold = await dataApi.GetSoldTokenIdsAsync(address, ct);
+        var sold = await dataApi.GetSoldSharesAsync(address, ct);
         if (sold is null) return 0;
+
+        static decimal Floor2(decimal v) => Math.Floor(v * 100m) / 100m;
+        static decimal Remaining(OpenOrder o) => Math.Max(0m, o.OriginalSize - o.SizeMatched);
 
         var placed = 0;
 
         foreach (var (p, market) in candidates)
         {
-            if (sold.Contains(p.TokenId)) continue;
+            var tokenSells = sells.Where(o => o.TokenId == p.TokenId).ToList();
+            var soldShares = sold.GetValueOrDefault(p.TokenId);
+            var original = p.Size + soldShares;
+            var available = Floor2(p.Size - tokenSells.Sum(Remaining));
+            var ledger = _takeProfitPlaced.TryGetValue(p.TokenId, out var l) ? l : _takeProfitPlaced[p.TokenId] = [];
+
+            // Work out every rung's shortfall first, so nothing is sent for a position that
+            // turns out to be fully covered - and the approval read is only paid when needed.
+            var soldLeft = soldShares;
+            var plan = new List<(decimal Price, decimal Fraction, decimal Need, decimal Covered)>();
+            foreach (var (price, fraction) in _opt.TakeProfitLadder)
+            {
+                var target = Floor2(original * fraction);
+                var resting = tokenSells.Where(o => Math.Abs(o.Price - price) < 0.0005m).Sum(Remaining);
+                var soldHere = Math.Min(soldLeft, Math.Max(0m, target - resting));
+                soldLeft -= soldHere;
+
+                var covered = Math.Max(ledger.GetValueOrDefault(price), resting + soldHere);
+                var need = Floor2(target - covered);
+                if (need >= MinOrderShares) plan.Add((price, fraction, need, covered));
+            }
+
+            if (plan.Count == 0 || available < MinOrderShares) continue;
 
             var exchange = clob.ExchangeAddressFor(p.TokenId, market.NegRisk);
             if (!await ExchangeMayMoveOutcomeTokensAsync(clob.OutcomeTokenContractFor(p.TokenId), exchange, address, ct)) continue;
@@ -566,33 +605,27 @@ public sealed class EsportsEntryWorker(
             var index = market.TokenIds.ToList().IndexOf(p.TokenId);
             var outcome = index >= 0 && index < market.Outcomes.Count ? market.Outcomes[index] : p.Outcome;
 
-            // Backed off whatever happens below: a rejection retries in half an hour rather
-            // than every sync.
-            _takeProfitAt[p.TokenId] = now;
-
-            foreach (var (price, fraction) in _opt.TakeProfitLadder)
+            foreach (var (price, fraction, need, covered) in plan)
             {
-                var shares = Math.Floor(p.Size * fraction * 100m) / 100m;
-                if (shares < MinOrderShares)
-                {
-                    log.LogInformation(
-                        "Take-profit rung {Price} skipped for {Outcome}: {Fraction:P0} of {Held} shares is {Shares}, under the {Min}-share minimum | {Question}",
-                        price, outcome, fraction, p.Size, shares, MinOrderShares, market.Question);
-                    continue;
-                }
+                var shares = Math.Min(need, available);
+                if (shares < MinOrderShares) break;
 
                 var result = await clob.PlaceRestingSellAsync(p.TokenId, price, shares, market.NegRisk, ct);
                 if (result.Ok)
                 {
                     placed++;
+                    available -= shares;
+                    ledger[price] = covered + shares;
                     log.LogInformation(
-                        "TAKE-PROFIT SELL {Shares} x {Outcome} @ {Price} ({Fraction:P0} of {Held} held) | {Game} | order {OrderId} | {Question}",
-                        shares, outcome, price, fraction, p.Size, market.Game, result.OrderId, market.Question);
+                        "TAKE-PROFIT SELL {Shares} x {Outcome} @ {Price} (rung {Fraction:P0} of {Original} original, {Held} held) | {Game} | order {OrderId} | {Question}",
+                        shares, outcome, price, fraction, original, p.Size, market.Game, result.OrderId, market.Question);
                 }
                 else
                 {
+                    _takeProfitAt[p.TokenId] = now;
                     log.LogWarning("Take-profit sell rejected for {Outcome} @ {Price} on {Question}: {Error}",
                         outcome, price, market.Question, result.Error);
+                    break;
                 }
             }
         }

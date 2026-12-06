@@ -24,13 +24,13 @@ public sealed class DataApiClient(
     /// look the same to the caller, or a blip turns into a wave of duplicate entries.
     /// </summary>
     /// <summary>
-    /// Tokens this wallet has ever SOLD, from the most recent page of its activity feed.
-    /// Null when the feed cannot be read: the caller is deciding whether a take-profit has
-    /// already happened, and an unknown answer must stop it rather than permit a second one.
+    /// Shares this wallet has SOLD per token, from the most recent page of its activity feed.
+    /// Null when the feed cannot be read: the caller is deciding how much of a position is
+    /// still owed a take-profit, and an unknown answer must stop it rather than sell twice.
     /// The activity feed is used, not the trade tape, because the tape omits maker fills -
     /// and a resting take-profit is always the maker.
     /// </summary>
-    public async Task<HashSet<string>?> GetSoldTokenIdsAsync(string address, CancellationToken ct)
+    public async Task<Dictionary<string, decimal>?> GetSoldSharesAsync(string address, CancellationToken ct)
     {
         try
         {
@@ -42,10 +42,10 @@ public sealed class DataApiClient(
             if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
                 return null;
 
-            var sold = new HashSet<string>();
+            var sold = new Dictionary<string, decimal>();
             foreach (var a in data.EnumerateArray())
                 if (Str(a, "type") == "TRADE" && Str(a, "side") == "SELL" && Str(a, "token_id") is { Length: > 0 } token)
-                    sold.Add(token);
+                    sold[token] = sold.GetValueOrDefault(token) + Dec(a, "size");
 
             return sold;
         }

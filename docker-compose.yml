@@ -515,6 +515,9 @@ services:
       Polymarket__TakeProfitGamesCsv:  "${POLY_TP_GAMES:-}"
       Polymarket__TakeProfitLadderCsv: "${POLY_TP_LADDER:-}"
       Polymarket__ScanIntervalSeconds: "${POLY_SCAN_SECONDS:-5}"
+      # Chu ky dong bo voi san (lenh mo, vi the, dat lai lenh, CHOT LOI). Mac dinh 300s.
+      # Chot loi chi chay trong luc dong bo, nen day la do tre toi da de dat lenh ban.
+      Polymarket__PositionRefreshSeconds: "${POLY_SYNC_SECONDS:-300}"
       # Giu true. Tach dong tien cua @greenworld theo so phe nam trong mot market:
       # 25 market om ca hai phe @1c tra ve +$3.243, con 2.139 market chi mot phe lo
       # $1.962. Om ca hai phe o 1c la cam chac ben thang voi gia ~2c.
