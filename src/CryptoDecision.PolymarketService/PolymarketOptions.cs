@@ -208,6 +208,40 @@ public sealed class PolymarketOptions
     public HashSet<string> ReArmGames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// TEST STRATEGY, added 2026-12-07 at the user's request: rest a buy at the same level x
+    /// on BOTH sides of a match while its price sits between x and 1-x, e.g. 0.49/0.49 to
+    /// lock 2c a pair if both fill. Games as <c>"Dota 2,LoL"</c>; empty turns it off.
+    ///
+    /// Measured before building, on the real trade tapes of 500 Dota 2/LoL markets: no edge
+    /// (49/49 -1.1c to -2.9c per pair). A leg that fills alone is always the loser - had it
+    /// won, its price would have pulled the other leg's through. Run small.
+    /// </summary>
+    public string PairGamesCsv { get; set; } = "";
+
+    /// <summary>Parsed form of <see cref="PairGamesCsv"/>.</summary>
+    public HashSet<string> PairGames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Levels to test, e.g. <c>"0.49,0.48,0.47,0.45"</c>. Each market gets ONE, chosen from
+    /// its condition id so a restart picks the same one and the levels share the sample.
+    /// </summary>
+    public string PairLevelsCsv { get; set; } = "0.49,0.48,0.47,0.45";
+
+    /// <summary>Parsed form of <see cref="PairLevelsCsv"/>.</summary>
+    public List<decimal> PairLevels { get; } = [];
+
+    /// <summary>Shares per leg. Polymarket's minimum is 5.</summary>
+    public decimal PairShares { get; set; } = 5m;
+
+    /// <summary>
+    /// Whether a position looks like a pair leg rather than a 1c entry, from its average
+    /// price. Pair legs are kept out of the 1c strategy's re-entry block and out of the
+    /// take-profit ladder: they are held to resolution.
+    /// </summary>
+    public bool IsPairLeg(decimal avgPrice) =>
+        PairGames.Count > 0 && PairLevels.Count > 0 && avgPrice >= PairLevels.Min() - 0.05m;
+
+    /// <summary>
     /// Games whose positions get a take-profit ladder, e.g. <c>"Dota 2"</c>. Empty turns the
     /// whole sell path off and the bot is buy-and-hold, as it was before 2026-12-04.
     ///
@@ -482,6 +516,30 @@ public sealed class PolymarketOptions
             if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
                 throw new InvalidOperationException(
                     $"Polymarket:ReArmGamesCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
+
+        if (PairGames.Count == 0 && !string.IsNullOrWhiteSpace(PairGamesCsv))
+            foreach (var name in PairGamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                PairGames.Add(name);
+
+        foreach (var game in PairGames)
+            if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    $"Polymarket:PairGamesCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
+
+        if (PairLevels.Count == 0 && !string.IsNullOrWhiteSpace(PairLevelsCsv))
+            foreach (var s in PairLevelsCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!decimal.TryParse(s, System.Globalization.NumberStyles.Any,
+                        System.Globalization.CultureInfo.InvariantCulture, out var level) || level is < 0.20m or >= 0.50m)
+                    throw new InvalidOperationException($"Polymarket:PairLevelsCsv has \"{s}\"; each level must be in [0.20, 0.50)");
+                PairLevels.Add(level);
+            }
+
+        if (PairGames.Count > 0 && PairLevels.Count == 0)
+            throw new InvalidOperationException("Polymarket:PairGamesCsv is set but PairLevelsCsv is empty");
+
+        if (PairGames.Count > 0 && PairShares < 5m)
+            throw new InvalidOperationException($"Polymarket:PairShares is {PairShares}; Polymarket's minimum is 5");
 
         if (NightStakeByGame.Count == 0 && !string.IsNullOrWhiteSpace(NightStakeByGameCsv))
         {

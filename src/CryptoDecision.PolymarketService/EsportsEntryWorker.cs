@@ -13,7 +13,7 @@ namespace CryptoDecision.PolymarketService;
 /// Resting orders, not market buys: the price usually gaps straight through the entry band,
 /// so a taker would rarely fill at 1c and would mostly buy sides that are already dead.
 /// </summary>
-public sealed class EsportsEntryWorker(
+public sealed partial class EsportsEntryWorker(
     GammaClient gamma,
     ClobClient clob,
     ChainClient chain,
@@ -94,6 +94,10 @@ public sealed class EsportsEntryWorker(
                   string.Join(" + ", _opt.TakeProfitLadder.Select(r => $"{r.Fraction:P0} @ {r.Price}")));
 
         log.LogInformation("Arming thresholds: {Arm}", _opt.ArmSummary());
+
+        if (_opt.PairGames.Count > 0)
+            log.LogInformation("Both-sides TEST on [{Games}]: {Shares} shares a leg at one of [{Levels}] per market",
+                string.Join(", ", _opt.PairGames), _opt.PairShares, string.Join(", ", _opt.PairLevels));
 
         // Throws rather than returning: a BackgroundService that returns leaves the
         // container "Up" with a dead bot. Throwing stops the host and the restart policy
@@ -232,6 +236,8 @@ public sealed class EsportsEntryWorker(
             await SyncWithExchangeAsync(ct);
 
         if (_markets.Count == 0) return;
+
+        await RunPairsAsync(ct);
 
         // Only markets with at least one unplaced level can produce an order.
         var open = _markets.Where(HasWorkLeft).ToList();
@@ -459,6 +465,7 @@ public sealed class EsportsEntryWorker(
                 if (o.Side == "SELL") { sells.Add(o); continue; }
                 if (o.Side != "BUY") continue;
                 _restingOrders[o.Id] = o.TokenId;
+                if (IsPairOrder(o)) _pairOrderTokens.Add(o.TokenId);
                 _placed.Add(Key(o.TokenId, o.Price));
 
                 // Still on the book, so not missing: keeps "two consecutive syncs" honest.
@@ -480,6 +487,15 @@ public sealed class EsportsEntryWorker(
         {
             foreach (var p in await dataApi.GetPositionsAsync(address, ct))
             {
+                // A both-sides test leg: remembered so the market is never paired twice, and
+                // otherwise invisible here - it must not block a 1c entry on that token, count
+                // as a fill of a 1c order, or get a take-profit ladder. Held to resolution.
+                if (_opt.IsPairLeg(p.AvgPrice))
+                {
+                    _pairConditions.Add(p.ConditionId);
+                    continue;
+                }
+
                 _committedSide[p.ConditionId] = p.TokenId;
                 held.Add(p.TokenId);
                 positions.Add(p);

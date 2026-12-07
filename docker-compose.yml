@@ -514,6 +514,11 @@ services:
       # Lenh ban can san duoc quyen chuyen token ket qua (khac lenh mua) - bot tu kiem tra.
       Polymarket__TakeProfitGamesCsv:  "${POLY_TP_GAMES:-}"
       Polymarket__TakeProfitLadderCsv: "${POLY_TP_LADDER:-}"
+      # TEST mua ca 2 phe cung muc (vd 0.49/0.49), giu toi khi tran ket thuc.
+      # De trong POLY_PAIR_GAMES = tat. Moi tran lay 1 muc trong POLY_PAIR_LEVELS.
+      Polymarket__PairGamesCsv:    "${POLY_PAIR_GAMES:-}"
+      Polymarket__PairLevelsCsv:   "${POLY_PAIR_LEVELS:-0.49,0.48,0.47,0.45}"
+      Polymarket__PairShares:      "${POLY_PAIR_SHARES:-5}"
       Polymarket__ScanIntervalSeconds: "${POLY_SCAN_SECONDS:-5}"
       # Chu ky dong bo voi san (lenh mo, vi the, dat lai lenh, CHOT LOI). Mac dinh 300s.
       # Chot loi chi chay trong luc dong bo, nen day la do tre toi da de dat lenh ban.
