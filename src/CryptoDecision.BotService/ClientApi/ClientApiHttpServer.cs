@@ -50,21 +50,34 @@ public sealed class ClientApiHttpServer(
         while (!ct.IsCancellationRequested)
         {
             HttpListenerContext? http = null;
+            var started = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 http = await listener.GetContextAsync().WaitAsync(ct);
+                started.Restart();
                 await RouteAsync(http, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                log.LogError(ex, "[ClientApi] Unhandled error");
+                log.LogError(ex, "[ClientApi] Unhandled error on {Method} {Path}",
+                    http?.Request.HttpMethod, http?.Request.Url?.AbsolutePath);
                 // Details go to the log; the client gets a flat message.
                 if (http is not null)
                     try { await WriteAsync(http, 500, new { error = "Server error." }); }
                     catch { /* client already gone */ }
             }
-            finally { try { http?.Response.Close(); } catch { } }
+            finally
+            {
+                // One line per request, so a client-side "Failed to fetch" can be matched to
+                // what the server did with the request, or to its absence.
+                if (http is not null && http.Request.HttpMethod != "OPTIONS")
+                    log.LogInformation("[ClientApi] {Method} {Path} -> {Status} in {Ms} ms",
+                        http.Request.HttpMethod, http.Request.Url?.AbsolutePath,
+                        http.Response.StatusCode, started.ElapsedMilliseconds);
+
+                try { http?.Response.Close(); } catch { }
+            }
         }
 
         listener.Stop();
