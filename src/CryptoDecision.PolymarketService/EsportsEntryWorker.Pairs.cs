@@ -26,14 +26,17 @@ public sealed partial class EsportsEntryWorker
     private bool IsPairOrder(OpenOrder o) => _opt.IsPairLeg(o.Price);
 
     /// <summary>
-    /// The level this market tests. From the condition id rather than string.GetHashCode,
-    /// which changes per process: a restart must pick the same level.
+    /// The level this market tests: an FNV-1a hash of the whole condition id. Not
+    /// string.GetHashCode, which changes per process - a restart must pick the same level.
+    /// Not the id's last digits either: v2 condition ids end in 30 zero digits, which sent
+    /// every market of the first run to the same level.
     /// </summary>
     private decimal PairLevelFor(string conditionId)
     {
-        var hex = conditionId.Length >= 8 ? conditionId[^8..] : conditionId;
-        var n = uint.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out var v) ? v : 0u;
-        return _opt.PairLevels[(int)(n % (uint)_opt.PairLevels.Count)];
+        var h = 2166136261u;
+        foreach (var c in conditionId.ToLowerInvariant())
+            h = unchecked((h ^ c) * 16777619u);
+        return _opt.PairLevels[(int)(h % (uint)_opt.PairLevels.Count)];
     }
 
     private async Task RunPairsAsync(CancellationToken ct)

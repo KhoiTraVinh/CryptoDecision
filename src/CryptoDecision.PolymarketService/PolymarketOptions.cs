@@ -238,8 +238,11 @@ public sealed class PolymarketOptions
     /// price. Pair legs are kept out of the 1c strategy's re-entry block and out of the
     /// take-profit ladder: they are held to resolution.
     /// </summary>
-    public bool IsPairLeg(decimal avgPrice) =>
-        PairGames.Count > 0 && PairLevels.Count > 0 && avgPrice >= PairLevels.Min() - 0.05m;
+    public bool IsPairLeg(decimal avgPrice) => avgPrice >= PairFloor;
+
+    /// <summary>The price from which a buy counts as a pair leg; unreachable when the test is off.</summary>
+    public decimal PairFloor =>
+        PairGames.Count > 0 && PairLevels.Count > 0 ? PairLevels.Min() - 0.05m : decimal.MaxValue;
 
     /// <summary>
     /// Games whose positions get a take-profit ladder, e.g. <c>"Dota 2"</c>. Empty turns the

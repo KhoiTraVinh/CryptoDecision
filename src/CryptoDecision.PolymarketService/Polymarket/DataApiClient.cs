@@ -30,7 +30,13 @@ public sealed class DataApiClient(
     /// The activity feed is used, not the trade tape, because the tape omits maker fills -
     /// and a resting take-profit is always the maker.
     /// </summary>
-    public async Task<Dictionary<string, decimal>?> GetSoldSharesAsync(string address, CancellationToken ct)
+    /// <remarks>
+    /// Also returns the shares BOUGHT at or above <paramref name="pairFloor"/> per token: the
+    /// both-sides test's legs. When a 1c entry and a pair leg land on the same token they
+    /// merge into one position, and only this tells the take-profit which shares are not its.
+    /// </remarks>
+    public async Task<(Dictionary<string, decimal> Sold, Dictionary<string, decimal> PairBought)?> GetTradeTotalsAsync(
+        string address, decimal pairFloor, CancellationToken ct)
     {
         try
         {
@@ -43,11 +49,19 @@ public sealed class DataApiClient(
                 return null;
 
             var sold = new Dictionary<string, decimal>();
+            var pairBought = new Dictionary<string, decimal>();
             foreach (var a in data.EnumerateArray())
-                if (Str(a, "type") == "TRADE" && Str(a, "side") == "SELL" && Str(a, "token_id") is { Length: > 0 } token)
-                    sold[token] = sold.GetValueOrDefault(token) + Dec(a, "size");
+            {
+                if (Str(a, "type") != "TRADE" || Str(a, "token_id") is not { Length: > 0 } token) continue;
 
-            return sold;
+                var side = Str(a, "side");
+                if (side == "SELL")
+                    sold[token] = sold.GetValueOrDefault(token) + Dec(a, "size");
+                else if (side == "BUY" && Dec(a, "price") >= pairFloor)
+                    pairBought[token] = pairBought.GetValueOrDefault(token) + Dec(a, "size");
+            }
+
+            return (sold, pairBought);
         }
         catch (Exception ex)
         {

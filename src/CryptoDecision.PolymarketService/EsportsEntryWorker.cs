@@ -581,8 +581,9 @@ public sealed partial class EsportsEntryWorker(
 
         if (candidates.Count == 0) return 0;
 
-        var sold = await dataApi.GetSoldSharesAsync(address, ct);
-        if (sold is null) return 0;
+        var totals = await dataApi.GetTradeTotalsAsync(address, _opt.PairFloor, ct);
+        if (totals is null) return 0;
+        var (sold, pairBought) = totals.Value;
 
         static decimal Floor2(decimal v) => Math.Floor(v * 100m) / 100m;
         static decimal Remaining(OpenOrder o) => Math.Max(0m, o.OriginalSize - o.SizeMatched);
@@ -593,8 +594,13 @@ public sealed partial class EsportsEntryWorker(
         {
             var tokenSells = sells.Where(o => o.TokenId == p.TokenId).ToList();
             var soldShares = sold.GetValueOrDefault(p.TokenId);
-            var original = p.Size + soldShares;
-            var available = Floor2(p.Size - tokenSells.Sum(Remaining));
+            // Shares a both-sides leg added to this token are held to resolution: they are
+            // neither part of the ladder's base nor available to it.
+            var own = p.Size - pairBought.GetValueOrDefault(p.TokenId);
+            if (own < MinOrderShares) continue;
+
+            var original = own + soldShares;
+            var available = Floor2(own - tokenSells.Sum(Remaining));
             var ledger = _takeProfitPlaced.TryGetValue(p.TokenId, out var l) ? l : _takeProfitPlaced[p.TokenId] = [];
 
             // Work out every rung's shortfall first, so nothing is sent for a position that
