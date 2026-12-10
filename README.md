@@ -22,7 +22,7 @@ OKX     ┘                                              │  trades → flow_ba
 
 | Service | Runtime | Role |
 |---|---|---|
-| **Ingestion** | .NET 9 worker | 3 exchange WebSockets → Channels → Kafka |
+| **Ingestion** | .NET 9 worker | 3 spot WebSockets + Binance futures → Channels → Kafka |
 | **Processor** | .NET 9 worker | Kafka → `COPY` → `trades`, `flow_bars_15m`, `klines_1m`; owns the base schema |
 | **Bot** (`bot`, `bot-customer`) | .NET 9 worker | HV → risk engine → OKX orders (or paper). One container per trading account |
 | **Polymarket** | .NET 9 worker | Separate esports bot; see `src/CryptoDecision.PolymarketService/README.md` |
@@ -49,12 +49,17 @@ Read live off raw trades every cycle (30 s):
 
 - trades across the three venues in the last `TRADE_COUNT_WINDOW_MINUTES` (5) reach
   `TRADE_COUNT_SURGE_MULTIPLE` (4) × the 7-day normal rate (median 15-minute bucket ÷ 3), and
-- 15-minute volume is at least `HV_MIN_VOLUME_USD` ($3.3M).
+- 15-minute volume is at least `HV_MIN_VOLUME_USD` ($3.3M), and
+- the surge is **spot-led**: Binance perp volume over 15 minutes is under
+  `HV_MAX_PERP_SPOT_RATIO` (5) × Binance spot volume. Perp trades are ingested as
+  `SOLUSDT_PERP` (exchange `BINANCE_PERP`) and read only for this ratio.
 
 HV then enters **with the side that made more trades** in the window, recorded as
-`TRADE_COUNT`. On 7 weeks of our own data this fired a median 6 minutes before each of the
-9 moves of 4% in 60 minutes (5% of the move done); the former $16M volume trigger fired 37
-minutes in, with about half the move gone. It also fires about once a day with no move.
+`TRADE_COUNT`. On 7 weeks of our own data the surge fired a median 6 minutes before each of
+the 9 moves of 4% in 60 minutes (5% of the move done); the former $16M volume trigger fired
+37 minutes in. On two years of Binance SOL the spot-led filter kept 245 of 545 entries and
+took the result from +$18 to +$63 ($90 a trade; +$17 on the held-out last third). It did not
+hold on BTC or ETH, so treat it as SOL-specific.
 
 An entry opposite to the previous HV trade is the flow turning over: recorded as
 `HIGH_VOLUME_REVERSAL`, with its own hold limit. `HIGH_VOLUME` marks older volume-trigger
@@ -64,6 +69,8 @@ trades. Refusals carry named codes:
 |---|---|
 | `BELOW_TRIGGER` | trade rate or volume under the trigger |
 | `COUNT_PERFECTLY_BALANCED` | trigger reached with buys exactly equal to sells |
+| `PERP_LED` | trigger reached, but perp volume dominates: a leverage-led surge |
+| `NO_PERP_DATA` | no Binance perp or spot volume in 15 min; check the BinancePerp feed |
 | `NO_COUNT_BASELINE` | under two days of `flow_bars_15m` history |
 | `NO_FLOW_BARS` / `FLOW_BARS_STALE` | aggregation has not run, or has stopped |
 

@@ -25,6 +25,8 @@ try
            .Enrich.WithMachineName()
            .Enrich.WithEnvironmentName());
 
+    builder.Services.Configure<BinancePerpSettings>(
+        builder.Configuration.GetSection(BinancePerpSettings.Section));
     builder.Services.Configure<BinanceSettings>(
         builder.Configuration.GetSection(BinanceSettings.Section));
     builder.Services.Configure<KafkaProducerSettings>(
@@ -66,6 +68,8 @@ try
     builder.Services.AddSingleton<BinanceWebSocketClient>();
     builder.Services.AddSingleton<OkxWebSocketClient>();
     builder.Services.AddSingleton<BybitWebSocketClient>();
+    builder.Services.AddSingleton<BinancePerpTradeChannel>();
+    builder.Services.AddSingleton<BinancePerpWebSocketClient>();
 
     // Per venue: WebSocket -> channel -> Kafka publisher.
     builder.Services.AddHostedService<BinanceIngestionWorker>();
@@ -77,6 +81,10 @@ try
 
     builder.Services.AddHostedService<BybitIngestionWorker>();
     builder.Services.AddHostedService<BybitKafkaBatchPublisherWorker>();
+
+    // Binance futures, for the spot-led filter: stored as SOLUSDT_PERP, never summed into spot.
+    builder.Services.AddHostedService<BinancePerpIngestionWorker>();
+    builder.Services.AddHostedService<BinancePerpKafkaBatchPublisherWorker>();
 
     // Opposite failure modes: "channels" catches Kafka falling behind, "feeds" catches a
     // socket delivering nothing (which leaves the channels empty).

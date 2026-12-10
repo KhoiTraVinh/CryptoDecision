@@ -24,6 +24,17 @@ public sealed class BinanceTradeMessage
     [JsonPropertyName("m")] public bool   IsBuyerMaker { get; init; }
 }
 
+/// <summary>USD-M futures @aggTrade payload.</summary>
+public sealed class BinanceAggTradeMessage
+{
+    [JsonPropertyName("s")] public string Symbol       { get; init; } = string.Empty;
+    [JsonPropertyName("a")] public long   AggTradeId   { get; init; }
+    [JsonPropertyName("p")] public string Price        { get; init; } = string.Empty;
+    [JsonPropertyName("q")] public string Quantity     { get; init; } = string.Empty;
+    [JsonPropertyName("T")] public long   TradeTime    { get; init; }
+    [JsonPropertyName("m")] public bool   IsBuyerMaker { get; init; }
+}
+
 /// <summary>@kline_1m stream payload.</summary>
 public sealed class BinanceKlineMessage
 {

@@ -23,7 +23,9 @@ public sealed class CrossVenueFlowStrategy(
         var s = tuning.Signal;
         var trigger = s.TradeCountSurgeMultiple > 0
             ? $"{s.CountWindowMinutes} min trades >= {s.TradeCountSurgeMultiple:F1}x normal with 15 min volume >= " +
-              $"${s.MinVolumeUsd / 1_000_000m:F1}M -> enter with the side with more trades"
+              $"${s.MinVolumeUsd / 1_000_000m:F1}M" +
+              (s.MaxPerpSpotRatio > 0 ? $", spot-led (Binance perp/spot < {s.MaxPerpSpotRatio:F1})" : "") +
+              " -> enter with the side with more trades"
             : "TRIGGER OFF (TradeCountSurgeMultiple = 0): this strategy cannot enter";
         return $"{trigger}. Exit: stop >= {tuning.MinStopPct ?? 0m:P2}, target {tuning.TargetRiskMultiple:F2}x " +
                "the stop, or the hold limit.";
@@ -156,14 +158,29 @@ public sealed class CrossVenueFlowStrategy(
             return FlowVerdict.Abstain("COUNT_PERFECTLY_BALANCED",
                 $"Trades at {multiple:F1}x normal with buys and sells equal.", ofi, set.VenueCount);
 
+        // Spot-led only: a surge carried by perp volume is leverage and did not follow through.
+        var ratio = live.PerpSpotRatio;
+        if (s.MaxPerpSpotRatio > 0)
+        {
+            if (ratio is null)
+                return FlowVerdict.Abstain("NO_PERP_DATA",
+                    $"Trades at {multiple:F1}x normal, but there is no Binance perp or spot volume in the last " +
+                    "15 min, so the spot-led check cannot run. Is the BinancePerp feed up?", ofi, set.VenueCount);
+
+            if (ratio >= s.MaxPerpSpotRatio)
+                return FlowVerdict.Abstain("PERP_LED",
+                    $"Trades at {multiple:F1}x normal, but Binance perp traded {ratio:F1}x spot in 15 min " +
+                    $"(limit {s.MaxPerpSpotRatio:F1}x): a leverage-led surge, skipped.", ofi, set.VenueCount);
+        }
+
         var side = ofi > 0 ? "LONG" : "SHORT";
-        log.LogWarning("[XFlow] Trade surge: {Multiple:F1}x normal in {Window} min, {Volume} in 15 min. Entering {Side}.",
-            multiple, s.CountWindowMinutes, volume, side);
+        log.LogWarning("[XFlow] Trade surge: {Multiple:F1}x normal in {Window} min, {Volume} in 15 min, perp/spot {Ratio:F1}. Entering {Side}.",
+            multiple, s.CountWindowMinutes, volume, ratio, side);
 
         return FlowVerdict.Enter(side, ofi, set.VenueCount, EntryPaths.TradeCount, multiple,
             $"Trades in the last {s.CountWindowMinutes} min are {multiple:F1}x normal (trigger " +
-            $"{s.TradeCountSurgeMultiple:F1}x) with {volume} traded in 15 min. Entering with the side with more " +
-            $"trades: {live.BuyCount:N0} buys vs {live.SellCount:N0} sells.");
+            $"{s.TradeCountSurgeMultiple:F1}x) with {volume} traded in 15 min, spot-led (Binance perp/spot " +
+            $"{ratio:F1}x). Entering with the side with more trades: {live.BuyCount:N0} buys vs {live.SellCount:N0} sells.");
     }
 
     private double?  _countBaseline;

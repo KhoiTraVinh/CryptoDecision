@@ -21,10 +21,16 @@ public interface IFlowBarRepository
 }
 
 /// <summary>Taker volume over the last 15 minutes and taker trade counts over the count window.</summary>
-public sealed record LiveFlow(decimal BuyUsd, decimal SellUsd, long BuyCount, long SellCount)
+public sealed record LiveFlow(
+    decimal BuyUsd, decimal SellUsd, long BuyCount, long SellCount,
+    decimal BinanceSpotUsd = 0m, decimal BinancePerpUsd = 0m)
 {
     public decimal TotalUsd   => BuyUsd + SellUsd;
     public long    TotalCount => BuyCount + SellCount;
+
+    /// <summary>Binance perp over Binance spot volume, 15 minutes; null without both.</summary>
+    public double? PerpSpotRatio => BinanceSpotUsd > 0m && BinancePerpUsd > 0m
+        ? (double)(BinancePerpUsd / BinanceSpotUsd) : null;
 }
 
 /// <summary>The flow bars for one decision, plus the newest bucket start across venues.</summary>
@@ -116,14 +122,17 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
 
     public async Task<LiveFlow> GetLiveFlowAsync(string symbol, int countWindowMinutes, CancellationToken ct = default)
     {
-        // NOT is_buyer_maker = taker buy, as in flow_bars_15m.
+        // NOT is_buyer_maker = taker buy, as in flow_bars_15m. Perp trades sit under their
+        // own symbol (SOLUSDT_PERP) and are only read for the perp/spot ratio.
         const string sql = """
-            SELECT COALESCE(SUM(quote_qty) FILTER (WHERE NOT is_buyer_maker), 0),
-                   COALESCE(SUM(quote_qty) FILTER (WHERE     is_buyer_maker), 0),
-                   COUNT(*) FILTER (WHERE NOT is_buyer_maker AND trade_time >= @countSince),
-                   COUNT(*) FILTER (WHERE     is_buyer_maker AND trade_time >= @countSince)
+            SELECT COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @symbol AND NOT is_buyer_maker), 0),
+                   COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @symbol AND     is_buyer_maker), 0),
+                   COUNT(*) FILTER (WHERE symbol = @symbol AND NOT is_buyer_maker AND trade_time >= @countSince),
+                   COUNT(*) FILTER (WHERE symbol = @symbol AND     is_buyer_maker AND trade_time >= @countSince),
+                   COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @symbol AND exchange = 'BINANCE'), 0),
+                   COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @perp), 0)
             FROM trades
-            WHERE symbol = @symbol AND trade_time >= @since
+            WHERE symbol IN (@symbol, @perp) AND trade_time >= @since
             """;
 
         var now = DateTime.UtcNow;
@@ -131,14 +140,18 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("symbol",     symbol);
+        cmd.Parameters.AddWithValue("perp",       symbol + PerpSuffix);
         cmd.Parameters.AddWithValue("since",      NpgsqlDbType.TimestampTz, now.AddMinutes(-15));
         cmd.Parameters.AddWithValue("countSince", NpgsqlDbType.TimestampTz, now.AddMinutes(-countWindowMinutes));
 
         await using var r = await cmd.ExecuteReaderAsync(ct);
         return await r.ReadAsync(ct)
-            ? new LiveFlow(r.GetDecimal(0), r.GetDecimal(1), r.GetInt64(2), r.GetInt64(3))
+            ? new LiveFlow(r.GetDecimal(0), r.GetDecimal(1), r.GetInt64(2), r.GetInt64(3), r.GetDecimal(4), r.GetDecimal(5))
             : new LiveFlow(0m, 0m, 0, 0);
     }
+
+    /// <summary>Suffix ingestion gives perp trades (BinancePerp:SymbolSuffix).</summary>
+    private const string PerpSuffix = "_PERP";
 
     public async Task<double?> GetTradeCountBaselineAsync(string symbol, CancellationToken ct = default)
     {

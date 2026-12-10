@@ -31,6 +31,8 @@ public sealed class OkxTradeChannel() : TradeChannel(50_000);
 
 public sealed class BybitTradeChannel() : TradeChannel(50_000);
 
+public sealed class BinancePerpTradeChannel() : TradeChannel(50_000);
+
 /// <summary>Bounded kline buffer; klines are low volume, so it is small.</summary>
 public sealed class KlineChannel
 {

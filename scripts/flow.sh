@@ -28,7 +28,8 @@ setting() {
 COUNTX=$(setting FlowStrategy__Signal__TradeCountSurgeMultiple TradeCountSurgeMultiple)
 WINDOW=$(setting FlowStrategy__Signal__CountWindowMinutes CountWindowMinutes)
 MINVOL=$(setting FlowStrategy__Signal__MinVolumeUsd MinVolumeUsd)
-COUNTX=${COUNTX:-0}; WINDOW=${WINDOW:-5}; MINVOL=${MINVOL:-0}
+MAXPS=$(setting FlowStrategy__Signal__MaxPerpSpotRatio MaxPerpSpotRatio)
+COUNTX=${COUNTX:-0}; WINDOW=${WINDOW:-5}; MINVOL=${MINVOL:-0}; MAXPS=${MAXPS:-0}
 
 render() {
 clear 2>/dev/null || true
@@ -86,7 +87,7 @@ SQL
 echo
 
 # -- 3. What the trigger reads, live ------------------------------------------
-bold "3. LIVE TRIGGER: last ${WINDOW} min trades >= ${COUNTX}x normal AND 15 min volume >= \$$(m "$MINVOL")M"
+bold "3. LIVE TRIGGER: last ${WINDOW} min trades >= ${COUNTX}x normal AND 15 min volume >= \$$(m "$MINVOL")M AND perp/spot < ${MAXPS}"
 $PSQLT <<SQL
 WITH b AS (
   SELECT bucket_start, sum(buy_count + sell_count) AS trades, count(*) AS venues
@@ -94,14 +95,18 @@ WITH b AS (
   GROUP BY bucket_start),
 base AS (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY trades) * $WINDOW / 15.0 AS med
          FROM b WHERE venues = (SELECT max(venues) FROM b)),
-t AS (SELECT sum(quote_qty) AS vol,
-             count(*) FILTER (WHERE trade_time >= now() - interval '$WINDOW minutes') AS n,
-             count(*) FILTER (WHERE trade_time >= now() - interval '$WINDOW minutes' AND NOT is_buyer_maker) AS nb
-      FROM trades WHERE symbol='$SYMBOL' AND trade_time >= now() - interval '15 minutes')
+t AS (SELECT sum(quote_qty) FILTER (WHERE symbol='$SYMBOL') AS vol,
+             count(*) FILTER (WHERE symbol='$SYMBOL' AND trade_time >= now() - interval '$WINDOW minutes') AS n,
+             count(*) FILTER (WHERE symbol='$SYMBOL' AND trade_time >= now() - interval '$WINDOW minutes' AND NOT is_buyer_maker) AS nb,
+             sum(quote_qty) FILTER (WHERE symbol='${SYMBOL}_PERP')
+               / nullif(sum(quote_qty) FILTER (WHERE symbol='$SYMBOL' AND exchange='BINANCE'), 0) AS ps
+      FROM trades WHERE symbol IN ('$SYMBOL', '${SYMBOL}_PERP') AND trade_time >= now() - interval '15 minutes')
 SELECT n AS trades,
        to_char(n / nullif(base.med,0),'FM990.0') || 'x' AS vs_normal,
        '\$' || to_char(vol/1e6,'FM990.00') || 'M' AS volume_15m,
+       coalesce(to_char(ps,'FM990.0'), 'no perp data') AS perp_spot,
        CASE WHEN $COUNTX > 0 AND n >= $COUNTX * base.med AND vol >= $MINVOL
+                 AND ($MAXPS = 0 OR coalesce(ps, 999) < $MAXPS)
             THEN '>>> ' || CASE WHEN 2*nb >= n THEN 'LONG' ELSE 'SHORT' END
             ELSE 'no' END AS fires
 FROM t, base;

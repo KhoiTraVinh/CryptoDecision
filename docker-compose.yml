@@ -78,6 +78,9 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
         --topic bybit.trade.solusdt --partitions 3 --replication-factor 1
         --config retention.ms=259200000 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic binance.perp.trade.solusdt_perp --partitions 3 --replication-factor 1
+        --config retention.ms=259200000 &&
         echo All Kafka topics created successfully
     restart: "no"
 
@@ -275,11 +278,13 @@ services:
 
       # ── HV (XVENUE_FLOW) ───────────────────────────────────────────────────
       # Entry: 3-venue trades in the last window >= SURGE_MULTIPLE x 7-day normal and 15 min
-      # volume >= HV_MIN_VOLUME_USD, on the side with more trades. Exit: stop = max(fee floor,
+      # volume >= HV_MIN_VOLUME_USD, spot-led (Binance perp/spot 15 min volume <
+      # HV_MAX_PERP_SPOT_RATIO; 0 = off), on the side with more trades. Exit: stop = max(fee floor,
       # MinStopPct), target = stop x TargetRiskMultiple, or high_volume_max_hold_minutes.
       FlowStrategy__Signal__TradeCountSurgeMultiple: "${TRADE_COUNT_SURGE_MULTIPLE:-4}"
       FlowStrategy__Signal__CountWindowMinutes:      "${TRADE_COUNT_WINDOW_MINUTES:-5}"
       FlowStrategy__Signal__MinVolumeUsd:            "${HV_MIN_VOLUME_USD:-3300000}"
+      FlowStrategy__Signal__MaxPerpSpotRatio:        "${HV_MAX_PERP_SPOT_RATIO:-5}"
       FlowStrategy__TargetRiskMultiple:         "${TARGET_RISK_MULTIPLE:-2.0}"
       FlowStrategy__MinStopPct:                 "${MIN_STOP_PCT:-0.020}"
 
