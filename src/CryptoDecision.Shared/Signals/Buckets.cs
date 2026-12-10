@@ -12,7 +12,4 @@ public static class Buckets
     /// <summary>Floors a timestamp onto the grid; UTC kind so Npgsql never treats it as local.</summary>
     public static DateTime FloorUtc(DateTime utc) =>
         new(utc.Ticks - utc.Ticks % Width.Ticks, DateTimeKind.Utc);
-
-    /// <summary>The bucket still filling; anything at or after it is partial and must not be scored.</summary>
-    public static DateTime OpenBucketUtc(DateTime nowUtc) => FloorUtc(nowUtc);
 }

@@ -49,7 +49,8 @@ public sealed class CrossVenueFlowStrategy(
 
         try
         {
-            var set = await flowRepo.GetRecentAsync(opts.Symbol, tuning.Signal.MinimumBars, ct);
+            // Newest closed bucket per venue: only freshness and venue count are read.
+            var set = await flowRepo.GetRecentAsync(opts.Symbol, 1, ct);
 
             if (set.VenueCount == 0)
                 return Refuse("NO_FLOW_BARS", "flow_bars_15m has no closed buckets for this symbol.");
@@ -146,7 +147,7 @@ public sealed class CrossVenueFlowStrategy(
         var volume   = $"${live.TotalUsd / 1_000_000m:F2}M";
 
         if (multiple < s.TradeCountSurgeMultiple || live.TotalUsd < s.MinVolumeUsd)
-            return FlowVerdict.Abstain("BELOW_NEWS_PRINT",
+            return FlowVerdict.Abstain("BELOW_TRIGGER",
                 $"Trades in the last {s.CountWindowMinutes} min are {multiple:F1}x normal (trigger " +
                 $"{s.TradeCountSurgeMultiple:F1}x); 15 min volume {volume} (floor ${s.MinVolumeUsd / 1_000_000m:F1}M).",
                 ofi, set.VenueCount);

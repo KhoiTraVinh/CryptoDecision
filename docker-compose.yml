@@ -1,13 +1,7 @@
 name: cryptodecision
 
-# Docker's json-file driver keeps every line a container has ever written, with no
-# limit unless one is set here. Measured on the running host: 858 MB of container logs
-# after three days, 649 MB of it the processor alone at ~215 MB/day, growing without
-# bound. It has never filled the disk only because every deploy recreates the
-# containers and starts the files over — which is luck, not a policy.
-#
-# 50m x 3 caps the whole stack at roughly 1.8 GB and keeps about a day of processor
-# history, which is longer than the window any incident here has needed.
+# json-file has no size cap by default; 50m x 3 bounds each container (~1.8 GB stack,
+# about a day of processor logs).
 x-logging: &default-logging
   driver: json-file
   options:
@@ -21,10 +15,7 @@ services:
     image: apache/kafka:3.8.0
     container_name: kafka
     logging: *default-logging
-    # Without this, Docker defaults to "no" and kafka does NOT come back after a
-    # host reboot or a daemon restart, while every unless-stopped service does.
-    # The bot then runs against a stack that is missing its backbone and looks
-    # like a bot fault. Same reason as postgres below.
+    # Docker's default is "no": without this kafka does not return after a reboot.
     restart: unless-stopped
     ports:
       - "9092:9092"
@@ -45,9 +36,7 @@ services:
       KAFKA_LOG_RETENTION_HOURS:           72
       KAFKA_LOG_SEGMENT_BYTES:             104857600
       KAFKA_NUM_NETWORK_THREADS:           2
-      # 2, not 4. On a 2-vCPU host four IO threads oversubscribe the box and the JVM
-      # spends time context-switching rather than doing work. Throughput here is one
-      # symbol at ~28 trades/sec, which one thread would carry.
+      # One symbol at ~28 trades/s; more IO threads only add context switching.
       KAFKA_NUM_IO_THREADS:                2
       # Single-broker: internal topics must use replication-factor=1
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR:          1
@@ -74,9 +63,7 @@ services:
       kafka:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
-    # command must be a single-element list so Docker Compose does NOT
-    # tokenize it — passing a plain string causes it to be word-split and
-    # only the first token is used as the -c script (rest become $0, $1…).
+    # Single-element list: a plain string is word-split and only the first token reaches -c.
     command:
       - >-
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
@@ -99,25 +86,15 @@ services:
     image: postgres:16
     container_name: postgres
     logging: *default-logging
-    # The whole stack is downstream of this. With no policy Docker defaults to
-    # "no", so a reboot brings back bot, processor and ingestion but not their
-    # database -- the worst possible half-recovery for an unattended bot.
+    # Everything depends on postgres; without this it does not return after a reboot.
     restart: unless-stopped
     ports:
       - "5432:5432"
-    # Raised from 768m. Postgres is the workhorse here and the only service whose
-    # performance is cache-sensitive; with a 7-day trades window (~2.5 GB) more page
-    # cache is the highest-value gigabyte in the budget.
+    # The one cache-sensitive service; the 7-day trades window (~2.5 GB) wants page cache.
     mem_limit: 1g
     environment:
-      # Parameterised so the value in .env is the value in force. It was hardcoded to
-      # `crypto` here while db-migrate connected with ${POSTGRES_PASS} from .env — so
-      # setting that secret broke the migration with psql exit 2 (connection failed)
-      # and changed nothing else, because every other client hardcoded `crypto` too.
-      #
-      # initdb reads these ONLY when the data volume is empty. Changing the password
-      # against an existing volume does not change the database password: the volume
-      # has to be recreated, or this set back to what the volume was built with.
+      # initdb reads these ONLY on an empty volume: changing the password later does not
+      # change the database password. Every client uses the same variables.
       POSTGRES_DB:       "${POSTGRES_DB:-crypto}"
       POSTGRES_USER:     "${POSTGRES_USER:-crypto}"
       POSTGRES_PASSWORD: "${POSTGRES_PASS:-crypto}"
@@ -137,23 +114,8 @@ services:
         -c track_activity_query_size=2048
         -c log_min_duration_statement=1000
     healthcheck:
-      # Interpolated by Compose, not by the container shell. A $-escaped variable
-      # here would have to survive two layers of escaping, and it did not — it
-      # collapsed to a single $ and Compose resolved it to an empty string, giving
-      # `pg_isready -U ""`. That fails, postgres never reports healthy, and every
-      # service that waits on it never starts. Same source of truth either way.
-      # pg_isready, not a query.
-      #
-      # It is tempting to make this authenticate — a password mismatch leaves postgres
-      # reporting healthy while every client fails to log in, and the first symptom is
-      # "container processor is unhealthy" three services downstream. But a healthcheck
-      # running inside this container cannot test that: the official image's pg_hba
-      # grants `trust` to local-socket and loopback connections, so psql succeeds here
-      # whatever the password is. A check that always passes is worse than one with a
-      # known blind spot.
-      #
-      # The credentials are verified where they can be — db-migrate connects over TCP
-      # from another container and therefore actually authenticates. See sql/migrate.sh.
+      # Interpolated by Compose, not $$-escaped (that collapsed to an empty user). It cannot
+      # test the password (local connections are `trust`); db-check does that over TCP.
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crypto} -d ${POSTGRES_DB:-crypto}"]
       interval: 10s
       timeout: 5s
@@ -161,21 +123,8 @@ services:
       start_period: 20s
 
   # ── Credential canary ─────────────────────────────────────────────────────
-  #
-  # Verifies that the configured credentials actually log in, before anything else
-  # starts. Depends on postgres alone, so it has no schema prerequisites and cannot
-  # be blocked by the services it protects.
-  #
-  # This exists because the diagnostic was previously unreachable. A password
-  # mismatch — the most likely reason the database is unusable, since
-  # POSTGRES_PASSWORD only applies to an empty volume — failed first inside
-  # ProcessorService, and the operator saw "container processor is unhealthy" with
-  # nothing about credentials. The clear message lived in db-migrate, which waits on
-  # processor, so it never ran.
-  #
-  # The postgres healthcheck cannot cover this: the official image grants `trust` to
-  # local-socket and loopback connections, so a query run inside that container
-  # succeeds whatever the password is. This container connects over TCP.
+  # Logs in over TCP before anything else starts, so a password mismatch reports itself
+  # instead of surfacing as an unhealthy processor. Depends on postgres alone.
   db-check:
     image: postgres:16
     container_name: db-check
@@ -188,8 +137,7 @@ services:
       PGPASSWORD: "${POSTGRES_PASS:-crypto}"
       PGDATABASE: "${POSTGRES_DB:-crypto}"
       SQL_DIR:    /sql
-      # Same script as db-migrate, stopping after the credential check. One script so
-      # the two cannot disagree about what a working connection is.
+      # Same script as db-migrate, stopping after the credential check.
       CHECK_ONLY: "1"
     volumes:
       - ./sql:/sql:ro
@@ -200,18 +148,7 @@ services:
     restart: "no"
 
   # ── Schema migrations ─────────────────────────────────────────────────────
-  #
-  # Applies sql/*.sql in filename order, once each, recorded in schema_migrations.
-  #
-  # This replaces docker-entrypoint-initdb.d, which could not do the job: Postgres
-  # runs that directory only when the data volume is empty, so it never applied
-  # anything on an upgrade, and the mount list stopped at 011. Migrations 012-022 —
-  # flow_bars_15m, per-trade exit geometry, the entry cap, risk-based sizing, both
-  # readiness views — were applied by hand to one machine. A fresh instance would
-  # have started, reported healthy, and abstained forever against a table that did
-  # not exist.
-  #
-  # Every service that touches the database waits on this completing successfully.
+  # Applies sql/*.sql in filename order, once each (schema_migrations). The bots wait on it.
   db-migrate:
     image: postgres:16
     container_name: db-migrate
@@ -224,9 +161,8 @@ services:
       PGPASSWORD: "${POSTGRES_PASS:-crypto}"
       PGDATABASE: "${POSTGRES_DB:-crypto}"
       SQL_DIR:    /sql
-      # Set to 1 exactly once, against a database already migrated by hand, to record
-      # the existing files without re-running them. Never against an empty database —
-      # it would produce a ledger claiming a schema that does not exist.
+      # 1 only once, on a hand-migrated database, to record files without running them.
+      # Never on an empty database.
       MIGRATE_BASELINE: "${MIGRATE_BASELINE:-0}"
     volumes:
       - ./sql:/sql:ro
@@ -234,13 +170,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      # Waits for ProcessorService, which owns the base schema.
-      #
-      # DatabaseInitializer creates trades, klines_1m,
-      # bot_trades and the bot_config columns, and it runs before
-      # host.RunAsync() — so a healthy processor means those tables exist. The sql/
-      # files are increments on top of that and several of them (006 onward) alter
-      # tables they do not create.
+      # The processor's DatabaseInitializer creates the base tables that sql/006+ alter.
       processor:
         condition: service_healthy
     restart: "no"
@@ -262,8 +192,7 @@ services:
     depends_on:
       kafka-init:
         condition: service_completed_successfully
-      # Gated on the credential canary so a bad password reports itself instead of
-      # surfacing here as an unhealthy container with a stack trace.
+      # Gated on db-check so a bad password reports itself there.
       db-check:
         condition: service_completed_successfully
     restart: unless-stopped
@@ -308,49 +237,27 @@ services:
       dockerfile: CryptoDecision.BotService/Dockerfile
     container_name: bot
     logging: *default-logging
-    # Raised from 128m. The process was steady at 92 MB against that cap — 72%, with
-    # no headroom for a GC to work in — and stalled with every thread in futex_wait.
-    # 256m matches the other .NET services here and is still small; the GC mode was
-    # the larger half of that problem and is fixed in the csproj.
+    # 128m left the GC no headroom and the process stalled.
     mem_limit: 256m
     environment: &bot-environment
       DOTNET_ENVIRONMENT:              Production
 
       # ── Which account does this container trade? ──────────────────────────
-      #
-      # Execution is one process per account. Unset means 1, the operator, so this
-      # file behaves exactly as it did before accounts existed. The customer's
-      # container overrides it below.
+      # One process per account; unset means 1, the operator. bot-customer overrides it.
       Bot__AccountId:                  "${BOT_ACCOUNT_ID:-1}"
       ConnectionStrings__Postgres:     "Host=postgres;Port=5432;Database=${POSTGRES_DB:-crypto};Username=${POSTGRES_USER:-crypto};Password=${POSTGRES_PASS:-crypto};Pooling=true;MinPoolSize=2;MaxPoolSize=20;"
 
       # ── OKX live order placement ──
-      #
-      # Credentials come from the host environment or a .env file and are never
-      # written into this file — it is committed, they are not.
-      #
-      # Okx__EnableLiveTrading is the arm switch and defaults to false, so a
-      # deployment that has credentials still cannot place an order until this is
-      # deliberately set. bot_config.paper_mode=false is the second, separate
-      # switch. Okx__DemoTrading=true routes every order to OKX's simulated
-      # account, which is where a new configuration belongs first.
-      # Empty is now a NORMAL state, not a misconfiguration. With the client API on,
-      # the bot signs with the key linked through the app (client_link) and these are
-      # expected to be absent — see IOkxCredentialSource. OkxOptions.DescribeRefusal
-      # no longer checks them; the credential source does.
+      # Credentials come from .env, never this committed file. Real orders need
+      # EnableLiveTrading=true, DemoTrading=false and bot_config.paper_mode=false.
+      # Empty is normal with the client API on: the bot signs with the app-linked key.
       Okx__ApiKey:                     "${OKX_API_KEY:-}"
       Okx__ApiSecret:                  "${OKX_API_SECRET:-}"
       Okx__Passphrase:                 "${OKX_PASSPHRASE:-}"
 
       # ── Client API: the phone app's endpoint ──────────────────────────────
-      #
-      # Lives here, in the file CI rsyncs, and NOT in a side compose file. It was in
-      # one until 11-13 and every CI deploy silently dropped it: the deploy runs
-      # `docker compose -f docker-compose.yml -f docker-compose.prod.yml`, so a third
-      # file is simply not read, and the API came back up with none of this set.
-      #
-      # Off by default. A box that only trades the operator's own account never opens
-      # a port that can accept somebody else's API key.
+      # Must live in this file: CI reads only docker-compose.yml + docker-compose.prod.yml.
+      # Off by default so an operator-only box opens no port that accepts others' keys.
       ClientApi__Enabled:              "${CLIENT_API_ENABLED:-false}"
       ClientApi__Port:                 "${CLIENT_API_PORT:-8090}"
       ClientApi__MinAmountUsd:         "${CLIENT_API_MIN_AMOUNT_USD:-10}"
@@ -358,9 +265,7 @@ services:
       # The app's Poly tab reads this wallet (public data only), for account 1 alone.
       # Same variable the polymarket service trades from; empty hides the tab.
       ClientApi__Polymarket__Wallet:   "${POLY_FUNDER_ADDRESS:-}"
-      # No default: ClientLinkStore throws at construction without it rather than
-      # accept a customer's OKX secret it cannot encrypt. Generate with
-      # `openssl rand -base64 32`.
+      # No default: ClientLinkStore refuses to start without it. `openssl rand -base64 32`.
       ClientApi__EncryptionKey:        "${CLIENT_API_ENCRYPTION_KEY:-}"
       Okx__DemoTrading:                "${OKX_DEMO_TRADING:-true}"
       Okx__EnableLiveTrading:          "${OKX_ENABLE_LIVE_TRADING:-false}"
@@ -369,10 +274,9 @@ services:
       Okx__MarginMode:                 "${OKX_MARGIN_MODE:-isolated}"
 
       # ── HV (XVENUE_FLOW) ───────────────────────────────────────────────────
-      # Entry: trades across the three venues in the last TRADE_COUNT_WINDOW_MINUTES at
-      # TRADE_COUNT_SURGE_MULTIPLE x the 7-day normal, with 15 min volume >= HV_MIN_VOLUME_USD;
-      # enter with the side with more trades. Exit: stop = max(fee floor, MinStopPct),
-      # target = stop x TargetRiskMultiple, or bot_config.high_volume_max_hold_minutes.
+      # Entry: 3-venue trades in the last window >= SURGE_MULTIPLE x 7-day normal and 15 min
+      # volume >= HV_MIN_VOLUME_USD, on the side with more trades. Exit: stop = max(fee floor,
+      # MinStopPct), target = stop x TargetRiskMultiple, or high_volume_max_hold_minutes.
       FlowStrategy__Signal__TradeCountSurgeMultiple: "${TRADE_COUNT_SURGE_MULTIPLE:-4}"
       FlowStrategy__Signal__CountWindowMinutes:      "${TRADE_COUNT_WINDOW_MINUTES:-5}"
       FlowStrategy__Signal__MinVolumeUsd:            "${HV_MIN_VOLUME_USD:-3300000}"
@@ -393,26 +297,9 @@ services:
       start_period: 60s
 
   # ── A customer's account ────────────────────────────────────────────────────
-  #
-  # The same image as `bot`, pointed at a different account. Everything that makes
-  # a trading decision -- the strategies, the gates, the thresholds -- is shared
-  # through the YAML anchor above, so the two containers cannot drift into trading
-  # different rules by accident. Only two things differ, and both are below.
-  #
-  # Why a second CONTAINER rather than a second account inside one process:
-  # the trading loop, its circuit breakers, its open-position recovery and its
-  # credential cache were all written around a single account and are correct
-  # exactly as they stand, provided each process only ever sees one. Teaching that
-  # loop to interleave two accounts is a deep change to the code that places real
-  # orders; running it twice is not a change to it at all.
-  #
-  # The cost is honest and small: one more .NET process (~100 MB) and one more set
-  # of price-feed connections. A third customer is a third copy of this block.
-  #
-  # It idles harmlessly until BOTH are true: bot_config row 2 exists with
-  # enabled = true, and a key is linked to account 2 through the app. With no key
-  # it logs "no OKX key is linked" and places nothing -- it cannot fall back to
-  # the operator's key, by design (see LinkedOkxCredentialSource).
+  # Same image and shared env anchor as `bot`, so trading rules cannot drift. One container
+  # per account because the trading loop assumes a single account. Idles until bot_config
+  # row 2 is enabled and a key is linked; never falls back to the operator's key.
   bot-customer:
     build:
       context: ./src
@@ -426,12 +313,8 @@ services:
       # 1. Whose money this one spends.
       Bot__AccountId:                  "2"
 
-      # 2. No second listener. The client API serves EVERY account's handset from
-      #    the `bot` container -- the bearer token says which account the caller
-      #    is -- so a second one here would be a duplicate service fighting for
-      #    port 8090. It still needs ClientApi__Enabled inherited as true, because
-      #    that is what makes it sign with the app-linked key rather than with
-      #    Okx__ApiKey from the environment.
+      # 2. No second listener: `bot` serves every account's API. ClientApi__Enabled stays
+      #    inherited true so this one signs with the app-linked key.
       ClientApi__ServeHttp:            "false"
     depends_on:
       postgres:
@@ -446,34 +329,22 @@ services:
       retries: 3
       start_period: 60s
   # ── Polymarket esports entry bot ────────────────────────────────────────────
-  #
-  # Independent of everything above it: no Postgres, no Kafka. It talks
-  # only outbound to Gamma, the CLOB and the Data API, and keeps its state on the
-  # exchange rather than on disk, so it can be started and stopped on its own.
-  #
-  # Polymarket__DryRun defaults to TRUE. It scans, decides and logs, and sends
-  # nothing. That is the arm switch; the private key alone does not arm it.
+  # Independent: no Postgres or Kafka, state lives on the exchange.
+  # Polymarket__DryRun (default true) is the arm switch, not the private key.
   polymarket:
     build:
       context: ./src
       dockerfile: CryptoDecision.PolymarketService/Dockerfile
     container_name: polymarket
     logging: *default-logging
-    # 1g, not the 256m this started on. The scan parses Gamma event pages, and one page of
-    # 100 football events carries about fifty markets each - six to eight megabytes of JSON
-    # - across seventeen competition tags. At 256m that threw OutOfMemoryException mid-scan
-    # and silently dropped every football page after the first, which is the worst kind of
-    # failure here: the bot kept running and just stopped seeing most of the market.
-    # Measured 277 MB in steady state, so this is roughly 3.5x headroom.
+    # Gamma football pages are 6-8 MB of JSON; 256m silently OOMed mid-scan. ~277 MB steady.
     mem_limit: 1g
     environment:
       DOTNET_ENVIRONMENT:          Production
 
       # ── Wallet. Never written into this file; it is committed, these are not. ──
-      # PrivateKey is the key of the self-custody wallet (OKX Web3 Wallet), and
-      # FunderAddress is the Polymarket wallet address from the Deposit page —
-      # NOT the OKX wallet address. Getting those two out of step is the single
-      # most likely way for every order to be rejected.
+      # FunderAddress is the Polymarket address from the Deposit page, NOT the OKX
+      # wallet's; mismatching it with PrivateKey rejects every order.
       Polymarket__PrivateKey:      "${POLY_PRIVATE_KEY:-}"
       Polymarket__FunderAddress:   "${POLY_FUNDER_ADDRESS:-}"
       Polymarket__SignatureType:   "${POLY_SIGNATURE_TYPE:-2}"
@@ -525,25 +396,10 @@ services:
       # Chu ky dong bo voi san (lenh mo, vi the, dat lai lenh, CHOT LOI). Mac dinh 300s.
       # Chot loi chi chay trong luc dong bo, nen day la do tre toi da de dat lenh ban.
       Polymarket__PositionRefreshSeconds: "${POLY_SYNC_SECONDS:-300}"
-      # Giu true. Tach dong tien cua @greenworld theo so phe nam trong mot market:
-      # 25 market om ca hai phe @1c tra ve +$3.243, con 2.139 market chi mot phe lo
-      # $1.962. Om ca hai phe o 1c la cam chac ben thang voi gia ~2c.
+      # Giu true: om ca hai phe o 1c la cam chac ben thang voi gia ~2c.
       Polymarket__RestBothSides:   "${POLY_REST_BOTH_SIDES:-true}"
       # ── THE POLYMARKET DEFAULTS ON THIS BLOCK ARE LIVE. Do not "align" them. ──
-      #
-      # Polymarket geo-blocks the production region, so the instance that actually
-      # rests orders is the LOCAL one. Local has no deploy workflow writing a .env,
-      # which means `${VAR:-default}` falls through to the default on each line --
-      # these numbers are the running configuration, not documentation of it.
-      #
-      # The same lines in .github/workflows/deploy.yml are the opposite: that file
-      # writes ~/cryptodecision/.env on the production host, where the service is
-      # blocked and places nothing. So when the two disagree, THIS file is the one
-      # that trades, and an edit here changes real behaviour today.
-      #
-      # 0.10 was briefly changed to 0.07 on 2026-10-16 on exactly the wrong reading
-      # of that precedence -- treating production as authoritative and this as dead
-      # text. Reverted the same day. Left here as the reason not to repeat it.
+      # CI never writes .env; any POLY_* the box's .env omits runs on these defaults.
       # Nguong arm. ArmBelowAsk la gia tri du phong cho mon khong khai bao rieng; gia tri
       # tinh theo DONG nen 1.0 = 100 xu = vao ngay, KHONG phai 1 xu. Muc lenh nam cho la
       # Polymarket__EntryPricesCsv.
@@ -555,10 +411,7 @@ services:
       Polymarket__ArmAboveAsk:          "${POLY_ARM_ABOVE_ASK:-0}"
       Polymarket__ArmAboveAskByGameCsv: "${POLY_ARM_MIN_BY_GAME:-}"
 
-      # Bong da. Do tren 1.570 token cua 806 market da dong: cua thua chi xuong toi 1c o
-      # 2,0% so market (vi market dong ngay tieng coi man cuoc), nen ky vong la 1 lenh
-      # khop moi 32 ngay. Moi muc tren 0.01 do duoc deu phang hoac am, nen muc gia cho
-      # bong da tach rieng va khong bao gio dung chung voi esports.
+      # Bong da: muc gia tach rieng, khong bao gio dung chung voi esports.
 
       # Contract ky lenh (EIP-712 verifyingContract). Mac dinh = clob-client 5.8.1.
       # Polymarket dang chuyen sang rails pUSD voi contract moi; de o day de doi
@@ -571,25 +424,9 @@ services:
     restart: unless-stopped
 
   # ── Cloudflare tunnel: publishes the client API to the customer's phone ─────
-  #
-  # Scaled to zero unless CLOUDFLARED_REPLICAS is set, so a deployment that does
-  # not serve an app never starts it. Here rather than in a side compose file for
-  # the reason given on the ClientApi block above: CI reads exactly two -f files,
-  # and anything outside them is dropped on every deploy.
-  #
-  # QUICK tunnel — no Cloudflare account and no domain, at the cost of a fresh
-  # random *.trycloudflare.com hostname every time this container starts. That is
-  # why the app takes its server address as a field instead of having one built
-  # into the APK. Read the current hostname with:
+  # Off unless CLOUDFLARED_REPLICAS is set. Quick tunnel: new hostname on every start:
   #   docker logs cloudflared 2>&1 | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com'
-  #
-  # Cloudflare documents quick tunnels as test-only and caps them at 200
-  # concurrent requests. Moving to a named tunnel later is a token and two lines.
-  #
-  # No ports and no volumes: it reaches the API over the compose network as
-  # bot:8090, so that port is never published on the host. The API speaks plain
-  # HTTP and carries a customer's OKX secret — publishing it, even to the LAN,
-  # would put that secret on the wire in the clear.
+  # No published port: the API is plain HTTP carrying OKX secrets, reached only as bot:8090.
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: cloudflared

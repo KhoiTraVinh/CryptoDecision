@@ -1,15 +1,9 @@
 #!/usr/bin/env bash
 # What HV reads: the trade-rate surge and the 15-minute volume floor, per bucket and live.
-#
 #     bash ~/cryptodecision/scripts/flow.sh          once
 #     bash ~/cryptodecision/scripts/flow.sh -w       every 30s until Ctrl-C
-#
-# Two readings, not the same thing:
-#   1. The bot's own verdict (strategy_verdicts). Authoritative, but not refreshed while a
-#      position is open, the cooldown runs or the bot is disabled.
-#   2. The trigger recomputed in SQL, so there is a reading when the bot is not scoring.
-#
-# Thresholds are read from the running container, never hardcoded here.
+# The bot's verdict is not refreshed while a position is open, in cooldown or disabled,
+# so the trigger is also recomputed in SQL. Thresholds come from the running container.
 set -euo pipefail
 
 SYMBOL="${SYMBOL:-SOLUSDT}"
@@ -138,13 +132,8 @@ dim "is carrying the whole move."
 echo
 
 # -- 5. Whether a signal could become a trade even if one fired ---------------
-#
-# A signal is only half the question. Position caps sit between an actionable verdict
-# and an order, and from the outside a bot blocked by one of them looks identical to a
-# bot with nothing to trade.
-#
-# Caps are read via row_to_json, so a missing column prints "not migrated" instead of
-# aborting the statement.
+# A bot blocked by a cap looks like one with nothing to trade. row_to_json so a missing
+# column prints "not migrated" instead of aborting the statement.
 bold "5. POSITION BOOK -- can a signal even become a trade?"
 $PSQLT <<SQL
 WITH o AS (SELECT COALESCE(strategy,'?') s, COALESCE(entry_path,'(unmarked)') p, side
@@ -167,8 +156,6 @@ SELECT lim AS limit_on, cur AS open, COALESCE(cap::text,'--') AS cap,
 FROM r ORDER BY ord;
 SQL
 
-# The rows are gates in series, not budgets that add up: each can only refuse. An HV
-# position occupies one of the strategy's own slots, never an extra one.
 dim "the caps are gates in series: an HV position uses a per-strategy slot, never an extra one"
 
 $PSQLT <<SQL

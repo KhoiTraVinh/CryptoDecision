@@ -62,7 +62,7 @@ trades. Refusals carry named codes:
 
 | code | meaning |
 |---|---|
-| `BELOW_NEWS_PRINT` | trade rate or volume under the trigger |
+| `BELOW_TRIGGER` | trade rate or volume under the trigger |
 | `COUNT_PERFECTLY_BALANCED` | trigger reached with buys exactly equal to sells |
 | `NO_COUNT_BASELINE` | under two days of `flow_bars_15m` history |
 | `NO_FLOW_BARS` / `FLOW_BARS_STALE` | aggregation has not run, or has stopped |

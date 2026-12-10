@@ -1,15 +1,8 @@
 -- What each entry path is actually worth, read separately.
---
 --     ssh user@192.168.1.254 "cd ~/cryptodecision && docker exec -i postgres \
 --         psql -U crypto -d crypto" < scripts/rules.sql
---
--- HV trades split by `entry_path`: HIGH_VOLUME (volume trigger), TRADE_COUNT (trade-count
--- trigger) and HIGH_VOLUME_REVERSAL (the flow turning over). Retired strategies still show under
--- their own `strategy` names.
---
--- R is recovered as pnl_pct / stop_pct, since the stop distance is what one R is. Rows
--- without stored geometry cannot be expressed in R and are counted separately rather
--- than folded in at some assumed stop.
+-- HV splits by entry_path: HIGH_VOLUME, TRADE_COUNT, HIGH_VOLUME_REVERSAL.
+-- R = pnl_pct / stop_pct; rows without a stored stop are counted, never priced in R.
 
 \pset border 2
 \pset pager off
@@ -66,8 +59,7 @@ ORDER BY 1, 2;
 \echo ''
 \echo '════════ 2. The three checks, per rule ════════'
 \echo '-- Nothing in this repository is treated as a finding unless it holds in BOTH'
-\echo '-- halves of its own window AND after discarding its single best trade. Two'
-\echo '-- separate "findings" turned out to be one flash crash each.'
+\echo '-- halves of its own window AND after discarding its single best trade.'
 \echo '-- A rule with fewer than ~20 closed trades cannot fail these honestly; it can'
 \echo '-- only fail to populate them.'
 WITH t AS (
@@ -109,11 +101,8 @@ ORDER BY 1, 2;
 
 \echo ''
 \echo '════════ 3. How each rule exits ════════'
-\echo '-- The exit mix is the fastest way to see a rule doing something other than what'
-\echo '-- it was measured doing. Two shapes to watch for: OFI_REVERSAL crowding out TP'
-\echo '-- entirely (the barriers have stopped participating), and TP collapsing toward'
-\echo '-- zero under dynamic TP/SL (the target retreats as price advances toward it,'
-\echo '-- which is H12 failing in exactly the way its simulation predicted).'
+\echo '-- The exit mix shows a rule doing something other than what it was measured doing:'
+\echo '-- HV mostly closes on HV_TIMEOUT; a run of EXCHANGE_SL is the shape to worry about.'
 SELECT COALESCE(strategy, '?')         AS strategy,
        COALESCE(entry_path, '(unmarked)') AS entry_path,
        COALESCE(close_reason, '(open)')   AS close_reason,
@@ -128,12 +117,8 @@ ORDER BY 1, 2, 4 DESC;
 \echo ''
 \echo '════════ 4. The position book against every limit ════════'
 \echo '-- Position caps, checked in this order. BINDING means a signal now would be refused.'
--- The caps are read through row_to_json rather than as columns, so this file runs
--- against a database that has not had sql/032 and sql/033 applied yet. Naming a column
--- that does not exist aborts the statement with "column does not exist"; extracting a
--- missing key from a json row yields NULL, which prints as "not migrated" and tells the
--- operator something useful instead of failing. That matters because this script is most
--- wanted exactly when a deploy is half-done.
+-- Caps read via row_to_json so a missing column prints "not migrated" instead of
+-- aborting; this script is most wanted when a deploy is half-done.
 WITH o AS (
     SELECT COALESCE(strategy, '?') AS strategy,
            COALESCE(entry_path, '(unmarked)') AS entry_path,
@@ -156,7 +141,7 @@ rows AS (
            COALESCE((SELECT MAX(n) FROM (SELECT COUNT(*) n FROM o GROUP BY strategy, side) x), 0)::INT,
            per_side FROM lim
     UNION ALL
-    SELECT 3, 'open news-print (HV) positions',
+    SELECT 3, 'open HV positions',
            (SELECT COUNT(*) FROM o WHERE entry_path IN ('HIGH_VOLUME', 'HIGH_VOLUME_REVERSAL', 'TRADE_COUNT'))::INT,
            high_volume FROM lim
 )

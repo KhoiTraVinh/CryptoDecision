@@ -11,11 +11,7 @@ namespace CryptoDecision.Shared.Signals;
 public sealed record FlowSignalOptions(
     double  TradeCountSurgeMultiple = 4.0,
     int     CountWindowMinutes      = 5,
-    decimal MinVolumeUsd            = 3_300_000m)
-{
-    /// <summary>Closed buckets loaded per decision, for the freshness check.</summary>
-    public int MinimumBars => 48;
-}
+    decimal MinVolumeUsd            = 3_300_000m);
 
 /// <summary>Values of bot_trades.entry_path. The position limits read them back.</summary>
 public static class EntryPaths

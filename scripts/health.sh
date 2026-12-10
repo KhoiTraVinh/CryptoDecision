@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
-# One-command health check, meant to be run ON the host that runs the stack:
-#
+# Health check, run on the stack host:
 #     bash ~/cryptodecision/scripts/health.sh
-#
-# Every bug on this bot that ever mattered left the containers healthy and the
-# health endpoint green. So this deliberately does not ask "is anything crashed?" --
-# it asks, for each thing that must be true, whether it is actually true right
-# now, and prints FAIL when it is not.
-#
-# Service expectations are DERIVED from the compose file, never hardcoded. A
-# hardcoded list stops covering a service the moment someone adds one, and that
-# mistake has already been made three times in this repo.
+# Checks that each invariant actually holds, not just that containers are up.
+# Services are derived from the compose file, never hardcoded.
 
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -18,19 +10,14 @@ cd "$(dirname "$0")/.." || exit 1
 if docker compose version >/dev/null 2>&1; then C="docker compose"; else C="docker-compose"; fi
 PSQL="docker exec -i postgres psql -U ${POSTGRES_USER:-crypto} -d ${POSTGRES_DB:-crypto} -qtA"
 
-# Compose normalises the project name to lowercase alphanumerics, so
-# `CryptoDecision/` and `~/cryptodecision/` both become `cryptodecision`.
+# Compose lowercases the project name: CryptoDecision/ -> cryptodecision.
 PROJECT=${COMPOSE_PROJECT_NAME:-$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')}
 
 fails=0
 warns=0
 
-# Never `docker logs ... | grep -q` in this script. `grep -q` exits the instant
-# it matches, `docker logs` then dies of SIGPIPE, and `pipefail` reports the
-# whole pipeline as failed -- so a pattern that IS present tests as absent.
-# Worse, it depends on whether the writer finished first, so it is not even
-# deterministic: the 50110 check matched while the 42883 check silently did not.
-# `grep -c` consumes all input, so there is no SIGPIPE to propagate.
+# Never `docker logs | grep -q`: grep exits early, docker logs takes SIGPIPE and
+# pipefail reports a present pattern as absent. grep -c reads all input.
 log_has() { # service  since  pattern
     local n
     n=$(docker logs "$1" --since "$2" 2>/dev/null | grep -c -- "$3") || true
@@ -48,9 +35,7 @@ if [ -z "$services" ]; then
     fail "compose config returned no services -- wrong directory, or compose is broken"
 else
     for s in $services; do
-        # Looked up by label rather than `compose ps -aq <service>`: that
-        # subcommand answers "no such service" for a service that is in the
-        # file but has no container, which is indistinguishable from a typo.
+        # By label: `compose ps -aq <svc>` says "no such service" when it has no container.
         cid=$(docker ps -aq \
             --filter "label=com.docker.compose.project=$PROJECT" \
             --filter "label=com.docker.compose.service=$s" | head -1)
@@ -58,33 +43,18 @@ else
             fail "$s: no container at all -- never started, or removed"
             continue
         fi
-        # Pipe-delimited, not space-delimited. A service with no `restart:` key
-        # (kafka) reports an EMPTY RestartPolicy.Name, which word-splitting
-        # silently collapses -- every field after it shifts by one and, under
-        # `set -u`, the loop dies mid-check having already printed OKs.
+        # Pipe-delimited: an empty RestartPolicy.Name would collapse under word-splitting.
         info=$(docker inspect "$cid" --format '{{.State.Status}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.HostConfig.RestartPolicy.Name}}|{{.RestartCount}}')
         IFS='|' read -r state code health policy restarts <<<"$info"
 
-        # The restart policy CANNOT identify a one-shot job. Docker's default
-        # for a service with no `restart:` key is the string "no" on Linux and
-        # "" on Docker Desktop -- byte-identical to an explicit `restart: "no"`.
-        # So kafka and postgres, which declare nothing, were reported as
-        # "one-shot job still running" on EC2 while being long-running services.
-        #
-        # Only an explicit long-running policy is a reliable signal, so that is
-        # the only thing treated as one. Everything else is ambiguous and
-        # accepts either a healthy process or a clean exit -- but never a
-        # non-zero exit, which is a failure under any reading.
+        # Docker's default policy ("no" or "") equals an explicit `restart: "no"`, so only an
+        # explicit long-running policy is trusted; otherwise accept a clean exit or a healthy process.
         case "$policy" in
             unless-stopped | always | on-failure) longrunning=1 ;;
             *)                                    longrunning=0 ;;
         esac
 
         if [ "$longrunning" -eq 0 ]; then
-            # db-check, db-migrate and kafka-init are SUPPOSED to be
-            # exited; kafka and postgres are supposed to be running. An
-            # exclusion list that forgets one is how the deploy workflow
-            # reported "0 unhealthy" while db-check was failing.
             case "$state:$code:$health" in
                 exited:0:*)       ok   "$s: completed (exit 0)" ;;
                 exited:*:*)       fail "$s: exited $code -- docker logs $s" ;;
@@ -94,9 +64,7 @@ else
                 running:*:*)      fail "$s: running but health=$health -- docker logs $s" ;;
                 *)                warn "$s: $state" ;;
             esac
-            # Nothing brings these back after a host reboot or a Docker
-            # restart, which is worth saying out loud for a bot meant to run
-            # unattended -- see the note printed after this section.
+            # Running with no restart policy: will not survive a reboot (warned below).
             if [ "$state" = "running" ]; then
                 norestart="${norestart:-} $s"
             fi
@@ -104,8 +72,7 @@ else
             case "$state:$health" in
                 running:healthy)  ok   "$s: running, healthy" ;;
                 running:none)     ok   "$s: running (no healthcheck defined)" ;;
-                # `starting` is the healthcheck's start_period, not a failure.
-                # Calling it FAIL makes the script cry wolf on every deploy.
+                # `starting` is the start_period, not a failure.
                 running:starting) warn "$s: running, health check still starting -- re-run in a minute" ;;
                 running:*)        fail "$s: running but health=$health -- docker logs $s" ;;
                 *)                fail "$s: $state (exit $code) -- docker logs $s" ;;
@@ -116,10 +83,6 @@ else
         fi
     done
 
-    # A long-running container with no restart policy does not come back after
-    # a host reboot or a Docker daemon restart. For a bot that is supposed to
-    # be unattended, that is the difference between "running 24/7" and "running
-    # until the next reboot", and nothing else in this output would reveal it.
     if [ -n "${norestart:-}" ]; then
         warn "no restart policy on:${norestart} -- these will NOT come back after a reboot"
         printf '        Everything downstream of them fails while looking like a bot problem.\n'
@@ -158,9 +121,7 @@ fi
 
 # --------------------------------------------------------------- 3 ingestion
 title "3. Ingestion -- all three venues, right now"
-# A venue that silently disconnects is exactly this bot's failure mode: two
-# venues keep flowing, cross-venue consensus quietly becomes unreachable, and
-# nothing anywhere logs an error.
+# A dead venue socket logs no error; it only shows up as missing trades.
 ing=$($PSQL -c "SELECT exchange, COUNT(*) FROM trades WHERE trade_time > now() - INTERVAL '5 minutes' GROUP BY exchange;" 2>/dev/null)
 live=0
 for venue in BINANCE BYBIT OKX; do
@@ -173,13 +134,10 @@ for venue in BINANCE BYBIT OKX; do
     fi
 done
 if [ "$live" -lt 2 ]; then
-    warn "only $live venue(s) printing. Binance alone can carry a signal (SufficientVenue),"
-    warn "  so this is not necessarily fatal -- but with Binance among the dead ones nothing"
-    warn "  can enter at all. Check which venue is missing above."
+    warn "only $live venue(s) printing. Check which venue is missing above."
 fi
 if ! printf '%s\n' "$ing" | grep -q '^BINANCE'; then
-    fail "BINANCE is not printing. It is the sufficient venue, so most signals become"
-    fail "  unreachable: the other two must then BOTH clear the venue bar on their own."
+    fail "BINANCE is not printing."
 fi
 
 # --------------------------------------------------------------- 4 readiness
@@ -197,9 +155,6 @@ else
 fi
 
 # --------------------------------------------------------------- 5 results
-# Labelled by the mode actually running, and counted per mode. It said "Paper
-# results" while reporting a LIVE trade, because the query had no mode filter --
-# the one number an operator is most likely to act on, under the wrong heading.
 mode=$([ "${paper:-t}" = "t" ] && echo PAPER || echo LIVE)
 title "5. $mode results, last 24h"
 t=$($PSQL -c "SELECT COUNT(*), COALESCE(ROUND(SUM(pnl_usd), 4), 0), (COUNT(*) FILTER (WHERE pnl_usd > 0)), (COUNT(*) FILTER (WHERE status IN ('OPEN', 'PENDING'))) FROM bot_trades WHERE mode = '$mode' AND opened_at > now() - INTERVAL '24 hours';" 2>/dev/null)
@@ -210,26 +165,10 @@ if [ "${n:-0}" = "0" ]; then
     printf '        Zero trades is normal here -- the abstain reasons below say why.\n'
 fi
 
-# --------------------------------------------------------------- 6 abstains
 # --------------------------------------------------------------- 5b verdict
 title "5b. The strategy's verdict right now"
-# Read from bot_config, not from the log. The log is throttled to a code change
-# and then every 120th repeat, so during a move its newest line can be an hour
-# old -- SOL fell 2.7% while the freshest line said z=+0.50.
-# strategy_verdicts is the only source now. bot_config.last_verdict_* was the fallback
-# and those six columns are dropped in sql/036 -- they stopped being written when the
-# per-strategy table took over in sql/034, so the fallback could only ever have shown a
-# frozen value. Leaving the old SELECT in would have been worse than useless after the
-# drop: it errors, $v comes back empty, and the branch that prints the LIVE verdicts is
-# skipped entirely. A dead fallback that disables the live path is not a safety net.
-#
-# Read from the table, not from the log: the log is throttled to a code change and then
-# every 120th repeat, so during a move its newest line can be an hour old -- SOL fell
-# 2.7% while the freshest line said z=+0.50.
-#
-# z and the venue tally are not printed. They are the deleted ZScore rule's statistics;
-# neither surviving rule computes either, so they were three dead zeroes sitting next to
-# a verdict code that is live. The detail string carries what actually decided it.
+# From strategy_verdicts, not the log: the log is throttled (code change, then every
+# 120th repeat), so its newest line can be an hour old.
 if [ "$($PSQL -c "SELECT to_regclass('public.strategy_verdicts') IS NOT NULL")" != "t" ]; then
     warn "strategy_verdicts missing -- apply sql/034 and restart the bot"
 else
@@ -243,23 +182,11 @@ else
 
     [ "$rows" -eq 0 ] && warn "no verdict recorded yet -- the bot has not completed a cycle since sql/034"
 
-    # Staleness is measured against the FRESHEST per-strategy row.
-    #
-    # Every active strategy is written in the same cycle, so if ANY of them is current
-    # then the loop is reaching the strategies; a single strategy lagging is a different
-    # fault and shows up as its own row above. Measuring against bot_config.last_verdict_at
-    # instead made this check FAIL on a perfectly healthy bot within six minutes of the
-    # deploy that fixed the thing it was checking, because that column had stopped being
-    # written. A monitor reading a field nobody writes any more is the same defect as a
-    # monitor reporting a retired rule.
+    # Against the freshest row: all active strategies are written in the same cycle,
+    # so one current row means the loop is reaching the strategies.
     vage=$($PSQL -c "SELECT COALESCE(MIN(EXTRACT(EPOCH FROM now()-updated_at))::INT, 99999) FROM strategy_verdicts")
 
-    # A stale verdict is only a fault when the strategy SHOULD be evaluating.
-    # With a position open and max_open_trades_per_strategy reached, the loop
-    # skips the strategy entirely by design, so no verdict is produced and this
-    # check fired FAIL on a perfectly healthy bot the first time it ever saw a
-    # live trade. Crying wolf on the designed path is how a check teaches an
-    # operator to ignore it, so the open-position case is stated, not flagged.
+    # At the per-strategy open limit the loop skips the strategy, so staleness is expected.
     if [ "${vage:-0}" -gt 300 ]; then
         if [ "${open_now:-0}" -gt 0 ]; then
             printf '        Stale because %s position(s) are open: at the per-strategy limit the\n' "$open_now"
@@ -272,15 +199,8 @@ fi
 
 # ------------------------------------------------- 5c position book and limits
 title "5c. Position book against the caps"
-# A signal that cannot become a trade looks exactly like no signal from outside. The caps
-# between an actionable verdict and an order:
-#
-#     max_open_trades_per_strategy   within one strategy
-#     max_open_per_side              one direction
-#     max_open_high_volume           news-print (HV) positions
-#
-# Read through row_to_json, not as columns, so a missing column prints instead of
-# aborting the statement.
+# A signal blocked by a cap looks like no signal. Read via row_to_json so a missing
+# column prints instead of aborting the statement.
 limits=$($PSQL <<SQL
 WITH o AS (SELECT COALESCE(strategy,'?') s, COALESCE(entry_path,'') p, side
            FROM bot_trades WHERE status='OPEN'),
@@ -301,21 +221,11 @@ else
     warn "could not read the position book"
 fi
 
+# --------------------------------------------------------------- 6 abstains
 title "6. Why it is not entering (abstain codes logged in 24h)"
-# These are LOG LINES, not decisions. CrossVenueFlowStrategy logs an abstention
-# when the code CHANGES and then only every 120th repeat, precisely so a stable
-# refusal does not fill the log. So "1" here can mean one cycle or a thousand
-# consecutive cycles with the same verdict -- read it as which reasons are in
-# play, never as how many decisions were made.
-# Narrowed to lines the STRATEGY emitted. `"Code"` is not unique to abstentions -- the
-# startup risk report logs [Risk] findings under the same field name, and the circuit
-# breaker logs its code there too. Counting all of them put ACCOUNT_LIMIT_INERT in this
-# list on 2026-09-12, under a heading that says "why it is not entering", for a finding
-# that blocks nothing and is emitted once at startup. It was read as a reason no trade
-# was being opened, which it is not.
-#
-# Matched on SourceContext rather than on the "[XFlow]" prefix so a second strategy class
-# in the same namespace is counted without anyone remembering to add it here.
+# Log lines, not decisions: an abstention is logged on code change and then every 120th
+# repeat, so counts show which reasons are in play, not how often.
+# Filtered on the strategies' SourceContext: [Risk] and the circuit breaker also log "Code".
 counted=$(docker logs bot --since 24h 2>/dev/null \
     | grep '"SourceContext":"CryptoDecision.BotService.Strategies' \
     | grep -o '"Code":"[A-Z_]*"' | sed 's/.*://; s/"//g' \
@@ -335,25 +245,15 @@ for svc in bot processor ingestion; do
         ok "$svc: clean"
     else
         warn "$svc: $n error/fatal line(s)"
-        # These are Serilog message TEMPLATES, so `{Code}` style placeholders
-        # are literal here -- the values live in sibling JSON properties on the
-        # same line. Templates are what you grep for; the drill-down below
-        # prints the values.
+        # Serilog templates: placeholder values live in sibling JSON properties.
         docker logs "$svc" --since 1h 2>&1 | grep '"@l":"\(Error\|Fatal\|Critical\)"' \
             | grep -o '"@mt":"[^"]*"' | sed 's/"@mt":"//; s/"$//' | sort -u | head -3 \
             | sed 's/^/          . /'
         printf '          full detail: docker logs %s --since 1h | grep '"'"'"@l":"Error"'"'"'\n' "$svc"
     fi
 done
-# 50110 is Fatal at startup but harmless until paper_mode = false, so it is
-# reported as a warning with that caveat rather than as a failure.
-#
-# Matched on the JSON FIELD, not the bare number. `grep -c 50110` matched the
-# fractional seconds in Serilog timestamps -- 21:41:01.9501102 and 00:45:17.5011054
-# both contain it -- and raised "this host's IP is NOT whitelisted" on 2026-10-01
-# while four live orders were filling normally. This script already had to learn the
-# same lesson once with 42883. A false alarm on the real-money panel is worse than no
-# panel: it teaches the operator to ignore the line that matters.
+# 50110 is harmless until paper_mode = false, hence WARN. Match the JSON field: the bare
+# number appears in Serilog timestamp fractions.
 if log_has bot 24h '"sCode":"50110"'; then
     warn "OKX 50110: this host's IP is NOT on the API key whitelist."
     printf '        Harmless while paper_mode = true. Blocks every order the moment it is false.\n'
@@ -362,19 +262,8 @@ if log_has bot 24h 'credentials authenticated'; then
     ok "OKX credentials authenticated"
 fi
 
-# Known post-deploy signature, called out by name so it is not mistaken for a
-# real fault -- and not hidden either, because it has a cost.
-#
-# The startup order is postgres -> db-check -> processor -> db-migrate -> bot:
-# the processor must create the base tables before sql/006 can alter them. So
-# the processor's first aggregation pass runs BEFORE the SQL functions exist and
-# fails with 42883. The worker then waits its full 60-minute interval before
-# trying again, so each deploy silently costs up to an hour of flow bars.
-# Matched as "42883: function", never as the bare number. Serilog timestamps
-# carry seven fractional digits, so `18:32:40.9342883Z` and `18:43:17.1142883Z`
-# both contain "42883" -- which made this fire on a host where the functions
-# existed and aggregation was running normally. A health check that cries wolf
-# is worse than no health check, because it teaches the operator to skim.
+# Known deploy race: processor starts before db-migrate creates the SQL functions and
+# retries only after its 60-min interval. Match "42883: function", not the bare number.
 if log_has processor 1h '42883: function'; then
     up=$(docker inspect "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=processor" | head -1)" --format '{{.State.StartedAt}}' 2>/dev/null)
     warn "processor hit 42883 (SQL function missing) -- the known deploy race, started $up"
@@ -386,23 +275,22 @@ fi
 
 # --------------------------------------------------------------- 8 arming
 title "8. Live-trading gates (all three, by name)"
-# `Okx__Passphrase` was empty on this host for a whole deployment. The compose
-# file reads ${OKX_PASSPHRASE:-} while the workflow wrote OKX_PASS=, and a
-# defaulted substitution is silent -- so the credentials were simply absent,
-# every other check was green, and the bot logged "credentials are not
-# configured" once at startup where nobody was looking. Nothing would have
-# surfaced it until the first real order failed to place.
-for v in Okx__ApiKey Okx__ApiSecret Okx__Passphrase; do
-    val=$(docker exec bot printenv "$v" 2>/dev/null || true)
-    if [ -n "$val" ]; then
-        ok "$v: set (${#val} chars)"
-    else
-        warn "$v: EMPTY -- no OKX order can be placed, whatever the other switches say"
-    fi
-done
-# Three independent switches gate real money. Print all three together: knowing
-# two of them is how you convince yourself you are safe when you are not, or
-# that you are trading when you are not.
+# A defaulted ${VAR:-} substitution is silent, so show whether each is set.
+# A key linked from the app (client_link) takes the place of the env key.
+linked=$($PSQL -c "SELECT count(*) FROM client_link WHERE id = 1;" 2>/dev/null)
+if [ "${linked:-0}" -gt 0 ]; then
+    ok "OKX key: linked from the app (client_link, account 1)"
+else
+    for v in Okx__ApiKey Okx__ApiSecret Okx__Passphrase; do
+        val=$(docker exec bot printenv "$v" 2>/dev/null || true)
+        if [ -n "$val" ]; then
+            ok "$v: set (${#val} chars)"
+        else
+            warn "$v: EMPTY and no app-linked key -- no OKX order can be placed"
+        fi
+    done
+fi
+# Three independent switches gate real money; print all three together.
 pm=$($PSQL -c "SELECT paper_mode FROM bot_config WHERE id = 1;" 2>/dev/null)
 lt=$(docker exec bot printenv Okx__EnableLiveTrading 2>/dev/null || echo "unset")
 dt=$(docker exec bot printenv Okx__DemoTrading 2>/dev/null || echo "unset")
