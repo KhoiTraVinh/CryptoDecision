@@ -6,50 +6,28 @@ namespace CryptoDecision.BotService.Infrastructure;
 
 public interface IFlowBarRepository
 {
-    /// <summary>
-    /// Per-venue 15-minute flow buckets, ascending, ending with the most recent closed bucket.
-    /// </summary>
+    /// <summary>Per-venue 15-minute flow buckets, ascending, up to the latest closed bucket.</summary>
     Task<FlowBarSet> GetRecentAsync(string symbol, int bars, CancellationToken ct = default);
 
     /// <summary>Recent 1-minute candles, ascending, for volatility measurement.</summary>
     Task<IReadOnlyList<Candle>> GetRecentCandlesAsync(
         string symbol, int minutes, CancellationToken ct = default);
 
-    /// <summary>
-    /// Buy and sell notional over the rolling 15 minutes up to now, straight off raw trades.
-    ///
-    /// Everything else here refuses to read the open bucket, because a ratio from a partial
-    /// bucket is noise. Size is different: volume already printed is real, and waiting for
-    /// the bucket to close and settle can cost the whole event.
-    /// </summary>
-    Task<LiveBucketVolume> GetLiveBucketVolumeAsync(
-        string symbol, CancellationToken ct = default);
+    /// <summary>15-minute taker volume and short-window trade counts, rolling to now, off raw trades.</summary>
+    Task<LiveFlow> GetLiveFlowAsync(string symbol, int countWindowMinutes, CancellationToken ct = default);
+
+    /// <summary>Median trades per 15-minute bucket over 7 days, all venues; null until enough history.</summary>
+    Task<double?> GetTradeCountBaselineAsync(string symbol, CancellationToken ct = default);
 }
 
-/// <summary>Volume over a rolling window ending now.</summary>
-/// <param name="BucketStart">Start of the window these totals cover.</param>
-/// <param name="ElapsedMinutes">Window length in minutes.</param>
-public sealed record LiveBucketVolume(
-    DateTime BucketStart,
-    decimal  BuyUsd,
-    decimal  SellUsd,
-    double   ElapsedMinutes)
+/// <summary>Taker volume over the last 15 minutes and taker trade counts over the count window.</summary>
+public sealed record LiveFlow(decimal BuyUsd, decimal SellUsd, long BuyCount, long SellCount)
 {
-    public decimal TotalUsd => BuyUsd + SellUsd;
-
-    /// <summary>Imbalance in [-1, +1], defined as in <see cref="FlowBar.Ofi"/>.</summary>
-    public double Ofi => TotalUsd > 0m
-        ? (double)((BuyUsd - SellUsd) / TotalUsd)
-        : 0.0;
-
-    public static LiveBucketVolume Empty(DateTime bucketStart) =>
-        new(bucketStart, 0m, 0m, 0.0);
+    public decimal TotalUsd   => BuyUsd + SellUsd;
+    public long    TotalCount => BuyCount + SellCount;
 }
 
-/// <summary>The flow bars available for one decision, plus how current they are.</summary>
-/// <param name="LatestBucket">
-/// Start of the newest bucket found across all venues, or null when there are none.
-/// </param>
+/// <summary>The flow bars for one decision, plus the newest bucket start across venues.</summary>
 public sealed record FlowBarSet(
     IReadOnlyDictionary<string, IReadOnlyList<FlowBar>> ByVenue,
     DateTime? LatestBucket)
@@ -59,26 +37,21 @@ public sealed record FlowBarSet(
 
     public int VenueCount => ByVenue.Count;
 
-    /// <summary>
-    /// How far behind the clock the newest bucket is, so stale data can stop an entry.
-    /// </summary>
+    /// <summary>How far behind the clock the newest bucket is.</summary>
     public TimeSpan Age(DateTime nowUtc) =>
         LatestBucket is { } latest ? nowUtc - latest.AddMinutes(15) : TimeSpan.MaxValue;
 }
 
 /// <summary>
-/// Reads flow_bars_15m, trades and klines_1m for the live strategy. Fetches and shapes rows
-/// only; all judgement lives in <see cref="CrossVenueFlowScorer"/>.
+/// Reads flow_bars_15m, trades and klines_1m for the live strategy; no judgement here.
 /// </summary>
 public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRepository
 {
     public async Task<FlowBarSet> GetRecentAsync(
         string symbol, int bars, CancellationToken ct = default)
     {
-        // The newest N buckets per venue, not the last N × 15 minutes: a gap in history is
-        // stepped over rather than forcing a wait for the window to refill (freshness is
-        // guarded separately by FlowBarSet.Age). ROW_NUMBER per venue, because a flat LIMIT
-        // would return mostly the busiest venue.
+        // Newest N buckets per venue (gaps stepped over; freshness is FlowBarSet.Age).
+        // ROW_NUMBER per venue, since a flat LIMIT would favour the busiest venue.
         const string sql = """
             SELECT exchange, bucket_start, buy_volume_usd, sell_volume_usd,
                    buy_count, sell_count, max_buy_usd, max_sell_usd, vwap
@@ -94,7 +67,7 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
             ORDER BY exchange, bucket_start
             """;
 
-        // The bucket in progress is excluded in SQL, so the row limit means N usable buckets.
+        // Excluded in SQL, so the row limit means N closed buckets.
         var openBucket = Buckets.FloorUtc(DateTime.UtcNow);
 
         var byVenue = new Dictionary<string, List<FlowBar>>(StringComparer.OrdinalIgnoreCase);
@@ -141,42 +114,58 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
         return new FlowBarSet(result, latest);
     }
 
-    public async Task<LiveBucketVolume> GetLiveBucketVolumeAsync(
-        string symbol, CancellationToken ct = default)
+    public async Task<LiveFlow> GetLiveFlowAsync(string symbol, int countWindowMinutes, CancellationToken ct = default)
     {
-        // `NOT is_buyer_maker` is the taker buying — the same convention sql/017 uses for
-        // flow_bars_15m, so live and settled readings agree on sides. All venues, matching
-        // how settled buckets are summed.
-        //
-        // A rolling 15 minutes, not the aligned bucket: an aligned window forgets a spike
-        // the moment the bucket rolls. Fifteen minutes is the width the thresholds were
-        // calibrated on.
+        // NOT is_buyer_maker = taker buy, as in flow_bars_15m.
         const string sql = """
             SELECT COALESCE(SUM(quote_qty) FILTER (WHERE NOT is_buyer_maker), 0),
-                   COALESCE(SUM(quote_qty) FILTER (WHERE     is_buyer_maker), 0)
+                   COALESCE(SUM(quote_qty) FILTER (WHERE     is_buyer_maker), 0),
+                   COUNT(*) FILTER (WHERE NOT is_buyer_maker AND trade_time >= @countSince),
+                   COUNT(*) FILTER (WHERE     is_buyer_maker AND trade_time >= @countSince)
             FROM trades
-            WHERE symbol = @symbol
-              AND trade_time >= @since
+            WHERE symbol = @symbol AND trade_time >= @since
             """;
 
-        var now   = DateTime.UtcNow;
-        var since = now.AddMinutes(-15);
+        var now = DateTime.UtcNow;
+
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd  = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("symbol",     symbol);
+        cmd.Parameters.AddWithValue("since",      NpgsqlDbType.TimestampTz, now.AddMinutes(-15));
+        cmd.Parameters.AddWithValue("countSince", NpgsqlDbType.TimestampTz, now.AddMinutes(-countWindowMinutes));
+
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        return await r.ReadAsync(ct)
+            ? new LiveFlow(r.GetDecimal(0), r.GetDecimal(1), r.GetInt64(2), r.GetInt64(3))
+            : new LiveFlow(0m, 0m, 0, 0);
+    }
+
+    public async Task<double?> GetTradeCountBaselineAsync(string symbol, CancellationToken ct = default)
+    {
+        // Only buckets where every venue reported; a missing venue would drag the baseline low.
+        const string sql = """
+            WITH b AS (
+                SELECT bucket_start, SUM(buy_count + sell_count) AS trades, COUNT(*) AS venues
+                FROM flow_bars_15m
+                WHERE symbol = @symbol AND bucket_start >= now() - interval '7 days'
+                GROUP BY bucket_start
+            )
+            SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY trades), COUNT(*)
+            FROM b
+            WHERE venues = (SELECT MAX(venues) FROM b)
+            """;
 
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("symbol", symbol);
-        cmd.Parameters.AddWithValue("since",  NpgsqlDbType.TimestampTz, since);
 
         await using var r = await cmd.ExecuteReaderAsync(ct);
-        if (!await r.ReadAsync(ct))
-            return LiveBucketVolume.Empty(since);
+        if (!await r.ReadAsync(ct) || r.IsDBNull(0)) return null;
 
-        return new LiveBucketVolume(
-            BucketStart:    since,
-            BuyUsd:         r.GetDecimal(0),
-            SellUsd:        r.GetDecimal(1),
-            ElapsedMinutes: 15.0);
+        return r.GetInt64(1) >= MinBaselineBuckets ? r.GetDouble(0) : null;
     }
+
+    private const int MinBaselineBuckets = 192; // two days
 
     public async Task<IReadOnlyList<Candle>> GetRecentCandlesAsync(
         string symbol, int minutes, CancellationToken ct = default)

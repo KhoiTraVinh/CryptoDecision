@@ -2,11 +2,7 @@ using System.Diagnostics.Metrics;
 
 namespace CryptoDecision.ProcessorService.Telemetry;
 
-/// <summary>
-/// Custom metrics for the ProcessorService.
-/// All instruments use System.Diagnostics.Metrics — the OTel SDK collects them
-/// and exposes them on port 9090 for Prometheus to scrape.
-/// </summary>
+/// <summary>ProcessorService counters and histograms on the <see cref="MeterName"/> meter.</summary>
 public sealed class ProcessorMetrics : IDisposable
 {
     public static readonly string MeterName = "CryptoDecision.Processor";
@@ -19,7 +15,7 @@ public sealed class ProcessorMetrics : IDisposable
     /// <summary>Rows skipped because (exchange, trade_id, trade_time) already existed.</summary>
     public readonly Counter<long> DuplicatesSkipped;
 
-    /// <summary>Duration of each BulkInsert operation (COPY + ON CONFLICT INSERT).</summary>
+    /// <summary>Duration of each bulk insert (COPY + ON CONFLICT INSERT).</summary>
     public readonly Histogram<double> BulkInsertDurationMs;
 
     public ProcessorMetrics()

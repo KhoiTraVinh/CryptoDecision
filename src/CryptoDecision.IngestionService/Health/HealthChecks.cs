@@ -7,20 +7,12 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 namespace CryptoDecision.IngestionService.Health;
 
-/// <summary>
-/// Reports unhealthy when a feed has stopped delivering data. Channel depth cannot see
-/// this — a dead feed leaves the channel empty — so both checks are kept: they fail in
-/// opposite directions.
-/// </summary>
+/// <summary>Unhealthy when a feed stops delivering data, which channel depth cannot see.</summary>
 public sealed class FeedLivenessHealthCheck(FeedLiveness liveness) : IHealthCheck
 {
-    /// <summary>
-    /// How long a feed may deliver no trades before it is called dead. SOL-USDT prints
-    /// continuously on all three venues, so five minutes of silence is not a quiet market.
-    /// </summary>
+    // SOL-USDT prints continuously on all three venues, so 5 min of silence is not a quiet market.
     private static readonly TimeSpan DataIdleLimit = TimeSpan.FromMinutes(5);
 
-    /// <summary>Grace after a connection before its silence counts. One idle limit.</summary>
     private static readonly TimeSpan StartupGrace = DataIdleLimit;
 
     public Task<HealthCheckResult> CheckHealthAsync(
@@ -44,15 +36,13 @@ public sealed class FeedLivenessHealthCheck(FeedLiveness liveness) : IHealthChec
 
         foreach (var f in feeds)
         {
-            // Never connected at all. Distinguished from "connected and then went quiet"
-            // because the fix is different and the operator should not have to guess.
+            // Reported apart from "went quiet": the fix is different.
             if (f.SinceConnected is null)
             {
                 dead.Add($"{f.Exchange} has never connected");
                 continue;
             }
 
-            // Connected recently enough that silence is not yet evidence.
             if (f.SinceConnected <= StartupGrace && f.SinceData is null) continue;
 
             if (f.SinceData is not { } since)
@@ -77,10 +67,7 @@ public sealed class FeedLivenessHealthCheck(FeedLiveness liveness) : IHealthChec
     }
 }
 
-/// <summary>
-/// Reports degraded status if channel buffers are filling up — an early
-/// warning that the Kafka producer can't keep up with the WebSocket.
-/// </summary>
+/// <summary>Degraded when the trade channel fills up, i.e. Kafka is falling behind the socket.</summary>
 public sealed class ChannelHealthCheck(
     TradeChannel tradeChannel,
     KlineChannel klineChannel) : IHealthCheck
@@ -111,10 +98,7 @@ public sealed class ChannelHealthCheck(
     }
 }
 
-/// <summary>
-/// Minimal HTTP server exposing GET /health on port 8080.
-/// Worker services don't have Kestrel, so we use raw HttpListener.
-/// </summary>
+/// <summary>GET /health on :8080 via HttpListener; a worker service has no Kestrel.</summary>
 public sealed class HealthCheckHttpServer(
     HealthCheckService healthCheckService,
     ILogger<HealthCheckHttpServer> logger) : BackgroundService

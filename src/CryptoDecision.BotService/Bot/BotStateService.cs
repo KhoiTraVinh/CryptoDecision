@@ -2,25 +2,21 @@ using CryptoDecision.Shared.Bot;
 
 namespace CryptoDecision.BotService.Bot;
 
-/// <summary>
-/// In-process state of the trading bot: running flag, open trades, per-strategy cooldowns
-/// and P&amp;L aggregates. Thread-safe.
-/// </summary>
+/// <summary>Thread-safe in-process bot state: running flag, open trades, cooldowns and stats.</summary>
 public sealed class BotStateService
 {
     private readonly object _lock = new();
 
-    private bool             _isRunning    = false;
+    private bool             _isRunning;
     private List<BotTrade>   _openTrades   = new();
-    private DateTime?        _lastEvalAt   = null;
-    private DateTime?        _runningSince = null;
+    private DateTime?        _lastEvalAt;
+    private DateTime?        _runningSince;
     private readonly Dictionary<string, DateTime> _lastEntryAtByStrategy = new(StringComparer.OrdinalIgnoreCase);
 
-    // Aggregate stats (in-memory, reconciled from DB on start)
-    private decimal _totalPnlUsd = 0m;
-    private int     _totalTrades = 0;
-    private int     _winCount    = 0;
-    private int     _lossCount   = 0;
+    private decimal _totalPnlUsd;
+    private int     _totalTrades;
+    private int     _winCount;
+    private int     _lossCount;
 
     public BotOptions Options { get; private set; } = new();
 
@@ -30,8 +26,7 @@ public sealed class BotStateService
     {
         lock (_lock)
         {
-            // Stamped only on the transition into running: Start is also called every
-            // cycle to pick up config changes.
+            // Start is also called every cycle to pick up config changes.
             if (!_isRunning) _runningSince = DateTime.UtcNow;
 
             _isRunning = true;
@@ -46,9 +41,7 @@ public sealed class BotStateService
             _isRunning    = false;
             _runningSince = null;
 
-            // Forget the last cycle stamp, so the first cycle after re-arming is trusted
-            // instead of reading the whole halt as a clock jump — which would skip the
-            // timeout check on exactly the positions that expired during the halt.
+            // So the halt is not read as a clock jump when the bot is re-armed.
             _lastEvalAt = null;
         }
     }
@@ -70,10 +63,7 @@ public sealed class BotStateService
         lock (_lock) _openTrades.Add(t);
     }
 
-    /// <summary>
-    /// Takes over positions already open at startup. The per-strategy cooldown is seeded from
-    /// them too, so a restart (or crash loop) cannot bypass entry pacing.
-    /// </summary>
+    /// <summary>Takes over positions open at startup and seeds the cooldown from them.</summary>
     public void SeedOpenTrades(IReadOnlyList<BotTrade> openTrades)
     {
         lock (_lock) _openTrades = openTrades.ToList();
@@ -94,11 +84,7 @@ public sealed class BotStateService
 
     // ── Eval & Cooldown ───────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Stamps the start of an evaluation cycle and returns the gap since the previous one,
-    /// or null on the first cycle. The gap is how a wall-clock jump (e.g. after host suspend)
-    /// is detected; the timeout is the only exit that trusts the clock alone.
-    /// </summary>
+    /// <summary>Stamps a cycle start; returns the gap since the previous one, or null on the first.</summary>
     public TimeSpan? TouchEval()
     {
         lock (_lock)
@@ -132,10 +118,7 @@ public sealed class BotStateService
 
     // ── Stats ─────────────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Folds one closed trade into the counters. A zero P&amp;L is neither a win nor a loss,
-    /// so win + loss can be less than total.
-    /// </summary>
+    /// <summary>Folds one close into the stats; a zero P&amp;L is neither a win nor a loss.</summary>
     public void RecordClose(decimal pnlUsd)
     {
         lock (_lock)
@@ -169,7 +152,7 @@ public sealed class BotStateService
         {
             var cap = Options.CapitalUsd;
 
-            // Only positions in the configured symbol are managed, so only those are counted.
+            // Only the configured symbol is managed, so only it is counted.
             var openCount = _openTrades.Count(t =>
                 string.Equals(t.Symbol, Options.Symbol, StringComparison.OrdinalIgnoreCase));
 

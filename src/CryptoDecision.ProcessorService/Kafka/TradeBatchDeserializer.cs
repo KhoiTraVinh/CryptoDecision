@@ -4,10 +4,7 @@ using CryptoDecision.ProcessorService.Serialization;
 
 namespace CryptoDecision.ProcessorService.Kafka;
 
-/// <summary>
-/// Source-generated deserializer for TradeBatch messages.
-/// Uses KafkaConsumerJsonContext to avoid reflection overhead.
-/// </summary>
+/// <summary>Source-generated deserializer for TradeBatch messages.</summary>
 public sealed class TradeBatchDeserializer : IMessageDeserializer<TradeBatch>
 {
     public TradeBatch? Deserialize(string json)

@@ -6,10 +6,7 @@ using Npgsql;
 
 namespace CryptoDecision.ProcessorService.Health;
 
-/// <summary>
-/// Validates PostgreSQL connectivity. The ProcessorService lives and dies by
-/// its database connection — if the DB is unreachable, no processing happens.
-/// </summary>
+/// <summary>Validates PostgreSQL connectivity.</summary>
 public sealed class PostgresHealthCheck(NpgsqlDataSource dataSource) : IHealthCheck
 {
     public async Task<HealthCheckResult> CheckHealthAsync(
@@ -30,11 +27,7 @@ public sealed class PostgresHealthCheck(NpgsqlDataSource dataSource) : IHealthCh
     }
 }
 
-/// <summary>
-/// Minimal HTTP server exposing GET /health on port 8080.
-/// Worker services don't have Kestrel, so we use raw HttpListener.
-/// Pattern mirrors IngestionService.Health.HealthCheckHttpServer.
-/// </summary>
+/// <summary>GET /health on port 8080 via HttpListener (worker services have no Kestrel).</summary>
 public sealed class HealthCheckHttpServer(
     HealthCheckService healthCheckService,
     ILogger<HealthCheckHttpServer> logger) : BackgroundService

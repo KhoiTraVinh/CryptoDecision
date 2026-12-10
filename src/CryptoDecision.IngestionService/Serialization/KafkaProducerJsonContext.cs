@@ -3,10 +3,7 @@ using CryptoDecision.IngestionService.Models;
 
 namespace CryptoDecision.IngestionService.Serialization;
 
-/// <summary>
-/// Source generator context for Kafka Producer messages. 
-/// Eliminates reflection overhead when publishing data batches to Kafka.
-/// </summary>
+/// <summary>Source-generated serializer for Kafka payloads.</summary>
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(TradeBatch))]
 [JsonSerializable(typeof(KlineBatch))]

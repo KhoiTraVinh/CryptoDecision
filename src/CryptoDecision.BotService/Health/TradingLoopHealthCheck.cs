@@ -5,12 +5,8 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 namespace CryptoDecision.BotService.Health;
 
 /// <summary>
-/// Reports unhealthy when the trading loop has stopped turning — a stall a database
-/// reachability check cannot see, since the process stays alive.
-///
-/// Reads the in-process <see cref="BotStateService.LastEvalAt"/> rather than the database
-/// heartbeat: the failure to catch is the loop not running, and a check that depends on the
-/// loop's own writes would test two things at once.
+/// Unhealthy when the trading loop stops turning. Reads in-process
+/// <see cref="BotStateService.LastEvalAt"/>, not the DB heartbeat, so it tests only the loop.
 /// </summary>
 public sealed class TradingLoopHealthCheck(BotStateService state) : IHealthCheck
 {
@@ -24,8 +20,7 @@ public sealed class TradingLoopHealthCheck(BotStateService state) : IHealthCheck
         var window  = BotLiveness.StaleAfter(state.Options.EvalIntervalSeconds);
         var lastEval = state.LastEvalAt;
 
-        // No cycle has begun yet. Measured from when it started running, so a loop that
-        // hangs before its first cycle is not excused forever.
+        // Measured from start, so a loop hung before its first cycle is not excused forever.
         if (lastEval is null)
         {
             var since = state.RunningSince;
@@ -47,8 +42,7 @@ public sealed class TradingLoopHealthCheck(BotStateService state) : IHealthCheck
             return Task.FromResult(HealthCheckResult.Healthy(
                 "Trading loop is turning.", Data(stale, window, lastEval)));
 
-        // 503: docker marks the container unhealthy but does not restart it on its own.
-        // This makes the stall visible; it does not repair it.
+        // 503 marks the container unhealthy; docker does not restart it.
         return Task.FromResult(HealthCheckResult.Unhealthy(
             $"Trading loop last began a cycle {stale.TotalSeconds:F0}s ago, over the " +
             $"{window.TotalSeconds:F0}s allowed for an evaluation interval of " +

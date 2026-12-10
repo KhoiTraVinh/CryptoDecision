@@ -2,21 +2,13 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Confluent.Kafka;
+using CryptoDecision.IngestionService.Models;
+using CryptoDecision.IngestionService.Serialization;
 using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.IngestionService.Kafka;
 
-/// <summary>
-/// Thread-safe Kafka producer wrapper.
-///
-/// Settings rationale:
-///   EnableIdempotence=true  → exactly-once delivery per producer session
-///   Acks=All                → strongest durability (all ISR must ack)
-///   CompressionType=Lz4    → best speed/ratio for JSON payloads
-///   LingerMs=10             → small batching window, reduces round-trips
-///   MaxInFlight=5           → max concurrent requests (safe with idempotence)
-///   EnableDeliveryReports   → we await ack per-batch, not per-message
-/// </summary>
+/// <summary>Thread-safe, idempotent Kafka producer (acks=all, lz4).</summary>
 public sealed class KafkaProducerService : IAsyncDisposable
 {
     private readonly IProducer<string, string> _producer;
@@ -39,16 +31,15 @@ public sealed class KafkaProducerService : IAsyncDisposable
         var config = new ProducerConfig
         {
             BootstrapServers      = cfg.BootstrapServers,
-            EnableIdempotence     = true,               // exactly-once writes
-            Acks                  = Acks.All,           // all ISR must ack
+            EnableIdempotence     = true,
+            Acks                  = Acks.All,
             CompressionType       = CompressionType.Lz4,
-            LingerMs              = 10,                 // 10ms batch window
-            MaxInFlight           = 5,                  // safe with idempotence
-            MessageSendMaxRetries = 10,                 // outer Kafka retries
-            RetryBackoffMs        = 100,                // base backoff
+            LingerMs              = 10,
+            MaxInFlight           = 5,                  // the most idempotence allows
+            MessageSendMaxRetries = 10,
+            RetryBackoffMs        = 100,
             EnableDeliveryReports = true,
-            BatchSize             = 131_072,            // 128KB batch size
-            // Exponential backoff handled inside ProduceAsync retry loop
+            BatchSize             = 131_072,
         };
 
         _producer = new ProducerBuilder<string, string>(config)
@@ -58,10 +49,8 @@ public sealed class KafkaProducerService : IAsyncDisposable
     }
 
     /// <summary>
-    /// Publishes a message with retry + exponential backoff on transient errors.
-    /// Uses the symbol as the Kafka message key for partition affinity
-    /// (all BTCUSDT messages land on the same partition, preserving order).
-    /// Injects W3C traceparent header for distributed trace propagation to ProcessorService.
+    /// Publishes with exponential backoff on transient errors. The key (symbol) keeps a
+    /// symbol on one partition, preserving order; a W3C traceparent header carries the trace.
     /// </summary>
     public async Task PublishAsync<T>(
         string topic,
@@ -70,27 +59,25 @@ public sealed class KafkaProducerService : IAsyncDisposable
         CancellationToken ct) where T : class
     {
         string json;
-        if (payload is CryptoDecision.IngestionService.Models.TradeBatch tb)
+        if (payload is TradeBatch tb)
         {
-            json = JsonSerializer.Serialize(tb, CryptoDecision.IngestionService.Serialization.KafkaProducerJsonContext.Default.TradeBatch);
+            json = JsonSerializer.Serialize(tb, KafkaProducerJsonContext.Default.TradeBatch);
         }
-        else if (payload is CryptoDecision.IngestionService.Models.KlineBatch kb)
+        else if (payload is KlineBatch kb)
         {
-            json = JsonSerializer.Serialize(kb, CryptoDecision.IngestionService.Serialization.KafkaProducerJsonContext.Default.KlineBatch);
+            json = JsonSerializer.Serialize(kb, KafkaProducerJsonContext.Default.KlineBatch);
         }
         else
         {
             json = JsonSerializer.Serialize(payload, JsonOpts);
         }
 
-        // Start a producer span — sampled if OTel SDK has a sampler configured
         using var activity = _activitySource.StartActivity(
             $"kafka.publish {topic}", ActivityKind.Producer);
         activity?.SetTag("messaging.system", "kafka");
         activity?.SetTag("messaging.destination", topic);
         activity?.SetTag("messaging.kafka.message_key", key);
 
-        // Propagate trace context via W3C traceparent header
         var headers = new Headers();
         if (activity != null)
         {

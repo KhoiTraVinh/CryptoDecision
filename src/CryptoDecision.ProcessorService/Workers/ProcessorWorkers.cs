@@ -6,10 +6,7 @@ using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.ProcessorService.Workers;
 
-/// <summary>
-/// Consumes trade batches from Kafka and bulk-inserts via PostgreSQL COPY.
-/// Offset committed ONLY after successful COPY — at-least-once guarantee.
-/// </summary>
+/// <summary>Bulk-inserts Kafka trade batches via COPY; the offset commits only after success.</summary>
 public sealed class TradeProcessorWorker(
     TradeRepository repo,
     IOptions<ConsumerSettings> settings,
@@ -31,15 +28,11 @@ public sealed class TradeProcessorWorker(
         if (whales > 0)
             logger.LogInformation("🐋 {Count} whale trade(s) detected in {Symbol} batch", whales, batch.Symbol);
 
-        // COPY to PostgreSQL — if this throws, offset is NOT committed
         await repo.BulkInsertTradesAsync(batch.Exchange.ToUpperInvariant(), batch.Trades, ct);
     }
 }
 
-/// <summary>
-/// Consumes closed 1m klines from Kafka and upserts to klines_1m.
-/// Uses INSERT ... ON CONFLICT to handle potential duplicate closed candles.
-/// </summary>
+/// <summary>Upserts closed 1m klines from Kafka into klines_1m.</summary>
 public sealed class KlineProcessorWorker(
     TradeRepository repo,
     IOptions<ConsumerSettings> settings,
@@ -51,7 +44,7 @@ public sealed class KlineProcessorWorker(
     protected override async Task ProcessAsync(
         KlineBatch batch, string topic, CancellationToken ct)
     {
-        if (!batch.Kline.IsClosed) return;  // skip interim updates
+        if (!batch.Kline.IsClosed) return;
 
         logger.LogDebug(
             "Upserting closed kline {Symbol} [{OpenTime}] O={O} H={H} L={L} C={C}",

@@ -4,12 +4,8 @@ using NpgsqlTypes;
 namespace CryptoDecision.Shared.Bot;
 
 /// <summary>
-/// Reads and writes one account's bot_config row. The row is edited by hand to start and
-/// stop the bot (<c>UPDATE bot_config SET enabled = true WHERE id = &lt;account&gt;;</c>);
-/// the worker writes its heartbeat, refusals and sizing notes back so they survive a restart.
-///
-/// The row is chosen by <see cref="BotAccount"/>, fixed for the process. Only the two methods
-/// the client API calls take an explicit account id, because that API serves every account.
+/// Reads and writes this process's bot_config row (chosen by <see cref="BotAccount"/>).
+/// Methods taking an account id serve the client API, which spans every account.
 /// </summary>
 public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount account)
 {
@@ -42,7 +38,7 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
         await using var r    = await cmd.ExecuteReaderAsync(ct);
         if (!await r.ReadAsync(ct)) return null;
 
-        // By column name, so reordering the SELECT can never feed one setting into another.
+        // By column name so reordering the SELECT cannot swap settings.
         return new BotOptions
         {
             Enabled                  = r.GetBoolean(r.GetOrdinal("enabled")),
@@ -101,10 +97,7 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>
-    /// Records that an entry was refused and why, so a bot refusing every entry is visible
-    /// with one query. The counter resets on date change.
-    /// </summary>
+    /// <summary>Records an entry refusal and its reason; the counter resets daily.</summary>
     public async Task RecordEntryRefusalAsync(
         string reason, CancellationToken ct = default)
     {
@@ -125,35 +118,26 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("accountId", account.Id);
-        // Truncated so it stays readable at a glance.
         cmd.Parameters.AddWithValue("reason",
             reason.Length > 300 ? reason[..300] : reason);
 
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>
-    /// Upserts one strategy's current verdict into strategy_verdicts, overwritten every
-    /// cycle. Kept apart from the refusal counter, which would otherwise count nearly every
-    /// cycle's abstention.
-    /// </summary>
+    /// <summary>Upserts a strategy's current verdict into strategy_verdicts, every cycle.</summary>
     public async Task RecordVerdictAsync(
-        string strategy, string symbol,
-        string code, string detail, double aggregateZ,
-        int agreeingVenues, int participatingVenues, CancellationToken ct = default)
+        string strategy, string symbol, string code, string detail, int venues,
+        CancellationToken ct = default)
     {
         const string sql = """
-            INSERT INTO strategy_verdicts
-                (strategy, symbol, code, detail, aggregate_z, agree, venues, updated_at)
-            VALUES (@strategy, @symbol, @code, @detail, @z, @agree, @venues, NOW())
+            INSERT INTO strategy_verdicts (strategy, symbol, code, detail, venues, updated_at)
+            VALUES (@strategy, @symbol, @code, @detail, @venues, NOW())
             ON CONFLICT (strategy) DO UPDATE SET
-                symbol      = EXCLUDED.symbol,
-                code        = EXCLUDED.code,
-                detail      = EXCLUDED.detail,
-                aggregate_z = EXCLUDED.aggregate_z,
-                agree       = EXCLUDED.agree,
-                venues      = EXCLUDED.venues,
-                updated_at  = NOW()
+                symbol     = EXCLUDED.symbol,
+                code       = EXCLUDED.code,
+                detail     = EXCLUDED.detail,
+                venues     = EXCLUDED.venues,
+                updated_at = NOW()
             """;
 
         await using var conn = await dataSource.OpenConnectionAsync(ct);
@@ -165,17 +149,12 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
             code.Length > 48 ? code[..48] : code);
         cmd.Parameters.AddWithValue("detail",
             detail.Length > 400 ? detail[..400] : detail);
-        cmd.Parameters.AddWithValue("z",      (decimal)Math.Round(aggregateZ, 4));
-        cmd.Parameters.AddWithValue("agree",  (short)agreeingVenues);
-        cmd.Parameters.AddWithValue("venues", (short)participatingVenues);
+        cmd.Parameters.AddWithValue("venues", (short)venues);
 
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>
-    /// Records what the last sizing actually produced after the venue's lot grid, which only
-    /// the process that sent the order knows.
-    /// </summary>
+    /// <summary>Records what the last sizing produced after the venue's lot grid.</summary>
     public async Task RecordSizingNoteAsync(string note, CancellationToken ct = default)
     {
         const string sql = """
@@ -191,14 +170,7 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>
-    /// Sets the order notional chosen in the app; 0 restores risk-based sizing. Bounds are
-    /// the caller's job.
-    /// </summary>
-    public Task SetFixedNotionalAsync(decimal notionalUsd, CancellationToken ct = default) =>
-        SetFixedNotionalAsync(account.Id, notionalUsd, ct);
-
-    /// <summary>As above, for a named account (used by the client API).</summary>
+    /// <summary>Sets the app-chosen order notional; 0 restores risk-based sizing. Bounds are the caller's job.</summary>
     public async Task SetFixedNotionalAsync(
         int accountId, decimal notionalUsd, CancellationToken ct = default)
     {

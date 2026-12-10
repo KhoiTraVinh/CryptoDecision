@@ -4,10 +4,7 @@ using Npgsql;
 
 namespace CryptoDecision.ProcessorService.Workers;
 
-/// <summary>
-/// Trade-partition lifecycle: creates the next two days' partitions ahead of time and drops
-/// partitions past the raw-trade retention window. Runs once at startup, then on a timer.
-/// </summary>
+/// <summary>Creates the next two days' trade partitions and drops those past retention.</summary>
 public sealed class PartitionMaintenanceWorker(
     DatabaseInitializer dbInit,
     NpgsqlDataSource dataSource,
@@ -16,7 +13,6 @@ public sealed class PartitionMaintenanceWorker(
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Once at startup, to catch up if the service was down.
         await RunCycleAsync(stoppingToken);
 
         using var timer = new PeriodicTimer(settings.Value.MaintenanceInterval);
@@ -40,11 +36,7 @@ public sealed class PartitionMaintenanceWorker(
         }
     }
 
-    /// <summary>
-    /// Drops trade partitions past the retention window, bounding the table. Raw trades are
-    /// kept for a while because they back the Kafka dedup index, let buckets be recomputed,
-    /// and show exactly what traded at an entry; flow_bars_15m is what is kept forever.
-    /// </summary>
+    /// <summary>Drops trade partitions past retention; flow_bars_15m is what is kept forever.</summary>
     private async Task DropExpiredPartitionsAsync(NpgsqlConnection conn, CancellationToken ct)
     {
         var retainDays = settings.Value.RawTradeRetentionDays;
@@ -74,9 +66,6 @@ public sealed class PartitionSettings
     /// <summary>How often partitions are created ahead and expired ones dropped.</summary>
     public TimeSpan MaintenanceInterval { get; set; } = TimeSpan.FromMinutes(60);
 
-    /// <summary>
-    /// Days of raw trades to keep before dropping the partition; 0 disables. Leaves a week to
-    /// recompute flow_bars_15m from source if a bucket definition changes.
-    /// </summary>
+    /// <summary>Days of raw trades to keep; 0 disables. A week allows recomputing flow_bars_15m.</summary>
     public int RawTradeRetentionDays { get; set; } = 7;
 }

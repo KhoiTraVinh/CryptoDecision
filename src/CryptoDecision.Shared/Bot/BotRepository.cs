@@ -6,26 +6,14 @@ namespace CryptoDecision.Shared.Bot;
 /// <summary>Persists one account's paper and live trades to bot_trades.</summary>
 public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount account)
 {
-    /// <summary>
-    /// Attaches the strategy's reasoning to a just-opened trade. The caller swallows a
-    /// failure: this write must never cost a position.
-    /// </summary>
-    public async Task RecordEntryEvidenceAsync(
-        long tradeId, decimal? composite, string? rationale,
-        CancellationToken ct = default)
+    /// <summary>Attaches the strategy's reasoning to a just-opened trade.</summary>
+    public async Task RecordEntryEvidenceAsync(long tradeId, string? rationale, CancellationToken ct = default)
     {
-        const string sql = """
-            UPDATE bot_trades
-            SET entry_composite  = @composite,
-                entry_rationale  = @rationale
-            WHERE id = @id
-            """;
+        const string sql = "UPDATE bot_trades SET entry_rationale = @rationale WHERE id = @id";
 
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("id", tradeId);
-        cmd.Parameters.AddWithValue("composite",
-            composite.HasValue ? composite.Value : DBNull.Value);
         cmd.Parameters.AddWithValue("rationale",
             string.IsNullOrWhiteSpace(rationale) ? DBNull.Value : rationale);
 
@@ -34,8 +22,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
 
     /// <summary>
     /// Attaches the exit geometry to a just-opened trade. Throws unless exactly one row
-    /// changed: exit evaluation reads these levels, and without them the position falls back
-    /// to the configured percentages, so the caller must know.
+    /// changed, since a missing stop silently falls back to the configured percentages.
     /// </summary>
     public async Task RecordEntryGeometryAsync(
         long tradeId,
@@ -103,8 +90,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
             t.Leverage ?? (object)DBNull.Value);
         cmd.Parameters.AddWithValue("marginMode", t.MarginMode ?? (object)DBNull.Value);
 
-        // On the INSERT, not a follow-up UPDATE: a row briefly carrying a NULL entry_path
-        // would not count toward the path-limited slot.
+        // Set on INSERT so the row counts toward its path-limited slot immediately.
         cmd.Parameters.AddWithValue("entryPath", t.EntryPath ?? (object)DBNull.Value);
 
         return (long)(await cmd.ExecuteScalarAsync(ct))!;
@@ -122,9 +108,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
                 close_reason = @reason,
                 exit_order_id= @exitOrderId,
                 fee_usd      = @feeUsd,
-                -- Cleared on close: the protective order has either fired or been
-                -- cancelled, and a stale algoId on a closed row would make the next
-                -- reconciliation pass think there is still something to check.
+                -- A stale algoId on a closed row would confuse reconciliation.
                 exit_algo_id = NULL
             WHERE id = @id
             """;
@@ -145,10 +129,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>
-    /// Records the exchange-side OCO guarding an open position. Can only happen after the
-    /// entry fills, so the caller logs loudly if this fails.
-    /// </summary>
+    /// <summary>Records the exchange-side OCO guarding an open position.</summary>
     public async Task UpdateExitAlgoIdAsync(long tradeId, string? algoId, CancellationToken ct = default)
     {
         const string sql = "UPDATE bot_trades SET exit_algo_id = @algoId WHERE id = @id";
@@ -159,10 +140,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>
-    /// Shrinks a still-open trade to what it holds after a partial exit, carrying the fee
-    /// paid. The row stays OPEN so the remainder keeps being managed.
-    /// </summary>
+    /// <summary>Shrinks a still-open trade after a partial exit; the row stays OPEN.</summary>
     public async Task UpdateOpenQuantityAsync(
         long tradeId, decimal quantity, decimal feeUsd, CancellationToken ct = default)
     {
@@ -189,10 +167,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         entry_path
         """;
 
-    /// <summary>
-    /// When each strategy last opened a position, open or closed. Seeds the entry cooldown at
-    /// startup, so a restart cannot cut a long cooldown short.
-    /// </summary>
+    /// <summary>When each strategy last opened a position; seeds the entry cooldown at startup.</summary>
     public async Task<IReadOnlyDictionary<string, DateTime>> GetLastEntryTimesAsync(CancellationToken ct = default)
     {
         const string sql = """
@@ -213,10 +188,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         return result;
     }
 
-    /// <summary>
-    /// Every position still OPEN, oldest first, with no row limit: an open position can be
-    /// older than any recent-N window, and a missed one would have nothing managing it.
-    /// </summary>
+    /// <summary>Every OPEN position, oldest first, unlimited so none goes unmanaged.</summary>
     public async Task<IReadOnlyList<BotTrade>> GetOpenTradesAsync(CancellationToken ct = default)
     {
         const string sql = $"""
@@ -261,10 +233,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         return result;
     }
 
-    /// <summary>
-    /// Today's realised P&amp;L for this account, optionally narrowed to one instrument and
-    /// mode. The daily-loss breaker passes both, so paper results never offset real losses.
-    /// </summary>
+    /// <summary>Today's realised P&amp;L, optionally narrowed to one symbol and mode.</summary>
     public async Task<decimal> GetTodayPnlAsync(
         string? symbol = null, string? mode = null, CancellationToken ct = default)
     {
@@ -286,10 +255,7 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         return (decimal)(await cmd.ExecuteScalarAsync(ct))!;
     }
 
-    /// <summary>
-    /// Reads a row by column name, not position, so adding a column can never silently shift
-    /// values into the wrong fields.
-    /// </summary>
+    /// <summary>Maps by column name so adding a column cannot shift values.</summary>
     private static BotTrade MapRow(NpgsqlDataReader r)
     {
         decimal? Dec(string c) => r.IsDBNull(r.GetOrdinal(c)) ? null : r.GetDecimal(r.GetOrdinal(c));

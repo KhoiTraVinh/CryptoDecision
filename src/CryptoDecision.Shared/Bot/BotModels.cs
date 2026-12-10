@@ -17,16 +17,12 @@ public sealed record BotTrade
     public DateTime? ClosedAt    { get; set;  }
     public string?   CloseReason { get; set;  }             // e.g. TP, SL, EXCHANGE_SL, EXCHANGE_TP, HV_TIMEOUT
 
-    /// <summary>
-    /// Which entry path opened this position (see EntryPaths). Null means unknown, never
-    /// a particular path, so an unmarked row cannot consume a path-limited slot.
-    /// </summary>
+    /// <summary>Entry path that opened this position (see EntryPaths); null = unknown.</summary>
     public string?   EntryPath   { get; set;  }
 
-    // Mode and Exchange travel with the trade because paper_mode can flip while positions
-    // are open, and an exit must go back to the venue its entry filled on.
+    // Mode and Exchange travel with the trade: an exit must go back to the venue its entry used.
 
-    /// <summary>PAPER = simulated fill. LIVE = a real order was placed and real funds moved.</summary>
+    /// <summary>PAPER = simulated fill. LIVE = real order, real funds.</summary>
     public string    Mode         { get; init; } = "PAPER";
 
     /// <summary>Venue the order was placed on, or the price source for a paper fill.</summary>
@@ -39,25 +35,19 @@ public sealed record BotTrade
     public string?   ExitOrderId  { get; set;  }
 
     /// <summary>
-    /// OKX algoId of the OCO take-profit/stop-loss order guarding this position. Persisted
-    /// so it survives a restart. A bot-driven exit must cancel it first, or the orphaned
-    /// OCO will later try to sell a position that is gone.
+    /// OKX algoId of the OCO guarding this position. A bot-driven exit must cancel it first,
+    /// or the orphaned OCO later sells a position that is gone.
     /// </summary>
     public string?   ExitAlgoId   { get; set;  }
 
-    /// <summary>
-    /// Fees actually charged, in USD: entry fee while open, entry plus exit once closed.
-    /// Null for paper trades, whose fee is modelled inside the P&amp;L.
-    /// </summary>
+    /// <summary>Fees charged in USD (entry, plus exit once closed). Null for paper trades.</summary>
     public decimal?  FeeUsd       { get; set;  }
 
     /// <summary>Leverage and margin mode at entry. Null for paper and spot trades.</summary>
     public decimal?  Leverage    { get; init; }
     public string?   MarginMode  { get; init; }
 
-    // Exit levels are absolute prices fixed at entry and never re-derived: recomputing
-    // from a newer ATR or from bot_config would move the stop under an open position.
-    // Null means the configured percentages apply.
+    // Fixed at entry and never re-derived, so the stop cannot move under an open position.
 
     /// <summary>Price at which this position closes for a loss. Null = use config.</summary>
     public decimal? StopPrice     { get; set; }
@@ -75,20 +65,10 @@ public sealed record BotTrade
     public bool HasGeometry => StopPrice is > 0m && TargetPrice is > 0m;
 }
 
-/// <summary>
-/// One account's bot configuration, read from its bot_config row on every poll.
-/// </summary>
-/// <remarks>
-/// A record so a variant can be made with <c>opts with { ... }</c> without resetting the
-/// other fields. Defaults match production, because a default only surfaces when a row is
-/// missing a column or BotOptions is built directly — exactly when nobody is watching.
-/// </remarks>
+/// <summary>One account's bot configuration, read from bot_config. Defaults match production.</summary>
 public sealed record BotOptions
 {
-    /// <remarks>
-    /// The one default that deliberately differs from production: code that builds
-    /// BotOptions without the database must not be holding a started bot.
-    /// </remarks>
+    /// <remarks>Off by default: BotOptions built without the database must not start a bot.</remarks>
     public bool         Enabled                  { get; set; } = false;
     public bool         PaperMode                { get; set; } = true;
     public string       Symbol                   { get; set; } = "SOLUSDT";
@@ -100,97 +80,64 @@ public sealed record BotOptions
     public int          MaxOpenTradesPerStrategy { get; set; } = 2;
 
     /// <summary>
-    /// Concurrent positions allowed on the same side. 0 disables. Requires the venue to keep
-    /// sides separate (OKX long_short_mode); in net mode an opposite order would reduce the
-    /// existing position instead.
+    /// Concurrent positions allowed on the same side; 0 disables. Needs OKX long_short_mode,
+    /// since in net mode an opposite order reduces the existing position.
     /// </summary>
     public int          MaxOpenPerSide           { get; set; } = 1;
 
-    /// <summary>
-    /// Minutes to refuse a new entry on a side after the last trade on that side lost.
-    /// 0 disables.
-    /// </summary>
+    /// <summary>Minutes to refuse a side after its last trade lost; 0 disables.</summary>
     public int          SameSideLossBlockMinutes { get; set; } = 60;
 
     /// <summary>
-    /// Minutes a strategy refuses any entry, either side, after one of its trades closed at
-    /// its stop (SL or EXCHANGE_SL). Other exits only wait for <see cref="CooldownSeconds"/>.
-    /// 0 disables. Operator's choice on 2026-12-10, replacing a 24 h cooldown after every entry.
+    /// Minutes a strategy refuses any entry after one of its trades closed at its stop
+    /// (SL or EXCHANGE_SL); 0 disables.
     /// </summary>
     public int          StopLossBlockMinutes     { get; set; } = 720;
 
-    /// <summary>
-    /// Order notional in USD, set from the app. 0 falls back to risk-based sizing. Always
-    /// capped by Okx:MaxOrderNotionalUsd.
-    /// </summary>
+    /// <summary>Order notional in USD set from the app; 0 = risk-based sizing. Capped by Okx:MaxOrderNotionalUsd.</summary>
     public decimal      FixedNotionalUsd { get; set; } = 0m;
 
     /// <summary>
-    /// Concurrent positions opened through the news-print waiver. 0 disables. Separate from
-    /// MaxOpenPerSide because both sides of one event can qualify.
+    /// Concurrent HV-path positions; 0 disables. Separate from MaxOpenPerSide because both
+    /// sides of one event can qualify.
     /// </summary>
     public int          MaxOpenHighVolume        { get; set; } = 1;
 
     /// <summary>
-    /// Minutes after a news-print position exits at target during which that path will not
-    /// re-enter on the same side. An opposite-side entry clears the lock immediately;
-    /// 0 = never expires on its own.
+    /// Minutes after an HV target exit during which the same side will not re-enter.
+    /// An opposite-side entry clears it; 0 = never expires.
     /// </summary>
     public int          HighVolumeTpLockMinutes  { get; set; } = 240;
 
-    /// <summary>
-    /// Fraction of capital to lose if the stop is hit: the sizing rule whenever the strategy
-    /// supplies a stop distance. Okx:MaxOrderNotionalUsd can only lower the result.
-    /// </summary>
-    public decimal RiskPctPerTrade    { get; set; } = 0.005m;   // 0.5% of capital at risk
+    /// <summary>Fraction of capital lost if the stop is hit; sizes every entry with a stop.</summary>
+    public decimal RiskPctPerTrade    { get; set; } = 0.005m;
 
-    // Used only by positions without stored geometry. RiskEngine re-derives the fee-aware
-    // expectancy from whatever is configured and refuses impossible setups.
+    // Only for positions without stored geometry.
+    public decimal TakeProfitPct  { get; set; } = 0.02m;
+    public decimal StopLossPct    { get; set; } = 0.015m;
 
-    /// <summary>Take profit. Must clear the round-trip fee by a wide enough margin to be worth taking.</summary>
-    public decimal TakeProfitPct  { get; set; } = 0.02m;   // +2.0%
-    /// <summary>Stop loss. Kept below take profit so the reward:risk ratio is not inverted.</summary>
-    public decimal StopLossPct    { get; set; } = 0.015m;  // -1.5%
-
-    /// <summary>
-    /// Maximum hold before the timeout closes a position, in minutes. Derived from
-    /// <see cref="Signals.FlowGeometryDefaults.MaxHoldHours"/> so the two cannot drift.
-    /// </summary>
+    /// <summary>Maximum hold in minutes, derived from FlowGeometryDefaults so the two cannot drift.</summary>
     public int     MaxHoldMinutes { get; set; } =
-        (int)(Signals.FlowGeometryDefaults.MaxHoldHours * 60);   // 720 — 12 hours
+        (int)(Signals.FlowGeometryDefaults.MaxHoldHours * 60);
 
-    /// <summary>
-    /// Maximum hold for a news-print entry, in place of <see cref="MaxHoldMinutes"/>.
-    /// Applies by entry path, not strategy; closes as HV_TIMEOUT. 0 falls back.
-    /// </summary>
+    /// <summary>Maximum hold for an HV entry (closes as HV_TIMEOUT); 0 falls back to MaxHoldMinutes.</summary>
     public int     HighVolumeMaxHoldMinutes { get; set; } = 60;
 
-    /// <summary>
-    /// Maximum hold for a <see cref="Signals.EntryPaths.HighVolumeReversal"/> entry, in place
-    /// of <see cref="HighVolumeMaxHoldMinutes"/>. 0 falls back to that one.
-    /// </summary>
+    /// <summary>Maximum hold for a HIGH_VOLUME_REVERSAL entry; 0 falls back to HighVolumeMaxHoldMinutes.</summary>
     public int     HighVolumeReversalMaxHoldMinutes { get; set; } = 180;
 
-    /// <summary>
-    /// Cooldown between entries in seconds. 900 = one 15-minute bucket: the signal cannot
-    /// change before the next bucket closes.
-    /// </summary>
-    public int     CooldownSeconds{ get; set; } = 900;     // 15 minutes — one bucket
+    /// <summary>Cooldown between entries in seconds; one 15-minute bucket by default.</summary>
+    public int     CooldownSeconds{ get; set; } = 900;
 
-    public decimal DailyLossLimitPct   { get; set; } = 0.15m;  // -15% of capital/day
+    public decimal DailyLossLimitPct   { get; set; } = 0.15m;
 
-    /// <summary>
-    /// Losing trades in a row, on one strategy, before the bot disables itself.
-    /// </summary>
+    /// <summary>Losing trades in a row, on one strategy, before the bot disables itself.</summary>
     public int MaxConsecutiveLosses { get; set; } = 15;
 
     /// <summary>Seconds between evaluation cycles — the granularity of every bot-side exit.</summary>
     public int     EvalIntervalSeconds { get; set; } = 30;
 
-    /// <summary>
-    /// Ceiling on entries opened per UTC day for this symbol and mode. Bounds round-trip
-    /// cost rather than risk. 0 disables.
-    /// </summary>
+    /// <summary>Entries allowed per UTC day for this symbol and mode; 0 disables.</summary>
     public int     MaxEntriesPerDay       { get; set; } = 20;
 }
 
@@ -209,25 +156,16 @@ public sealed record BotStatus(
     DateTime? LastEvalAt
 );
 
-/// <param name="Composite">The strategy's headline score at decision time, persisted as a number.</param>
-/// <param name="Geometry">
-/// Stop and target derived from the volatility reading behind this entry, or null for the
-/// configured percentages. Carried on the decision so the position is sized and protected
-/// against the same stop.
-/// </param>
+/// <param name="Geometry">Stop and target the position is sized and protected with; null = bot_config percentages.</param>
 /// <param name="Flow">The verdict behind this decision, when there was one.</param>
 public sealed record EntryDecision(
     bool     Pass,
     string   Side       = "BUY",
     string?  Rationale  = null,
-    decimal? Composite  = null,
     CryptoDecision.Shared.Signals.StopGeometry? Geometry = null,
     CryptoDecision.Shared.Signals.FlowVerdict?  Flow     = null);
 
-/// <summary>
-/// How long the bot may go without starting an evaluation before it counts as stalled.
-/// Shared by the cycle budget and the health check so they cannot disagree.
-/// </summary>
+/// <summary>How long without an evaluation before the bot counts as stalled.</summary>
 public static class BotLiveness
 {
     /// <summary>Four intervals, with a 240-second floor.</summary>

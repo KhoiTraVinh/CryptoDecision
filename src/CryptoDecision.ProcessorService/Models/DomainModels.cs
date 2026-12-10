@@ -1,6 +1,6 @@
 namespace CryptoDecision.ProcessorService.Models;
 
-/// <summary>Normalized trade deserialized from Kafka TradeBatch envelope.</summary>
+/// <summary>Normalized trade from a Kafka TradeBatch.</summary>
 public sealed record Trade(
     string         Symbol,
     long           TradeId,

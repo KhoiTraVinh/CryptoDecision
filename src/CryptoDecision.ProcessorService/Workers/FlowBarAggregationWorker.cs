@@ -4,11 +4,8 @@ using Npgsql;
 namespace CryptoDecision.ProcessorService.Workers;
 
 /// <summary>
-/// Keeps flow_bars_15m current from the raw `trades` stream.
-///
-/// Trades arrive late (batched flushes, consumer lag, reconnect backfills), so every pass
-/// recomputes a trailing window. upsert_flow_bars_15m replaces a bucket rather than adding
-/// to it, so repeating that is safe.
+/// Keeps flow_bars_15m current from raw trades. Trades arrive late, so each pass recomputes
+/// a trailing window; the upsert replaces buckets, so repeats are safe.
 /// </summary>
 public sealed class FlowBarAggregationWorker(
     NpgsqlDataSource dataSource,
@@ -24,7 +21,6 @@ public sealed class FlowBarAggregationWorker(
             "recomputing the trailing {Lookback}",
             string.Join(", ", cfg.Symbols), cfg.Interval, cfg.RecomputeWindow);
 
-        // Backfill first so a fresh or long-down deployment has a usable baseline at once.
         await BackfillAsync(cfg, stoppingToken);
 
         using var timer = new PeriodicTimer(cfg.Interval);
@@ -39,8 +35,7 @@ public sealed class FlowBarAggregationWorker(
 
     private async Task RunCycleAsync(FlowBarSettings cfg, CancellationToken ct)
     {
-        // Aligned to the bucket grid: a range starting mid-bucket would overwrite that bucket
-        // with a partial slice of its own trades.
+        // Grid-aligned: a mid-bucket start would overwrite that bucket with a partial slice.
         var to   = FloorTo15Minutes(DateTime.UtcNow).AddMinutes(15);
         var from = to - cfg.RecomputeWindow;
 
@@ -55,8 +50,7 @@ public sealed class FlowBarAggregationWorker(
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // Non-fatal: the strategy abstains on stale bars. The log is what tells
-                // "no signal" from "no data".
+                // Non-fatal: the strategy abstains on stale bars.
                 logger.LogError(ex,
                     "flow_bars_15m aggregation failed for {Symbol} over {From}-{To}. The strategy " +
                     "will abstain rather than read a stale baseline.", symbol, from, to);
@@ -75,8 +69,7 @@ public sealed class FlowBarAggregationWorker(
         {
             try
             {
-                // Day by day, matching the daily partitions, to avoid one long transaction
-                // and a memory spike over the whole range.
+                // Day by day, matching the partitions, to avoid one long transaction.
                 var written = 0L;
 
                 for (var day = from.Date; day < to; day = day.AddDays(1))
@@ -120,11 +113,8 @@ public sealed class FlowBarAggregationWorker(
     }
 
     /// <summary>
-    /// Floors a timestamp onto the 15-minute grid the buckets are keyed by.
-    ///
-    /// A deliberate copy of CryptoDecision.Shared.Signals.Buckets.FloorUtc (this project does
-    /// not reference Shared). This one defines where buckets are WRITTEN, that one where they
-    /// are READ — if they ever disagree every consumer is on a different grid. Change both.
+    /// Floors onto the 15-minute bucket grid. A deliberate copy of Shared's Buckets.FloorUtc
+    /// (this project does not reference Shared); change both together.
     /// </summary>
     internal static DateTime FloorTo15Minutes(DateTime utc)
     {
@@ -137,16 +127,10 @@ public sealed class FlowBarSettings
 {
     public const string Section = "FlowBars";
 
-    /// <summary>
-    /// Symbols to aggregate. Must default to empty: the configuration binder appends to a
-    /// non-empty collection instead of replacing it.
-    /// </summary>
+    /// <summary>Symbols to aggregate. Empty by default because the binder appends to defaults.</summary>
     public string[] Symbols { get; set; } = [];
 
-    /// <summary>
-    /// Throws when nothing is configured: no buckets would ever be written, which downstream
-    /// looks exactly like a quiet market.
-    /// </summary>
+    /// <summary>Throws when no symbols are configured, which would otherwise look like a quiet market.</summary>
     public void Validate()
     {
         if (Symbols.Length == 0)
@@ -159,15 +143,9 @@ public sealed class FlowBarSettings
     /// <summary>How often to fold new and late trades into the buckets.</summary>
     public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(2);
 
-    /// <summary>
-    /// How far back each pass recomputes: wide enough for consumer lag and a short outage,
-    /// narrow enough to stay a partition-pruned scan.
-    /// </summary>
+    /// <summary>How far back each pass recomputes; covers consumer lag and short outages.</summary>
     public TimeSpan RecomputeWindow { get; set; } = TimeSpan.FromHours(2);
 
-    /// <summary>
-    /// Days of history to build on startup; 0 disables. Must exceed the strategy's lookback,
-    /// or it abstains for lack of history after every deployment.
-    /// </summary>
+    /// <summary>Days of history built on startup; 0 disables. Must exceed the strategy's lookback.</summary>
     public int BackfillDays { get; set; } = 30;
 }

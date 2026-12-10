@@ -1,10 +1,6 @@
 namespace CryptoDecision.Shared.Signals;
 
-/// <summary>
-/// One venue's aggressive-flow activity over one clock-aligned 15-minute bucket; mirrors a
-/// row of flow_bars_15m. Stored as sums, not ratios, because ratios cannot be re-aggregated.
-/// </summary>
-/// <param name="MaxBuyUsd">Largest single aggressive buy in the bucket.</param>
+/// <summary>One venue's aggressive flow over one 15-minute bucket; a row of flow_bars_15m.</summary>
 public sealed record FlowBar(
     string   Exchange,
     DateTime BucketStart,
@@ -18,10 +14,7 @@ public sealed record FlowBar(
 {
     public decimal TotalVolumeUsd => BuyVolumeUsd + SellVolumeUsd;
 
-    /// <summary>
-    /// Volume-weighted order-flow imbalance in [-1, +1]; zero for an empty bucket. Volume,
-    /// not trade count, measures pressure.
-    /// </summary>
+    /// <summary>Volume-weighted order-flow imbalance in [-1, +1]; zero for an empty bucket.</summary>
     public double Ofi
     {
         get

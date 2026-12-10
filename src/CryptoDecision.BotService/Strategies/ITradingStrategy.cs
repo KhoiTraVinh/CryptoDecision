@@ -9,26 +9,16 @@ public interface ITradingStrategy
     /// <summary>Strategy identifier matching BotOptions.ActiveStrategies values.</summary>
     string Name { get; }
 
-    /// <summary>
-    /// The rule this instance applies, in one sentence with its live thresholds. Logged at
-    /// startup so the running rule is never inferred from config.
-    /// </summary>
+    /// <summary>The live rule in one sentence, logged at startup.</summary>
     string DescribeRule();
 
-    /// <summary>
-    /// The stop and target this strategy will place at their narrowest, or null when it uses
-    /// the configured percentages. The startup risk gate judges this, not bot_config's
-    /// fallback take_profit_pct/stop_loss_pct.
-    /// </summary>
+    /// <summary>Narrowest stop and target placed, or null to use the configured percentages.</summary>
     StrategyRiskProfile? DescribeRisk(BotOptions opts);
 
     /// <summary>Evaluate whether to open a new position.</summary>
     Task<EntryDecision> EvaluateEntryAsync(StrategyContext ctx, CancellationToken ct);
 
-    /// <summary>
-    /// Evaluate whether to close an existing position. Asynchronous because an exit may read
-    /// live market data.
-    /// </summary>
+    /// <summary>Evaluate whether to close an existing position.</summary>
     Task<ExitDecision> EvaluateExitAsync(
         BotTrade trade, decimal currentPrice, BotOptions opts, CancellationToken ct);
 }

@@ -14,10 +14,7 @@ public sealed record WaitingNote(string? Note, DateTime? NextEntryAt);
 /// <summary>Read-only queries behind /api/status. Touches no credentials.</summary>
 public sealed class ClientApiQueries(NpgsqlDataSource db)
 {
-    /// <summary>
-    /// Read directly because BotConfigRepository does not select <c>last_eval_at</c> — the
-    /// only thing that tells a stopped loop from a crashed one (both report enabled).
-    /// </summary>
+    /// <summary>Read here because BotConfigRepository omits <c>last_eval_at</c>, which tells a stalled loop from a running one.</summary>
     public async Task<BotState?> GetBotStateAsync(int accountId, CancellationToken ct)
     {
         const string sql =
@@ -35,10 +32,9 @@ public sealed class ClientApiQueries(NpgsqlDataSource db)
             r.IsDBNull(2) ? null : r.GetDateTime(2));
     }
 
-    /// <summary>Today's counts from bot_trades, scoped to one account.</summary>
     public async Task<TodayTally> GetTodayAsync(int accountId, CancellationToken ct)
     {
-        // UTC day boundary, matching every other date bucket in the schema.
+        // UTC day boundary, like every other date bucket in the schema.
         const string sql = """
             SELECT
                 (SELECT count(*) FROM bot_trades
@@ -61,14 +57,8 @@ public sealed class ClientApiQueries(NpgsqlDataSource db)
     }
 
     /// <summary>
-    /// Why nothing is happening for one account, and when it may next enter. Only the
-    /// account's active strategies are read: strategy_verdicts keeps a row per strategy that
-    /// ever ran, including removed ones.
-    ///
-    /// The bot skips evaluation while a position is open or the cooldown runs, so the verdict
-    /// row is not refreshed then and still reads like the moment of the last entry. Those
-    /// states, and the block after a stop-out, are therefore reported from bot_trades, and a
-    /// verdict older than <see cref="StaleVerdict"/> is dropped rather than shown as current.
+    /// Why one account is idle, and when it may next enter. Open, cooldown and stop states come
+    /// from bot_trades because verdicts are not refreshed while the bot skips evaluation.
     /// </summary>
     public async Task<WaitingNote> GetWaitingNoteAsync(
         int accountId, IReadOnlyList<string> strategies, int cooldownSeconds,
@@ -150,10 +140,7 @@ public sealed class ClientApiQueries(NpgsqlDataSource db)
         return new WaitingNote(note, nextEntryAt);
     }
 
-    /// <summary>
-    /// The loop refreshes verdicts every 30 seconds while it evaluates; anything much older
-    /// describes a market that has moved on.
-    /// </summary>
+    // Verdicts refresh every 30 s while evaluating; older ones describe a moved market.
     private static readonly TimeSpan StaleVerdict = TimeSpan.FromMinutes(5);
 
     private static string Span(int seconds) =>

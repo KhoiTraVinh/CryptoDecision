@@ -1,24 +1,21 @@
 namespace CryptoDecision.IngestionService.Models;
 
-/// <summary>
-/// Normalized internal trade record. Decoupled from Binance wire format.
-/// </summary>
+/// <summary>Normalized trade, independent of any exchange's wire format.</summary>
 public sealed record Trade(
-    string Symbol,          // e.g. "BTCUSDT"
+    string Symbol,          // "BTCUSDT"
     long   TradeId,
     decimal Price,
     decimal Quantity,
-    decimal QuoteQty,       // Price * Quantity — pre-computed for whale detection
+    decimal QuoteQty,       // Price * Quantity
     bool    IsBuyerMaker,   // true = sell-initiated
     DateTimeOffset TradeTime
 )
 {
-    public bool IsWhaleTrade => QuoteQty > 100_000m;   // >100k USDT = whale
+    // Serialized into the Kafka payload, so kept although nothing here reads it.
+    public bool IsWhaleTrade => QuoteQty > 100_000m;
 }
 
-/// <summary>
-/// Normalized 1-minute kline (OHLCV) candle.
-/// </summary>
+/// <summary>Normalized 1-minute OHLCV candle.</summary>
 public sealed record Kline(
     string  Symbol,
     DateTimeOffset OpenTime,
@@ -30,12 +27,10 @@ public sealed record Kline(
     decimal Volume,
     decimal QuoteVolume,
     int     NumberOfTrades,
-    bool    IsClosed         // true = candle finalized
+    bool    IsClosed
 );
 
-/// <summary>
-/// Kafka batch envelope wrapping a slice of trades for one symbol.
-/// </summary>
+/// <summary>Kafka envelope for a batch of trades on one symbol.</summary>
 public sealed record TradeBatch(
     string         Exchange,
     string         Symbol,
@@ -43,9 +38,7 @@ public sealed record TradeBatch(
     IReadOnlyList<Trade> Trades
 );
 
-/// <summary>
-/// Kafka envelope for a single kline update.
-/// </summary>
+/// <summary>Kafka envelope for one kline.</summary>
 public sealed record KlineBatch(
     string  Exchange,
     string  Symbol,

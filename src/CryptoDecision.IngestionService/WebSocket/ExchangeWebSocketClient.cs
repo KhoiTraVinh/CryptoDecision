@@ -3,53 +3,38 @@ using CryptoDecision.IngestionService.Telemetry;
 
 namespace CryptoDecision.IngestionService.WebSocket;
 
-/// <summary>
-/// The reconnect → receive → ping lifecycle shared by all exchange WebSocket clients.
-/// Subclasses supply the URI, subscription frames, message processing and ping behaviour.
-/// </summary>
+/// <summary>Reconnect, receive and ping loop shared by the exchange WebSocket clients.</summary>
 public abstract class ExchangeWebSocketClient(ILogger logger, FeedLiveness liveness)
 {
     /// <summary>
-    /// How long a connection may go without a single frame before it is torn down. The
-    /// reconnect loop only re-enters on an exception, and a half-open socket never throws:
-    /// ReceiveAsync blocks forever while sends still succeed.
-    ///
-    /// 90 seconds is comfortably past every heartbeat here (OKX 25s, Bybit 20s, Binance 20s).
+    /// Silence after which the socket is aborted: a half-open socket never throws, so the
+    /// reconnect loop would never re-enter. Well past every heartbeat (20-25s).
     /// </summary>
     protected virtual TimeSpan IdleTimeout => TimeSpan.FromSeconds(90);
 
-    /// <summary>
-    /// Record that this feed delivered a trade or kline that reached a channel, not merely a
-    /// frame. Called by subclasses because only they can tell the two apart.
-    /// </summary>
+    /// <summary>A trade or kline reached a channel; only subclasses can tell data from control frames.</summary>
     protected void MarkDataReceived() => liveness.RecordData(ExchangeName);
 
-    /// <summary>Exchange name used in log messages.</summary>
     protected abstract string ExchangeName { get; }
 
-    /// <summary>WebSocket URI to connect to.</summary>
     protected abstract Uri GetConnectionUri();
 
-    /// <summary>Configure the WebSocket before connecting (e.g. KeepAliveInterval).</summary>
     protected virtual void ConfigureWebSocket(ClientWebSocket ws)
     {
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
     }
 
-    /// <summary>Called after connect — send subscription messages here.</summary>
+    /// <summary>Called after connect; send subscriptions here.</summary>
     protected virtual Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct)
         => Task.CompletedTask;
 
-    /// <summary>Process a complete (reassembled) message. Override per exchange.</summary>
+    /// <summary>Handles one reassembled message.</summary>
     protected abstract ValueTask ProcessMessageAsync(MemoryStream ms, ClientWebSocket ws, CancellationToken ct);
 
-    /// <summary>Whether this exchange requires an application-level ping loop.</summary>
     protected virtual bool UsesAppLevelPing => false;
 
-    /// <summary>Interval between app-level pings. Only used if UsesAppLevelPing = true.</summary>
     protected virtual TimeSpan PingInterval => TimeSpan.FromSeconds(20);
 
-    /// <summary>Send a ping frame. Only called if UsesAppLevelPing = true.</summary>
     protected virtual Task SendPingAsync(ClientWebSocket ws, CancellationToken ct)
         => Task.CompletedTask;
 
@@ -58,7 +43,6 @@ public abstract class ExchangeWebSocketClient(ILogger logger, FeedLiveness liven
         var backoff    = TimeSpan.FromSeconds(1);
         var maxBackoff = TimeSpan.FromSeconds(60);
 
-        // Declared before connecting, so a feed that never connects is still reported.
         liveness.Expect(ExchangeName);
 
         while (!ct.IsCancellationRequested)
@@ -76,7 +60,7 @@ public abstract class ExchangeWebSocketClient(ILogger logger, FeedLiveness liven
                 liveness.RecordConnected(ExchangeName);
 
                 await OnConnectedAsync(ws, ct);
-                backoff = TimeSpan.FromSeconds(1); // reset on success
+                backoff = TimeSpan.FromSeconds(1);
 
                 // Cancelled when the receive loop ends, so the watchdog never outlives its socket.
                 using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -133,7 +117,6 @@ public abstract class ExchangeWebSocketClient(ILogger logger, FeedLiveness liven
         }
     }
 
-    /// <summary>Receive loop with fragment reassembly.</summary>
     private async Task ReceiveLoopAsync(ClientWebSocket ws, CancellationToken ct)
     {
         var buffer = new byte[8192];
@@ -157,8 +140,7 @@ public abstract class ExchangeWebSocketClient(ILogger logger, FeedLiveness liven
             }
             while (!result.EndOfMessage);
 
-            // Stamped before processing: a message that fails to parse still proves the
-            // socket is alive. Usefulness is MarkDataReceived's question.
+            // Before processing: even an unparseable message proves the socket is alive.
             liveness.RecordFrame(ExchangeName);
 
             ms.Position = 0;
@@ -167,13 +149,11 @@ public abstract class ExchangeWebSocketClient(ILogger logger, FeedLiveness liven
     }
 
     /// <summary>
-    /// Abort a connection that has stopped delivering frames. <see cref="ClientWebSocket.Abort"/>
-    /// rather than a graceful close, which needs the peer to answer; aborting makes the
-    /// blocked ReceiveAsync throw so the reconnect loop re-enters.
+    /// Aborts a silent connection. Abort, not a graceful close (which needs the peer), makes
+    /// the blocked ReceiveAsync throw so the reconnect loop re-enters.
     /// </summary>
     private async Task WatchdogAsync(ClientWebSocket ws, CancellationToken ct)
     {
-        // Checked several times per timeout so detection lags by a fraction of the window.
         var tick = TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerSecond, IdleTimeout.Ticks / 6));
 
         using var timer = new PeriodicTimer(tick);

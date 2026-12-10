@@ -13,21 +13,18 @@ public sealed class PolymarketReadSettings
     /// <summary>The Polymarket deposit wallet (the funder), not the signing EOA. Empty hides the tab.</summary>
     public string Wallet { get; set; } = "";
 
-    /// <summary>
-    /// The one linked account allowed to see it. The wallet belongs to the operator, so a
-    /// customer's handset must never be shown it.
-    /// </summary>
+    /// <summary>The only account allowed to see the operator's wallet.</summary>
     public int AccountId { get; set; } = 1;
 
     public string DataApiUrl { get; set; } = "https://data-api.polymarket.com";
 
-    /// <summary>pUSD, the collateral of the exchanges the bot trades on (6 decimals).</summary>
+    /// <summary>pUSD collateral token (6 decimals).</summary>
     public string CollateralToken { get; set; } = "0xc011a7e12a19f7b1f670d46f03b03f3342e82dfb";
 
     public string[] PolygonRpcUrls { get; set; } =
         ["https://polygon-bor-rpc.publicnode.com", "https://polygon.drpc.org"];
 
-    /// <summary>Day boundaries for the daily figures; the bot's own LocalUtcOffsetHours.</summary>
+    /// <summary>Day boundary for daily figures; matches the bot's LocalUtcOffsetHours.</summary>
     public int UtcOffsetHours { get; set; } = 7;
 }
 
@@ -35,21 +32,14 @@ public sealed record PolyPosition(
     string Title, string Outcome, decimal Size, decimal AvgPrice, decimal CurPrice,
     decimal ValueUsd, decimal PnlUsd);
 
-/// <summary>
-/// One activity row. <c>UsdcSize</c> on a REDEEM is the payout: shares x 1 for the winning
-/// side, 0 for the losing one.
-/// </summary>
+/// <summary>One activity row. On a REDEEM, <c>UsdcSize</c> is the payout (0 for the losing side).</summary>
 public sealed record PolyActivity(
     DateTime At, string Type, string Side, string Title, string Outcome,
     decimal Price, decimal Size, decimal UsdcSize);
 
 /// <summary>
-/// Read-only view of the operator's Polymarket wallet for the app: cash on chain, open
-/// positions and recent activity from the public Data API. Nothing here signs or places an
-/// order, and no key is involved — every source is public.
-///
-/// Data API v2 only (v1 answers 410), and responses must be decompressed: some endpoints
-/// answer 406 to a client that does not accept gzip.
+/// Read-only view of the operator's Polymarket wallet from public sources. Data API v2 only
+/// (v1 answers 410); some endpoints answer 406 unless gzip is accepted.
 /// </summary>
 public sealed class PolymarketReadClient(
     IHttpClientFactory factory,

@@ -10,13 +10,8 @@ using CryptoDecision.Shared.Bot;
 namespace CryptoDecision.BotService.ClientApi;
 
 /// <summary>
-/// The API the customer's phone talks to: /api/health, /api/link (POST/GET/DELETE),
-/// /api/settings (GET/PUT), /api/status, /api/history and /api/poly. Raw <see cref="HttpListener"/>,
-/// since a worker service has no Kestrel.
-///
-/// Reached publicly through a Cloudflare tunnel that terminates TLS, so every handler
-/// assumes hostile input, and this plain-HTTP port must never be exposed directly. One
-/// process serves every account; the bearer token identifies which.
+/// The phone app's API, served for every account (the bearer token names which). Public via
+/// a TLS-terminating tunnel, so input is hostile and this plain-HTTP port must stay private.
 /// </summary>
 public sealed class ClientApiHttpServer(
     ClientLinkStore store,
@@ -68,15 +63,13 @@ public sealed class ClientApiHttpServer(
             {
                 log.LogError(ex, "[ClientApi] Unhandled error on {Method} {Path}",
                     http?.Request.HttpMethod, http?.Request.Url?.AbsolutePath);
-                // Details go to the log; the client gets a flat message.
                 if (http is not null)
                     try { await WriteAsync(http, 500, new { error = "Server error." }); }
                     catch { /* client already gone */ }
             }
             finally
             {
-                // One line per request, so a client-side "Failed to fetch" can be matched to
-                // what the server did with the request, or to its absence.
+                // One line per request, to match a client-side "Failed to fetch".
                 if (http is not null && http.Request.HttpMethod != "OPTIONS")
                     log.LogInformation("[ClientApi] {Method} {Path} -> {Status} in {Ms} ms",
                         http.Request.HttpMethod, http.Request.Url?.AbsolutePath,
@@ -94,8 +87,7 @@ public sealed class ClientApiHttpServer(
         var path   = http.Request.Url?.AbsolutePath.TrimEnd('/') ?? "";
         var method = http.Request.HttpMethod;
 
-        // The app is a WebView on a capacitor:// or https://localhost origin, so requests
-        // are cross-origin and JSON bodies are preflighted.
+        // The app is a WebView on another origin, so requests are cross-origin.
         http.Response.Headers["Access-Control-Allow-Origin"]  = "*";
         http.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
         http.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
@@ -180,8 +172,7 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // Verified against OKX before anything is stored, so a bad permission or missing IP
-        // whitelist fails while the customer is on the screen that can fix it.
+        // Verify before storing, so failures show while the customer can still fix them.
         var check = await verifier.CheckAsync(apiKey, secret, pass, ct);
         if (!check.Ok)
         {
@@ -190,8 +181,7 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // Accounts are provisioned by the operator with a container that trades them, so a
-        // key arriving when every slot is taken is refused rather than parked unwatched.
+        // Refused rather than parked on an account no container trades.
         var accountId = await store.AllocateAccountAsync(apiKey, ct);
         if (accountId is null)
         {
@@ -211,8 +201,7 @@ public sealed class ClientApiHttpServer(
         var token = await store.LinkAsync(
             accountId.Value, apiKey, secret, pass, check.Permissions!, check.Uid, ct);
 
-        // Drop this process's cached key so a re-link takes effect now. Other containers
-        // pick up the change on their own 15-second TTL.
+        // Effective now here; other containers follow on their 15-second TTL.
         if (accountId.Value == self.Id)
             (credentials as LinkedOkxCredentialSource)?.Invalidate();
 
@@ -251,7 +240,7 @@ public sealed class ClientApiHttpServer(
 
         await store.UnlinkAsync(link.AccountId, ct);
 
-        // Unlink is a kill switch: effective now here, within the 15-second TTL elsewhere.
+        // Kill switch: effective now here, within the 15-second TTL elsewhere.
         if (link.AccountId == self.Id)
             (credentials as LinkedOkxCredentialSource)?.Invalidate();
 
@@ -264,11 +253,7 @@ public sealed class ClientApiHttpServer(
 
     /* ── /api/settings ──────────────────────────────────────────────────── */
 
-    /// <summary>
-    /// The size bounds the app shows and the server enforces. The ceiling is
-    /// Okx:MaxOrderNotionalUsd, not the balance: with leverage a position can exceed its
-    /// collateral.
-    /// </summary>
+    /// <summary>Size bounds; the ceiling is Okx:MaxOrderNotionalUsd, since leverage can exceed the balance.</summary>
     private (decimal Min, decimal Max) SizeBounds()
     {
         var min = config.GetValue("ClientApi:MinAmountUsd", 10m);
@@ -276,12 +261,7 @@ public sealed class ClientApiHttpServer(
         return (min, max);
     }
 
-    /// <summary>
-    /// The stop and target the bot would actually place (the profile with the widest stop
-    /// across active strategies), which the app multiplies by the size to show the most a
-    /// trade can lose and make. Read from the strategy, not from bot_config's percentages,
-    /// which are only a fallback.
-    /// </summary>
+    /// <summary>The widest-stop risk profile across active strategies, for the app's max loss/gain.</summary>
     private async Task<StrategyRiskProfile?> LiveRiskAsync(int accountId, CancellationToken ct)
     {
         var opts = await configRepo.GetConfigAsync(accountId, ct);
@@ -347,7 +327,7 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // Checked server-side too: anything holding the token can call this endpoint.
+        // Checked here too: anything holding the token can call this.
         var (min, max) = SizeBounds();
         if (amount < min)
         {
@@ -360,7 +340,6 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // bot_config.fixed_notional_usd is the column EntrySizing reads.
         await configRepo.SetFixedNotionalAsync(link.AccountId, amount.Value, ct);
         log.LogInformation(
             "[ClientApi] Size for {Masked} set to ${Amount}. Applies to the next entry; "
@@ -380,7 +359,7 @@ public sealed class ClientApiHttpServer(
         var state = await queries.GetBotStateAsync(link.AccountId, ct);
         var today = await queries.GetTodayAsync(link.AccountId, ct);
 
-        // Balance is read with the account's own key; the rest comes from the bot's book.
+        // Balance uses the account's own key; the rest comes from the bot's book.
         decimal? available = null;
         var creds = await store.GetCredentialsAsync(link.AccountId, ct);
         if (creds is { } c)
@@ -394,18 +373,24 @@ public sealed class ClientApiHttpServer(
                 link.AccountId, opts.ActiveStrategies, opts.CooldownSeconds,
                 opts.StopLossBlockMinutes, ct);
 
-        // The rolling 15 minutes the entry trigger reads, so the customer can see how far
-        // the market is from a trade. Market state, the same for every account.
+        // What the HV trigger reads: trade rate against normal, and the 15-minute volume floor.
+        var signal = flowTuning.Signal;
         decimal? volume = null;
+        double?  countMultiple = null;
         if (opts is not null)
         {
-            try { volume = (await flowRepo.GetLiveBucketVolumeAsync(opts.Symbol, ct)).TotalUsd; }
+            try
+            {
+                var live = await flowRepo.GetLiveFlowAsync(opts.Symbol, signal.CountWindowMinutes, ct);
+                volume = live.TotalUsd;
+                if (await flowRepo.GetTradeCountBaselineAsync(opts.Symbol, ct) is { } baseline and > 0)
+                    countMultiple = live.TotalCount / (baseline * signal.CountWindowMinutes / 15.0);
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                log.LogWarning(ex, "[ClientApi] Could not read the rolling volume for status.");
+                log.LogWarning(ex, "[ClientApi] Could not read the live trade rate for status.");
             }
         }
-        var threshold = flowTuning.Signal.RatioHighVolumeUsd;
 
         await WriteAsync(http, 200, new
         {
@@ -419,17 +404,16 @@ public sealed class ClientApiHttpServer(
             note               = waiting.Note,
             nextEntryAt        = waiting.NextEntryAt,
             volume15mUsd       = volume,
-            volumeThresholdUsd = threshold > 0m ? threshold : (decimal?)null,
+            volumeThresholdUsd = signal.MinVolumeUsd,
+            tradeCountMultiple = countMultiple,
+            tradeCountTrigger  = signal.TradeCountSurgeMultiple > 0 ? signal.TradeCountSurgeMultiple : (double?)null,
+            countWindowMinutes = signal.CountWindowMinutes,
         });
     }
 
     /* ── /api/history ───────────────────────────────────────────────────── */
 
-    /// <summary>
-    /// Closed positions read from OKX with the account's own key, so the numbers match the
-    /// exchange statement (fees and funding included). They will not tie out against
-    /// bot_trades, and positions closed by hand on okx.com appear here.
-    /// </summary>
+    /// <summary>Closed positions from OKX with the account's key, matching the exchange statement, not bot_trades.</summary>
     private async Task GetHistoryAsync(HttpListenerContext http, CancellationToken ct)
     {
         var link = await AuthAsync(http, ct);
@@ -442,7 +426,7 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
-        // Only the instrument this bot trades, so history never shows positions it did not open.
+        // Only the traded instrument.
         var instId = config.GetValue("ClientApi:HistoryInstId", "SOL-USDT-SWAP");
 
         var result = await okx.GetClosedPositionsAsync(
@@ -450,9 +434,7 @@ public sealed class ClientApiHttpServer(
 
         if (result.Positions is not { } closed)
         {
-            // Kept distinct from an empty history: "could not ask OKX" is not "no trades".
-            // 424, not 502: Cloudflare replaces an origin 5xx with its own page, which has
-            // no CORS header, so the app would show "Failed to fetch" instead of this text.
+            // 424, not 5xx: Cloudflare replaces a 5xx with a page lacking CORS headers.
             await WriteAsync(http, 424, new
             {
                 error = result.Error ?? "Could not read your history from OKX.",
@@ -466,7 +448,6 @@ public sealed class ClientApiHttpServer(
         {
             netPnlUsd = closed.Sum(p => p.PnlUsd),
             count     = closed.Count,
-            // Null, not 0, on an empty history: no trades is not a losing streak.
             winRate   = closed.Count == 0 ? (double?)null : (double)wins / closed.Count,
             trades    = closed.Select(p => new
             {
@@ -482,10 +463,8 @@ public sealed class ClientApiHttpServer(
     /* ── /api/poly ──────────────────────────────────────────────────────── */
 
     /// <summary>
-    /// The operator's Polymarket wallet: pUSD cash, open positions, the last seven local
-    /// days of buys and payouts, and recent activity. Public data only, so no secret is
-    /// touched; still restricted to one account because the wallet is the operator's.
-    /// Any other account gets 404, which the app reads as "no Polymarket tab".
+    /// The operator's Polymarket wallet: cash, positions, seven local days and recent activity.
+    /// Other accounts get 404, which the app reads as "no Polymarket tab".
     /// </summary>
     private async Task GetPolyAsync(HttpListenerContext http, CancellationToken ct)
     {
@@ -512,7 +491,7 @@ public sealed class ClientApiHttpServer(
         var activity  = activityTask.Result;
         if (positions is null && activity is null)
         {
-            // 424, not 502: Cloudflare would swap a 5xx for a page the app cannot read.
+            // 424, not 5xx (see GetHistoryAsync).
             await WriteAsync(http, 424, new { error = "Could not reach Polymarket. Try again in a minute." });
             return;
         }
@@ -544,8 +523,7 @@ public sealed class ClientApiHttpServer(
             })
             .ToList();
 
-        // When the page cap stops the read short of seven days, say from when the figures
-        // are complete instead of presenting a partial week as the whole one.
+        // Set when the page cap stopped the read short of seven days.
         DateTime? completeFrom = rows.Count > 0 && rows[^1].At > since ? rows[^1].At : null;
 
         await WriteAsync(http, 200, new
@@ -572,10 +550,7 @@ public sealed class ClientApiHttpServer(
 
     /* ── Helpers ────────────────────────────────────────────────────────── */
 
-    /// <summary>
-    /// Resolves the bearer token, or writes 401 and returns null; callers return at once.
-    /// The app treats 401 as "show the Connect screen" (e.g. after an unlink elsewhere).
-    /// </summary>
+    /// <summary>Resolves the bearer token, or writes 401 (the app's "show Connect") and returns null.</summary>
     private async Task<ClientLink?> AuthAsync(HttpListenerContext http, CancellationToken ct)
     {
         var header = http.Request.Headers["Authorization"];

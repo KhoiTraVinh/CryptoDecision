@@ -29,12 +29,10 @@ builder.Services.AddSingleton(ds);
 // ─── Repositories ─────────────────────────────────────────────────────────────
 builder.Services.AddSingleton<IFlowBarRepository, FlowBarRepository>();
 
-// Every signal, refused or not, and what the market did next.
 builder.Services.AddSingleton<SignalOutcomeRepository>();
 
 // ─── Trading strategies ───────────────────────────────────────────────────────
-// Which registered strategies trade is bot_config.active_strategies. Names must be
-// unique — StrategyEvaluator indexes by name.
+// bot_config.active_strategies picks which trade; names must be unique.
 builder.Services.AddSingleton<FlowStrategyOptions>(sp =>
 {
     var options = new FlowStrategyOptions();
@@ -44,9 +42,8 @@ builder.Services.AddSingleton<FlowStrategyOptions>(sp =>
 builder.Services.AddSingleton<ITradingStrategy, CrossVenueFlowStrategy>();
 
 // ─── Which account is this process? ───────────────────────────────────────────
-// One process per trading account. Unset means account 1, the operator. A value that is
-// present but not a positive integer is fatal: falling back to account 1 would trade a
-// customer's signals on the operator's funds.
+// One process per account; unset means the operator. A bad value is fatal, since falling
+// back to account 1 would trade the operator's funds.
 var accountRaw = builder.Configuration["Bot:AccountId"];
 var botAccount = BotAccount.Operator;
 if (!string.IsNullOrWhiteSpace(accountRaw))
@@ -79,18 +76,13 @@ builder.Services.AddSingleton<SignalLabelOptions>(sp =>
     builder.Configuration.GetSection(SignalLabelOptions.Section).Bind(options);
     return options;
 });
-// It writes tables shared by every account, so only the operator's process runs it.
+// Writes tables shared by every account, so only the operator's process runs it.
 if (botAccount.IsOperator)
     builder.Services.AddHostedService<SignalOutcomeLabeler>();
-builder.Services.AddHttpClient("binance-public", c =>
-{
-    c.BaseAddress = new Uri("https://api.binance.com");
-    c.Timeout = TimeSpan.FromSeconds(5);
-});
 
 // ─── Order execution ──────────────────────────────────────────────────────────
-// Both engines are always constructed and RoutingOrderEngine picks per order, because
-// paper_mode can change at runtime and an exit must reach the venue its entry used.
+// RoutingOrderEngine picks per order: paper_mode can change at runtime and an exit must
+// reach the venue its entry used.
 var okxOptions = builder.Configuration.GetSection("Okx").Get<OkxOptions>() ?? new OkxOptions();
 builder.Services.AddSingleton(okxOptions);
 
@@ -109,8 +101,12 @@ builder.Services.AddSingleton<OkxOrderEngine>();
 builder.Services.AddSingleton<IOrderEngine, RoutingOrderEngine>();
 
 // ─── Price feeds ──────────────────────────────────────────────────────────────
-// Resolved per cycle from bot_config.exchange, so prices come from the book orders fill
-// on. Factory registrations keep one instance per feed.
+// Resolved per cycle from bot_config.exchange, so prices come from the book orders fill on.
+builder.Services.AddHttpClient("binance-public", c =>
+{
+    c.BaseAddress = new Uri("https://api.binance.com");
+    c.Timeout = TimeSpan.FromSeconds(5);
+});
 builder.Services.AddSingleton<BinancePriceFeed>();
 builder.Services.AddSingleton<OkxPriceFeed>();
 builder.Services.AddSingleton<IPriceFeed>(sp => sp.GetRequiredService<BinancePriceFeed>());
@@ -118,15 +114,13 @@ builder.Services.AddSingleton<IPriceFeed>(sp => sp.GetRequiredService<OkxPriceFe
 builder.Services.AddSingleton<PriceFeedResolver>();
 
 // ─── Health Checks ─────────────────────────────────────────────────────────────
-// "Can reach the database" and "is trading" are different questions; both are asked.
 builder.Services.AddHealthChecks()
     .AddNpgSql(pgConnStr, name: "postgres", tags: ["db"])
     .AddCheck<TradingLoopHealthCheck>("trading_loop", tags: ["bot"]);
 builder.Services.AddHostedService<HealthCheckHttpServer>();
 
 // ─── Client API: the phone app's endpoint ─────────────────────────────────────
-// Off unless ClientApi:Enabled. ClientLinkStore throws at startup without a valid
-// ClientApi__EncryptionKey rather than store a customer's secret it cannot protect.
+// Off unless ClientApi:Enabled. ClientLinkStore refuses to start without ClientApi__EncryptionKey.
 if (builder.Configuration.GetValue("ClientApi:Enabled", false))
 {
     builder.Services.AddHttpClient(OkxReadClient.HttpClientName, c =>
@@ -136,8 +130,7 @@ if (builder.Configuration.GetValue("ClientApi:Enabled", false))
     });
     builder.Services.AddSingleton<OkxReadClient>();
 
-    // The operator's Polymarket wallet for the app's Poly tab: public reads only.
-    // Decompression is required — some Polymarket endpoints answer 406 without gzip.
+    // Some Polymarket endpoints answer 406 without gzip.
     var polyRead = new PolymarketReadSettings();
     builder.Configuration.GetSection(PolymarketReadSettings.Section).Bind(polyRead);
     builder.Services.AddSingleton(polyRead);
@@ -151,13 +144,11 @@ if (builder.Configuration.GetValue("ClientApi:Enabled", false))
     builder.Services.AddSingleton<OkxCredentialVerifier>();
     builder.Services.AddSingleton<ClientLinkStore>();
     builder.Services.AddSingleton<ClientApiQueries>();
-    // One process serves every account's handset (the bearer token names the account),
-    // so other trading containers set ServeHttp=false to avoid a second listener.
+    // One process serves every account's handset; the others set ServeHttp=false.
     if (builder.Configuration.GetValue("ClientApi:ServeHttp", true))
         builder.Services.AddHostedService<ClientApiHttpServer>();
 
-    // Sign with the app-linked key. One instance behind both types, so the API handlers
-    // invalidate the same cache the signing path reads.
+    // One instance behind both types, so API handlers invalidate the cache the signer reads.
     builder.Services.AddSingleton<LinkedOkxCredentialSource>();
     builder.Services.AddSingleton<IOkxCredentialSource>(
         sp => sp.GetRequiredService<LinkedOkxCredentialSource>());
@@ -170,8 +161,6 @@ else
 var host = builder.Build();
 
 // ─── Startup banner ───────────────────────────────────────────────────────────
-// What this process will do — which rules, which account, whether it can spend real
-// money — is stated in the first log lines rather than inferred later.
 var startupLog = host.Services.GetRequiredService<ILogger<Program>>();
 
 var registered = host.Services.GetServices<ITradingStrategy>().ToList();
@@ -206,8 +195,7 @@ else
         okxOptions.DemoTrading ? "demo trading (simulated funds)" : "REAL FUNDS",
         okxOptions.MaxOrderNotionalUsd);
 
-    // One signed read-only call before the loop starts, so bad credentials surface here
-    // rather than halfway through a real order. Never fatal.
+    // Signed read-only probe so bad credentials surface now, not mid-order. Never fatal.
     try
     {
         var probe  = host.Services.GetRequiredService<OkxTradingClient>();
@@ -245,7 +233,7 @@ else
     }
 }
 
-// Maps OKX auth error codes to what an operator actually has to change.
+// OKX auth error code -> what the operator has to change.
 static string DescribeAuthFailure(string code, bool demoTrading) => code switch
 {
     "50101" => demoTrading

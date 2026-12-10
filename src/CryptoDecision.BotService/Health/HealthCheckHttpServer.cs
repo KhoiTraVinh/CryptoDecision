@@ -5,10 +5,7 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 namespace CryptoDecision.BotService.Health;
 
-/// <summary>
-/// Minimal HTTP server exposing GET /health on port 8080.
-/// Worker services don't have Kestrel, so we use raw HttpListener.
-/// </summary>
+/// <summary>GET /health on :8080. Worker services have no Kestrel, hence HttpListener.</summary>
 public sealed class HealthCheckHttpServer(
     HealthCheckService healthCheckService,
     ILogger<HealthCheckHttpServer> logger) : BackgroundService

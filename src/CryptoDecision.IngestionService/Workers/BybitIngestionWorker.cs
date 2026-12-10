@@ -6,9 +6,7 @@ using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.IngestionService.Workers;
 
-/// <summary>
-/// Owns the Bybit WebSocket connection lifecycle and routes trades via BybitTradeChannel.
-/// </summary>
+/// <summary>Runs the Bybit WebSocket and completes its channel on shutdown.</summary>
 public sealed class BybitIngestionWorker(
     BybitWebSocketClient wsClient,
     BybitTradeChannel    tradeChannel,
@@ -23,7 +21,7 @@ public sealed class BybitIngestionWorker(
     }
 }
 
-/// <summary>Kafka batch publisher for Bybit trades → bybit.trade.* topics.</summary>
+/// <summary>Publishes Bybit trades to bybit.trade.* topics.</summary>
 public sealed class BybitKafkaBatchPublisherWorker(
     BybitTradeChannel channel,
     KafkaProducerService producer,

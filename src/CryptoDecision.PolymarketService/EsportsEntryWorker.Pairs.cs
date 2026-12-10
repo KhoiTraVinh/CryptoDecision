@@ -3,33 +3,23 @@ using CryptoDecision.PolymarketService.Polymarket;
 namespace CryptoDecision.PolymarketService;
 
 /// <summary>
-/// TEST STRATEGY (2026-12-07, by the user's choice, for a few days): rest a buy at the same
-/// level x on both sides of a match while its price sits between x and 1-x. Both fill when
-/// the price swings through the band, locking 1 - 2x a share pair; when only one fills, it
-/// is the side that lost. Measured on real trades before building it showed no edge - see
-/// PolymarketOptions.PairGamesCsv. Separate file so the whole test comes out in one delete.
-///
-/// One attempt per market, never re-armed: a leg the exchange cancels stays cancelled.
-/// Re-arming would need the same fill-versus-cancel guards as the 1c path, and a test
-/// should not risk buying one side twice. A market is "done" once either leg was placed by
-/// this process, or the exchange shows a pair-level buy or a pair-level position on it -
-/// which is what makes a restart safe without a database.
+/// Both-sides test: rest a buy at level x on both sides while the price is inside (x, 1-x).
+/// One attempt per market, never re-armed. A market is done once a leg was placed, or the
+/// exchange shows a pair-level order or position, which keeps restarts safe. Own file so it deletes cleanly.
 /// </summary>
 public sealed partial class EsportsEntryWorker
 {
     /// <summary>Markets already paired: placed this run, or a pair leg held.</summary>
     private readonly HashSet<string> _pairConditions = [];
 
-    /// <summary>Tokens with a pair-level buy seen on the book. Kept, never cleared.</summary>
+    /// <summary>Tokens with a pair-level buy seen on the book. Never cleared.</summary>
     private readonly HashSet<string> _pairOrderTokens = [];
 
     private bool IsPairOrder(OpenOrder o) => _opt.IsPairLeg(o.Price);
 
     /// <summary>
-    /// The level this market tests: an FNV-1a hash of the whole condition id. Not
-    /// string.GetHashCode, which changes per process - a restart must pick the same level.
-    /// Not the id's last digits either: v2 condition ids end in 30 zero digits, which sent
-    /// every market of the first run to the same level.
+    /// FNV-1a of the whole condition id: stable across restarts (unlike GetHashCode), and v2 ids
+    /// end in 30 zero digits, so their tail cannot be used.
     /// </summary>
     private decimal PairLevelFor(string conditionId)
     {
@@ -56,8 +46,7 @@ public sealed partial class EsportsEntryWorker
         {
             var level = PairLevelFor(m.ConditionId);
 
-            // Both asks above the level, so both buys rest instead of crossing. This is the
-            // price sitting inside (x, 1-x): a lopsided match waits until it comes back, if ever.
+            // Both asks above the level, so both buys rest instead of crossing.
             var asks = m.TokenIds
                 .Select(t => books.TryGetValue(t, out var b) ? b.BestAsk : null)
                 .ToList();
@@ -83,13 +72,12 @@ public sealed partial class EsportsEntryWorker
                     log.LogWarning("PAIR leg rejected for {Outcome} @ {Level} on {Question}: {Error}",
                         m.Outcomes[i], level, m.Question, result.Error);
 
-                    // First leg refused: nothing is exposed, try the market again next cycle.
+                    // First leg refused: nothing exposed, retry next cycle.
                     if (placedLegs == 0) break;
                     continue;
                 }
 
-                // Marked after the first accepted leg, so a failed second leg is never
-                // retried by placing the first one again.
+                // Marked on the first accepted leg, so a failed second leg never re-places the first.
                 _pairConditions.Add(m.ConditionId);
                 _restingOrders[result.OrderId!] = m.TokenIds[i];
                 _committedToday += notional;

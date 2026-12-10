@@ -6,10 +6,7 @@ using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.IngestionService.Workers;
 
-/// <summary>
-/// Owns the OKX WebSocket connection lifecycle and routes trades via OkxTradeChannel.
-/// Mirrors BinanceIngestionWorker — one worker per exchange for clean isolation.
-/// </summary>
+/// <summary>Runs the OKX WebSocket and completes its channel on shutdown.</summary>
 public sealed class OkxIngestionWorker(
     OkxWebSocketClient wsClient,
     OkxTradeChannel    tradeChannel,
@@ -24,7 +21,7 @@ public sealed class OkxIngestionWorker(
     }
 }
 
-/// <summary>Kafka batch publisher for OKX trades → okx.trade.* topics.</summary>
+/// <summary>Publishes OKX trades to okx.trade.* topics.</summary>
 public sealed class OkxKafkaBatchPublisherWorker(
     OkxTradeChannel channel,
     KafkaProducerService producer,

@@ -7,13 +7,7 @@ using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.PolymarketService.Polymarket;
 
-/// <summary>
-/// The CLOB: order books (public) and order entry (signed). This bot reads books, posts
-/// resting buys, lists them and cancels them. It never sells: the strategy has no exit leg.
-///
-/// Orders are GTC and rest on the book, because the ask side usually gaps straight past the
-/// entry band — a taker would rarely fill at 1c.
-/// </summary>
+/// <summary>The CLOB: public order books, and signed GTC order entry, listing and cancels.</summary>
 public sealed class ClobClient(
     HttpClient http,
     ChainClient chain,
@@ -36,19 +30,13 @@ public sealed class ClobClient(
 
     public string? SignerAddress => _signer?.Address;
 
-    /// <summary>The address that holds the money: the Safe proxy for signature type 1 and 2, the wallet itself for 0.</summary>
+    /// <summary>The address holding the funds (the maker): FunderAddress for non-EOA types, else the wallet.</summary>
     public string HolderAddress =>
         _opt.SignatureType != 0 && !string.IsNullOrWhiteSpace(_opt.FunderAddress)
             ? _opt.FunderAddress
             : _signer?.Address ?? _opt.FunderAddress;
 
-    // -- Public data ----------------------------------------------------------
-
-    /// <summary>
-    /// Books for many tokens in one call. Batched on purpose: fetching the two sides of a
-    /// market in separate requests lets them drift apart in time, and a decision made
-    /// across that gap is a decision about a book that never existed.
-    /// </summary>
+    /// <summary>Books in one batched call, so both sides of a market are read at the same moment.</summary>
     public async Task<Dictionary<string, OrderBook>> GetBooksAsync(IReadOnlyList<string> tokenIds, CancellationToken ct)
     {
         var books = new Dictionary<string, OrderBook>();
@@ -74,7 +62,6 @@ public sealed class ClobClient(
             }
             catch (Exception ex)
             {
-                // One bad chunk must not cost the whole scan.
                 log.LogWarning(ex, "Book batch of {Count} failed; those tokens sit this cycle out", chunk.Length);
             }
         }
@@ -84,11 +71,9 @@ public sealed class ClobClient(
 
     private static OrderBook Normalise(string tokenId, JsonElement raw)
     {
-        // Never trust the order the API sends. Everything downstream - best ask, depth,
-        // the entry decision itself - assumes bids descend and asks ascend.
-        var bids = Levels(raw, "bids").OrderByDescending(l => l.Price).ToList();
+        // Sorted here: the API's level order is not to be trusted, and BestAsk reads the first.
         var asks = Levels(raw, "asks").OrderBy(l => l.Price).ToList();
-        return new OrderBook(tokenId, bids, asks);
+        return new OrderBook(tokenId, asks);
     }
 
     private static List<BookLevel> Levels(JsonElement raw, string name)
@@ -99,7 +84,7 @@ public sealed class ClobClient(
         foreach (var l in arr.EnumerateArray())
         {
             if (!TryDecimal(l, "price", out var price) || !TryDecimal(l, "size", out var size)) continue;
-            // Valid Polymarket prices live strictly inside (0, 1). Anything else is junk.
+            // Valid prices are strictly inside (0, 1).
             if (price <= 0 || price >= 1 || size <= 0) continue;
             result.Add(new BookLevel(price, size));
         }
@@ -118,10 +103,7 @@ public sealed class ClobClient(
         };
     }
 
-    /// <summary>
-    /// Tick size for a token, cached. Orders priced off-tick are rejected outright, and
-    /// the tick also decides how many decimals the signed amounts may carry.
-    /// </summary>
+    /// <summary>Cached tick size; off-tick orders are rejected and the tick sets the amount decimals.</summary>
     public async Task<decimal> GetTickSizeAsync(string tokenId, CancellationToken ct)
     {
         if (_tickSizes.TryGetValue(tokenId, out var cached)) return cached;
@@ -136,8 +118,7 @@ public sealed class ClobClient(
         }
         catch (Exception ex)
         {
-            // 0.01 is the common case and the conservative one: it rounds our buy price
-            // to a coarser grid than the market may allow, never a finer one.
+            // 0.01 is common and conservative: never a finer grid than the market allows.
             log.LogWarning(ex, "Tick size lookup failed for {Token}; assuming 0.01", Short(tokenId));
         }
 
@@ -145,18 +126,9 @@ public sealed class ClobClient(
         return tick;
     }
 
-    // -- Auth -----------------------------------------------------------------
-
-    /// <summary>
-    /// Brings up the signer and derives API credentials. Called once at startup; throws
-    /// if the wallet cannot authenticate, because a bot that cannot sign should not be
-    /// quietly scanning.
-    /// </summary>
+    /// <summary>Loads the signer, resolves exchange domains and derives API creds. Throws if the wallet cannot authenticate.</summary>
     public async Task ConnectAsync(CancellationToken ct)
     {
-        // Ask each exchange for its own EIP-712 domain before signing anything against
-        // it. The pre-2026 contracts do not implement ERC-5267, so a null falls back to
-        // the documented v1 domain and nothing changes for them.
         _regularDomain = await ResolveDomainAsync(_opt.ExchangeAddress, ct);
         _negRiskDomain = await ResolveDomainAsync(_opt.NegRiskExchangeAddress, ct);
         _v2Domain      = await ResolveDomainAsync(_opt.V2ExchangeAddress, ct);
@@ -180,9 +152,7 @@ public sealed class ClobClient(
 
     private async Task<ApiCreds> CreateOrDeriveApiKeyAsync(CancellationToken ct)
     {
-        // POST creates on first use and is idempotent-ish afterwards; GET derives the
-        // existing pair. Try both before giving up - which one works depends on whether
-        // this wallet has ever traded.
+        // POST creates, GET derives an existing pair; which works depends on the wallet's history.
         foreach (var (method, path) in new[] { (HttpMethod.Post, "/auth/api-key"), (HttpMethod.Get, "/auth/derive-api-key") })
         {
             try
@@ -222,13 +192,12 @@ public sealed class ClobClient(
             "USDC approvals this bot cannot set for you.");
     }
 
-    private async Task<HttpRequestMessage> SignL2Async(HttpMethod method, string path, string query, string? body)
+    private HttpRequestMessage SignL2(HttpMethod method, string path, string query, string? body)
     {
         var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var request = new HttpRequestMessage(method, _opt.ClobUrl + path + query);
 
-        // The HMAC covers the bare path only - no host, no query string. Including the
-        // query here is the classic way to get a 401 that looks like a key problem.
+        // HMAC over the bare path; including the query gives a 401 that looks like a key problem.
         request.Headers.TryAddWithoutValidation("POLY_ADDRESS", _signer!.Address);
         request.Headers.TryAddWithoutValidation("POLY_SIGNATURE", PolymarketSigner.BuildHmac(_creds!.Secret, timestamp, method.Method, path, body));
         request.Headers.TryAddWithoutValidation("POLY_TIMESTAMP", timestamp.ToString());
@@ -241,20 +210,18 @@ public sealed class ClobClient(
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         }
 
-        await Task.CompletedTask;
         return request;
     }
 
     /// <summary>
-    /// USDC balance and exchange allowance for the configured holder, in dollars.
-    /// Returns nulls when the call fails - which is itself the answer worth logging,
-    /// because it usually means FunderAddress or SignatureType is wrong.
+    /// Legacy USDC.e balance and allowance for the holder, in dollars. Nulls on failure, which
+    /// usually means FunderAddress or SignatureType is wrong.
     /// </summary>
     public async Task<(decimal? Balance, decimal? Allowance)> GetBalanceAllowanceAsync(CancellationToken ct)
     {
         try
         {
-            using var request = await SignL2Async(HttpMethod.Get, "/balance-allowance",
+            using var request = SignL2(HttpMethod.Get, "/balance-allowance",
                 $"?asset_type=COLLATERAL&signature_type={_opt.SignatureType}", null);
             using var response = await http.SendAsync(request, ct);
             var text = await response.Content.ReadAsStringAsync(ct);
@@ -269,10 +236,7 @@ public sealed class ClobClient(
             var balance = ToUsd(doc.RootElement, "balance");
             var allowance = ReadAllowance(doc.RootElement);
 
-            // A zero or unreadable answer is the one case worth seeing in full. It is
-            // what stands between the operator and going live, and the field names have
-            // changed across versions - so print the body rather than make them guess
-            // whether the account is empty or the response simply was not understood.
+            // Field names have changed across versions, so show the raw body when it reads empty.
             if (balance is null or 0 || allowance is null)
                 log.LogWarning("Balance/allowance came back empty or unparsed. Raw response: {Body}", Trim(text));
 
@@ -284,13 +248,11 @@ public sealed class ClobClient(
             return (null, null);
         }
 
-        // USDC has 6 decimals and the API answers in base units.
+        // Base units, 6 decimals.
         static decimal? ToUsd(JsonElement root, string name) =>
             TryDecimal(root, name, out var v) ? v / 1_000_000m : null;
 
-        // The field has been a scalar, an array and a spender-keyed object across
-        // versions. Take the largest value found: the question being asked is "is this
-        // wallet approved for anything", not "approved for exactly which spender".
+        // Has been a scalar, an array and a spender-keyed object; take the largest value.
         static decimal? ReadAllowance(JsonElement root)
         {
             var scalar = ToUsd(root, "allowance");
@@ -314,12 +276,10 @@ public sealed class ClobClient(
                     JsonValueKind.String => v.GetString(),
                     _ => null,
                 };
-                if (text is null || !System.Numerics.BigInteger.TryParse(text, out var raw)) continue;
+                if (text is null || !BigInteger.TryParse(text, out var raw)) continue;
 
-                // An unlimited approval is 2^256-1 and does not fit in a decimal; every
-                // caller only asks whether this is above zero, so saturate rather than
-                // report "unparsed" for a perfectly healthy account.
-                var scaled = raw >= new System.Numerics.BigInteger(decimal.MaxValue)
+                // An unlimited approval (2^256-1) overflows decimal; saturate.
+                var scaled = raw >= new BigInteger(decimal.MaxValue)
                     ? decimal.MaxValue
                     : (decimal)raw / 1_000_000m;
 
@@ -330,38 +290,20 @@ public sealed class ClobClient(
         }
     }
 
-    // -- Order entry ----------------------------------------------------------
-
-    /// <summary>
-    /// Rests a good-til-cancelled buy for <paramref name="shares"/> of
-    /// <paramref name="tokenId"/> at <paramref name="price"/>. The order sits on the book
-    /// and fills only if the market later collapses through that price - which is the
-    /// entire strategy. Returns as soon as the CLOB accepts it; filling may take minutes
-    /// or never happen.
-    /// </summary>
+    /// <summary>Rests a GTC buy; returns once the CLOB accepts it, not when it fills.</summary>
     public Task<OrderResult> PlaceRestingBuyAsync(string tokenId, decimal price, decimal shares, bool negRisk, CancellationToken ct) =>
         PlaceRestingAsync(tokenId, price, shares, negRisk, sell: false, ct);
 
     /// <summary>
-    /// Rests a good-til-cancelled SELL of <paramref name="shares"/> we already hold, at
-    /// <paramref name="price"/> or better. Same signing and posting path as a buy - only
-    /// the side and which leg is collateral change - so a sell inherits everything the
-    /// buy path has already been proven against on mainnet.
-    ///
-    /// A sell needs a permission a buy does not: the exchange must be approved to move
-    /// our OUTCOME tokens (ERC-1155 setApprovalForAll on Conditional Tokens), not just to
-    /// spend pUSD. Check <see cref="ExchangeAddressFor"/> against the chain first.
+    /// Rests a GTC sell of held shares. Needs the exchange approved to move our outcome tokens
+    /// (ERC-1155 setApprovalForAll), a permission a buy never needs.
     /// </summary>
     public Task<OrderResult> PlaceRestingSellAsync(string tokenId, decimal price, decimal shares, bool negRisk, CancellationToken ct) =>
         PlaceRestingAsync(tokenId, price, shares, negRisk, sell: true, ct);
 
-    /// <summary>The exchange an order on this token is signed against and settled by.</summary>
     public string ExchangeAddressFor(string tokenId, bool negRisk) => ExchangeFor(tokenId, negRisk).Address;
 
-    /// <summary>
-    /// The ERC-1155 contract that actually holds this outcome token. v2 markets moved their
-    /// tokens to a new contract along with the new exchange, so the version decides both.
-    /// </summary>
+    /// <summary>The ERC-1155 contract holding this token; v2 tokens live on their own contract.</summary>
     public string OutcomeTokenContractFor(string tokenId) =>
         IsV2Token(tokenId) ? _opt.V2ConditionalTokensAddress : _opt.ConditionalTokensAddress;
 
@@ -372,22 +314,17 @@ public sealed class ClobClient(
         var tick = await GetTickSizeAsync(tokenId, ct);
         var (priceDecimals, amountDecimals) = RoundingFor(tick);
 
-        // Round the limit AGAINST ourselves never: a bid rounds DOWN, so it never pays
-        // more than the level the strategy was measured on, and an ask rounds UP, so it
-        // never sells for less than the level the take-profit was measured on.
+        // Never round against ourselves: bids round down, asks round up.
         var limit = sell
             ? Math.Min(1m - tick, Math.Ceiling(price / tick) * tick)
             : Math.Max(tick, Math.Floor(price / tick) * tick);
         limit = Math.Round(limit, priceDecimals, MidpointRounding.AwayFromZero);
 
-        // Size is always 2dp on Polymarket, rounded down: never spend, or sell, more than
-        // we meant to.
+        // Size is 2dp, rounded down.
         var size = Math.Floor(shares * 100m) / 100m;
         if (size <= 0) return new OrderResult(false, 0, 0, null, "size rounded to zero");
 
-        // The collateral leg. For a sell it is rounded DOWN: it is the least we accept,
-        // and asking for a fraction of a cent more than size*limit would make the amounts
-        // imply a price above our own limit.
+        // Collateral leg; on a sell rounded down so the amounts never imply a price above the limit.
         var usd = sell
             ? Math.Floor(size * limit * Pow10(amountDecimals)) / Pow10(amountDecimals)
             : Math.Round(size * limit, amountDecimals, MidpointRounding.AwayFromZero);
@@ -396,19 +333,16 @@ public sealed class ClobClient(
 
         var order = new OrderStruct
         {
-            // Salt must stay inside JavaScript's safe integer range: the REST body carries
-            // it as a JSON number and the exchange parses it back as one.
+            // Within JavaScript's safe integer range: sent and parsed as a JSON number.
             Salt = Random.Shared.NextInt64(1, 1L << 52),
             Maker = HolderAddress,
-            // A Deposit Wallet signs as itself: the account is a contract and the order
-            // carries its address in both slots, with the EOA proving control through
-            // ERC-1271. Putting the EOA in `signer` there gets the order refused with
+            // A Deposit Wallet is both maker and signer; the EOA as signer gets
             // "maker address not allowed, please use the deposit wallet flow".
             Signer = _opt.SignatureType == PolymarketSigner.SignatureTypePoly1271
                 ? HolderAddress
                 : _signer.Address,
             TokenId = tokenId,
-            // The maker leg is what we hand over: collateral on a buy, shares on a sell.
+            // Maker leg is what we hand over: collateral on a buy, shares on a sell.
             MakerAmount = ToBaseUnits(sell ? size : usd),
             TakerAmount = ToBaseUnits(sell ? usd : size),
             SideCode = sell ? 1 : 0,
@@ -431,8 +365,7 @@ public sealed class ClobClient(
             SignatureType = order.SignatureType,
             Signature = signature,
 
-            // Only the fields the target exchange's own client sends. The serializer drops
-            // the nulls, so neither side receives the other's vocabulary.
+            // Only the fields the target exchange's own client fills in.
             Timestamp = exchange.Modern ? order.Timestamp : null,
             Metadata = exchange.Modern ? order.Metadata : null,
             Builder = exchange.Modern ? order.Builder : null,
@@ -445,16 +378,14 @@ public sealed class ClobClient(
         {
             DeferExec = false,
             Owner = _creds.Key,
-            // GTC: rest on the book until filled or cancelled.
             OrderType = "GTC",
             Order = payload,
         }, Json);
 
         try
         {
-            // The HMAC must cover exactly the bytes that go on the wire, so the serialized
-            // string is signed and sent - never re-serialized in between.
-            using var request = await SignL2Async(HttpMethod.Post, "/order", string.Empty, body);
+            // Sign and send the same string: the HMAC must cover the exact bytes on the wire.
+            using var request = SignL2(HttpMethod.Post, "/order", string.Empty, body);
             using var response = await http.SendAsync(request, ct);
             var text = await response.Content.ReadAsStringAsync(ct);
 
@@ -471,9 +402,7 @@ public sealed class ClobClient(
 
             var orderId = root.TryGetProperty("orderID", out var o) ? o.GetString() : null;
 
-            // A GTC order that matches nothing is the NORMAL case, not a failure: it is now
-            // resting at 1c waiting for the market to come to it. Only a rejection is a
-            // failure. Any immediate match is reported so the caller can count what it spent.
+            // Matching nothing is normal for GTC; any immediate fill is reported.
             var filled = FirstDecimal(root, "takingAmount", "sizeMatched", "matchedSize");
             var notional = FirstDecimal(root, "makingAmount");
             if (notional <= 0) notional = filled * limit;
@@ -486,11 +415,7 @@ public sealed class ClobClient(
         }
     }
 
-    /// <summary>
-    /// Every order this wallet currently has resting. Read from the exchange on every
-    /// sync, never cached to disk: it is what makes a restart safe without a database,
-    /// because the exchange already knows what we placed yesterday.
-    /// </summary>
+    /// <summary>All resting orders for this wallet, read fresh: the exchange is the restart-safe record.</summary>
     public async Task<IReadOnlyList<OpenOrder>> GetOpenOrdersAsync(CancellationToken ct)
     {
         if (_signer is null || _creds is null) return [];
@@ -500,7 +425,7 @@ public sealed class ClobClient(
 
         for (var page = 0; page < 50 && cursor != "LTE="; page++)
         {
-            using var request = await SignL2Async(HttpMethod.Get, "/data/orders", $"?next_cursor={Uri.EscapeDataString(cursor)}", null);
+            using var request = SignL2(HttpMethod.Get, "/data/orders", $"?next_cursor={Uri.EscapeDataString(cursor)}", null);
             using var response = await http.SendAsync(request, ct);
             var text = await response.Content.ReadAsStringAsync(ct);
 
@@ -513,7 +438,7 @@ public sealed class ClobClient(
             using var doc = JsonDocument.Parse(text);
             var root = doc.RootElement;
 
-            // The endpoint answers either a bare array or a {data, next_cursor} envelope.
+            // Either a bare array or a {data, next_cursor} envelope.
             var items = root.ValueKind == JsonValueKind.Array ? root
                       : root.TryGetProperty("data", out var d) ? d
                       : default;
@@ -541,7 +466,7 @@ public sealed class ClobClient(
         return orders;
     }
 
-    /// <summary>Cancels orders by id. Returns how many the exchange confirmed.</summary>
+    /// <summary>Cancels orders by id; returns the count on success, 0 on failure.</summary>
     public async Task<int> CancelOrdersAsync(IReadOnlyList<string> orderIds, CancellationToken ct)
     {
         if (_signer is null || _creds is null || orderIds.Count == 0) return 0;
@@ -549,7 +474,7 @@ public sealed class ClobClient(
         var body = JsonSerializer.Serialize(orderIds, Json);
         try
         {
-            using var request = await SignL2Async(HttpMethod.Delete, "/orders", string.Empty, body);
+            using var request = SignL2(HttpMethod.Delete, "/orders", string.Empty, body);
             using var response = await http.SendAsync(request, ct);
             var text = await response.Content.ReadAsStringAsync(ct);
 
@@ -563,8 +488,7 @@ public sealed class ClobClient(
         }
         catch (Exception ex)
         {
-            // A stale resting bid is real exposure: it can still be filled on a match
-            // nobody is watching any more. Loud, not swallowed.
+            // A stale resting bid is real exposure, so this is an error, not a warning.
             log.LogError(ex, "Could not cancel {Count} resting orders - check them by hand on polymarket.com", orderIds.Count);
             return 0;
         }
@@ -574,11 +498,8 @@ public sealed class ClobClient(
         p.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     /// <summary>
-    /// The exchange an order for <paramref name="tokenId"/> must be signed against. Markets
-    /// the CLOB lists as version "v2" carry tokens with bits 40-103 zero, and they trade on
-    /// the v2 exchange (domain version "3") whatever their neg-risk flag, as in the official
-    /// client (@polymarket/client 0.21). Signing a v2 token against a v1 exchange is
-    /// rejected with "signature does not match order hash".
+    /// v2 tokens (bits 40-103 zero) trade on the v2 exchange (domain version "3") regardless of
+    /// neg-risk, as in @polymarket/client 0.21; the wrong exchange gets "signature does not match order hash".
     /// </summary>
     private ExchangeDomain ExchangeFor(string tokenId, bool negRisk)
     {
@@ -590,11 +511,6 @@ public sealed class ClobClient(
         BigInteger.TryParse(tokenId, NumberStyles.None, CultureInfo.InvariantCulture, out var id)
         && (id & V2TokenMask).IsZero;
 
-    /// <summary>
-    /// Price and amount decimals per tick size, straight out of the official client's
-    /// ROUNDING_CONFIG. Exceeding them makes the signed amounts disagree with what the
-    /// exchange recomputes, and the order is rejected.
-    /// </summary>
     private static decimal Pow10(int n)
     {
         var v = 1m;
@@ -602,6 +518,10 @@ public sealed class ClobClient(
         return v;
     }
 
+    /// <summary>
+    /// Price and amount decimals per tick, from the official client's ROUNDING_CONFIG; more
+    /// decimals than this and the exchange rejects the order.
+    /// </summary>
     private static (int Price, int Amount) RoundingFor(decimal tick) => tick switch
     {
         >= 0.1m    => (1, 3),

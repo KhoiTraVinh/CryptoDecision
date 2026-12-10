@@ -7,13 +7,8 @@ using Microsoft.Extensions.Options;
 namespace CryptoDecision.PolymarketService.Polymarket;
 
 /// <summary>
-/// A three-call Polygon JSON-RPC client, used only to answer one question before the
-/// first order: can this account actually trade through the configured exchange?
-///
-/// Not the CLOB's /balance-allowance: it reports the legacy USDC.e collateral, so a funded,
-/// fully approved pUSD account reads as empty. The collateral token is read from the
-/// exchange contract with getCollateral(), so the check follows whichever rails the
-/// configured exchange is on.
+/// Minimal Polygon JSON-RPC reads: collateral balance/allowance, EIP-712 domain, ERC-1155 approval.
+/// Used instead of the CLOB's /balance-allowance, which reports legacy USDC.e and reads zero for pUSD accounts.
 /// </summary>
 public sealed class ChainClient(
     HttpClient http,
@@ -22,16 +17,15 @@ public sealed class ChainClient(
 {
     private readonly PolymarketOptions _opt = options.Value;
 
-    // getCollateral() / balanceOf(address) / allowance(address,address), ERC-20 + exchange.
+    // getCollateral() / balanceOf(address) / allowance(address,address) / decimals()
     private const string SelectorGetCollateral = "0x5c1548fb";
     private const string SelectorBalanceOf     = "0x70a08231";
     private const string SelectorAllowance     = "0xdd62ed3e";
     private const string SelectorDecimals      = "0x313ce567";
 
     /// <summary>
-    /// Collateral token of <paramref name="exchange"/>, its decimals, and the holder's
-    /// balance and approval for that exchange. Any field may be null when the RPC is
-    /// unreachable - an unknown answer must stay distinguishable from a zero one.
+    /// The exchange's collateral token and the holder's balance and allowance for it. Fields are
+    /// null when the RPC is unreachable, so unknown stays distinct from zero.
     /// </summary>
     public async Task<ChainAccountState> ReadAccountStateAsync(string exchange, string holder, CancellationToken ct)
     {
@@ -54,16 +48,12 @@ public sealed class ChainClient(
             ToDecimal(balance, scale),
             ToDecimal(allowance, scale));
 
-        // An unlimited ERC-20 approval is 2^256-1, which is ~10^59 times larger than
-        // decimal can hold - converting it directly throws OverflowException and takes
-        // the whole service down at startup. Saturate instead; every caller only ever
-        // asks whether this is above zero.
+        // An unlimited approval (2^256-1) overflows decimal, so saturate; callers only test > 0.
+        // Divide as decimal, not BigInteger, which would drop the cents.
         static decimal? ToDecimal(BigInteger? raw, decimal scale)
         {
             if (raw is null) return null;
 
-            // Saturate first, then divide — dividing in BigInteger would silently drop
-            // the cents off an ordinary balance.
             return raw.Value >= new BigInteger(decimal.MaxValue)
                 ? decimal.MaxValue
                 : (decimal)raw.Value / scale;
@@ -71,10 +61,8 @@ public sealed class ChainClient(
     }
 
     /// <summary>
-    /// The exchange's own EIP-712 domain, read with ERC-5267 eip712Domain() rather than
-    /// hardcoded: the current exchanges report version "2" where published clients sign
-    /// "1", and the CLOB rejects the mismatch. Legacy contracts do not implement ERC-5267,
-    /// so null means "assume the documented v1 domain".
+    /// The exchange's EIP-712 domain via ERC-5267 eip712Domain(): current exchanges report version
+    /// "2" (published clients sign "1"). Null for legacy contracts, which mean the v1 domain.
     /// </summary>
     public async Task<(string Name, string Version)?> ReadEip712DomainAsync(string exchange, CancellationToken ct)
     {
@@ -134,9 +122,7 @@ public sealed class ChainClient(
                 var result = doc.RootElement.TryGetProperty("result", out var r) ? r.GetString() : null;
                 if (!string.IsNullOrEmpty(result) && result != "0x") return result;
 
-                // A refusal here is silent otherwise: the endpoint answers 200 with an
-                // error body, the call returns null, and the whole check degrades to
-                // "unknown" with nothing saying why.
+                // Refusals come back as 200 with an error body; log it or "unknown" has no cause.
                 log.LogDebug("RPC {Endpoint} gave no result for {To}: {Body}", endpoint, to, text.Length > 200 ? text[..200] : text);
             }
             catch (Exception ex)
@@ -165,7 +151,7 @@ public sealed class ChainClient(
     private async Task<uint?> CallIntAsync(string to, string data, CancellationToken ct) =>
         (uint?)await CallBigAsync(to, data, ct);
 
-    /// <summary>Decodes an ABI-encoded string return value, best effort - it is only ever a log label.</summary>
+    /// <summary>Best-effort ABI string decode; only used as a log label.</summary>
     private async Task<string?> CallStringAsync(string to, string data, CancellationToken ct)
     {
         var hex = await CallAsync(to, data, ct);
@@ -185,10 +171,7 @@ public sealed class ChainClient(
         }
     }
 
-    /// <summary>
-    /// ERC-1155 <c>isApprovedForAll(owner, operator)</c>. Null when no RPC answered, which a
-    /// caller must treat as "unknown", never as "no".
-    /// </summary>
+    /// <summary>ERC-1155 <c>isApprovedForAll(owner, operator)</c>; null means unknown, not "no".</summary>
     public async Task<bool?> IsApprovedForAllAsync(string token, string owner, string operatorAddress, CancellationToken ct)
     {
         var value = await CallBigAsync(token, "0xe985e9c5" + Pad(owner) + Pad(operatorAddress), ct);
@@ -199,5 +182,4 @@ public sealed class ChainClient(
         address.Replace("0x", string.Empty, StringComparison.OrdinalIgnoreCase).ToLowerInvariant().PadLeft(64, '0');
 }
 
-/// <summary>What the chain says about an account's ability to trade on one exchange.</summary>
 public sealed record ChainAccountState(string? CollateralToken, string? Symbol, decimal? Balance, decimal? Allowance);

@@ -6,11 +6,8 @@ using CryptoDecision.IngestionService.OKX.Models;
 namespace CryptoDecision.IngestionService.OKX;
 
 /// <summary>
-/// Adapter: converts OKX v5 wire-format trade records into the internal Trade model.
-///
-/// Symbol mapping: OKX uses "BTC-USDT" → normalize to "BTCUSDT" (remove dash).
-/// Side mapping:   "buy"  = taker is buying  → IsBuyerMaker = false
-///                 "sell" = taker is selling  → IsBuyerMaker = true
+/// OKX v5 trade to <see cref="Trade"/>. "BTC-USDT" becomes "BTCUSDT"; taker "sell" means
+/// the buyer was the maker.
 /// </summary>
 public sealed class OkxNormalizer : ITradeNormalizer<OkxTrade>
 {

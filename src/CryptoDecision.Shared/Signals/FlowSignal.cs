@@ -1,0 +1,84 @@
+namespace CryptoDecision.Shared.Signals;
+
+/// <summary>
+/// HV trigger: trades in the last <see cref="CountWindowMinutes"/> reach
+/// <see cref="TradeCountSurgeMultiple"/> x normal while 15-minute volume is at least
+/// <see cref="MinVolumeUsd"/>. On our data it fires at the start of a dump or push.
+/// </summary>
+/// <param name="TradeCountSurgeMultiple">Multiple of the 7-day median trade rate. 0 = off.</param>
+/// <param name="CountWindowMinutes">Window the trade count is taken over.</param>
+/// <param name="MinVolumeUsd">15-minute volume, all venues, the surge must come with.</param>
+public sealed record FlowSignalOptions(
+    double  TradeCountSurgeMultiple = 4.0,
+    int     CountWindowMinutes      = 5,
+    decimal MinVolumeUsd            = 3_300_000m)
+{
+    /// <summary>Closed buckets loaded per decision, for the freshness check.</summary>
+    public int MinimumBars => 48;
+}
+
+/// <summary>Values of bot_trades.entry_path. The position limits read them back.</summary>
+public static class EntryPaths
+{
+    public const string TradeCount         = "TRADE_COUNT";
+
+    /// <summary>The former volume-only trigger; open and recent rows still carry it.</summary>
+    public const string HighVolume         = "HIGH_VOLUME";
+
+    /// <summary>An HV entry opposite to the previous one: the flow turned. Has its own hold limit.</summary>
+    public const string HighVolumeReversal = "HIGH_VOLUME_REVERSAL";
+
+    /// <summary>Whether a path is HV. Limits, target lock and hold use this, never a direct compare.</summary>
+    public static bool IsHighVolume(string? entryPath) =>
+        entryPath is HighVolume or HighVolumeReversal or TradeCount;
+}
+
+/// <summary>
+/// One decision. <see cref="AbstainCode"/> is set whenever it is not actionable.
+/// </summary>
+/// <param name="Ofi">Buy/sell imbalance behind the decision, in [-1, 1].</param>
+/// <param name="Venues">Venues with data, persisted with the verdict.</param>
+/// <param name="EntryPath">Which trigger fired (<see cref="EntryPaths"/>); written to bot_trades.</param>
+/// <param name="TriggerValue">How strongly it fired, in the trigger's own units.</param>
+public sealed record FlowVerdict(
+    bool    Actionable,
+    string? Side,
+    double  Ofi,
+    int     Venues,
+    string  AbstainCode,
+    string  Reason,
+    string  EntryPath    = "",
+    double  TriggerValue = 0.0)
+{
+    public static FlowVerdict Abstain(string code, string reason, double ofi = 0.0, int venues = 0) =>
+        new(false, null, ofi, venues, code, reason);
+
+    public static FlowVerdict Enter(
+        string side, double ofi, int venues, string entryPath, double trigger, string reason) =>
+        new(true, side, ofi, venues, "", reason, entryPath, trigger);
+}
+
+/// <summary>Exit-geometry defaults; appsettings and env vars may override them.</summary>
+public static class FlowGeometryDefaults
+{
+    /// <summary>Minutes of 1-minute candles the ATR is measured over.</summary>
+    public const int AtrLookbackMinutes = 240;
+
+    /// <summary>Bar size the true range is resampled to.</summary>
+    public const int AtrBarMinutes = 15;
+
+    /// <summary>Stop as a multiple of ATR. <see cref="MinStopPct"/> is wider in practice, so it decides.</summary>
+    public const double StopAtrMultiple = 1.5;
+
+    /// <summary>Target as a multiple of the stop (TARGET_RISK_MULTIPLE).</summary>
+    public const double TargetRiskMultiple = 2.0;
+
+    /// <summary>Default for bot_config.max_hold_minutes.</summary>
+    public const double MaxHoldHours = 12.0;
+
+    /// <summary>Floor under the stop distance, as a fraction of entry.</summary>
+    public const decimal MinStopPct = 0.020m;
+
+    /// <summary>Minimum post-fee reward:risk for a signal to become a trade.</summary>
+    public const decimal MinRewardRisk = 0.5m;
+}

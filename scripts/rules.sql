@@ -3,8 +3,8 @@
 --     ssh user@192.168.1.254 "cd ~/cryptodecision && docker exec -i postgres \
 --         psql -U crypto -d crypto" < scripts/rules.sql
 --
--- HV trades split by `entry_path`: HIGH_VOLUME (first entry of a news print) and
--- HIGH_VOLUME_REVERSAL (the flow turning over). Retired strategies still show under
+-- HV trades split by `entry_path`: HIGH_VOLUME (volume trigger), TRADE_COUNT (trade-count
+-- trigger) and HIGH_VOLUME_REVERSAL (the flow turning over). Retired strategies still show under
 -- their own `strategy` names.
 --
 -- R is recovered as pnl_pct / stop_pct, since the stop distance is what one R is. Rows
@@ -157,7 +157,7 @@ rows AS (
            per_side FROM lim
     UNION ALL
     SELECT 3, 'open news-print (HV) positions',
-           (SELECT COUNT(*) FROM o WHERE entry_path IN ('HIGH_VOLUME', 'HIGH_VOLUME_REVERSAL'))::INT,
+           (SELECT COUNT(*) FROM o WHERE entry_path IN ('HIGH_VOLUME', 'HIGH_VOLUME_REVERSAL', 'TRADE_COUNT'))::INT,
            high_volume FROM lim
 )
 SELECT limit_name,

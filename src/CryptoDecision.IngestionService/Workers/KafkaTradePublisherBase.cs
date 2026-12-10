@@ -7,13 +7,8 @@ using Microsoft.Extensions.Options;
 namespace CryptoDecision.IngestionService.Workers;
 
 /// <summary>
-/// Abstract base for exchange-specific Kafka trade batch publishers.
-///
-/// Reads trades from a ChannelReader, micro-batches by symbol, and flushes to Kafka.
-/// Flush triggers: BatchSize accumulation OR FlushInterval elapsed (whichever first).
-///
-/// Thread safety: _buffers and _flushDue are guarded by _lock because
-/// RunTimerFlushAsync and the ReadAllAsync loop run as concurrent Tasks.
+/// Micro-batches trades per symbol and flushes at BatchSize or FlushInterval, whichever first.
+/// _lock guards the buffers because the timer flush and the read loop run concurrently.
 /// </summary>
 public abstract class KafkaTradePublisherBase(
     ChannelReader<Trade> reader,
@@ -59,7 +54,7 @@ public abstract class KafkaTradePublisherBase(
                 await FlushSymbolAsync(trade.Symbol, stoppingToken);
         }
 
-        // Drain remaining buffered trades on shutdown
+        // Drain on shutdown.
         string[] remaining;
         lock (_lock) { remaining = _buffers.Keys.ToArray(); }
         foreach (var symbol in remaining)
@@ -102,7 +97,6 @@ public abstract class KafkaTradePublisherBase(
         var topic = GetTopic(symbol);
         await producer.PublishAsync(topic, key: symbol, batch, ct);
 
-        // Record metrics — atomic increment, zero lock contention
         metrics.TradesIngested.Add(snapshot.Count,
             new("exchange", ExchangeName),
             new("symbol",   symbol));

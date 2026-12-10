@@ -9,15 +9,8 @@ using Nethereum.Util;
 namespace CryptoDecision.PolymarketService.Polymarket;
 
 /// <summary>
-/// The three cryptographic things Polymarket asks for, and nothing else.
-///
-///   L1    - an EIP-712 "ClobAuth" signature, used once to fetch the API credentials.
-///   L2    - an HMAC-SHA256 over (timestamp + method + path + body), on every private call.
-///   Order - an EIP-712 "Order" signature over the exchange contract's struct.
-///
-/// Every constant matches @polymarket/order-utils and @polymarket/clob-client byte for
-/// byte. Change a type name, a field order or a domain string and the CLOB recovers a
-/// different address and rejects the request with no useful error.
+/// Polymarket signatures: L1 EIP-712 ClobAuth (fetch API creds), L2 HMAC (private calls), and
+/// EIP-712 Order. Constants match the official clients byte for byte; any change is rejected silently.
 /// </summary>
 public sealed class PolymarketSigner
 {
@@ -42,12 +35,7 @@ public sealed class PolymarketSigner
         Address = _key.GetPublicAddress();
     }
 
-    /// <summary>
-    /// Signs the ClobAuth struct that /auth/api-key and /auth/derive-api-key authenticate
-    /// with. Note the domain carries NO verifyingContract - three fields only. Adding a
-    /// fourth changes the domain separator and the signature stops recovering to this
-    /// address.
-    /// </summary>
+    /// <summary>ClobAuth signature for /auth/*. The domain has NO verifyingContract; adding one breaks recovery.</summary>
     public string SignClobAuth(long timestamp, int nonce)
     {
         var raw = new TypedDataRaw
@@ -78,8 +66,7 @@ public sealed class PolymarketSigner
             Message =
             [
                 new MemberValue { TypeName = "address", Value = Address },
-                // timestamp is a *string* in this struct, not a number. It is signed as
-                // text and must be sent as the identical text in the POLY_TIMESTAMP header.
+                // A string, not a number: must match the POLY_TIMESTAMP header text exactly.
                 new MemberValue { TypeName = "string",  Value = timestamp.ToString() },
                 new MemberValue { TypeName = "uint256", Value = new BigInteger(nonce) },
                 new MemberValue { TypeName = "string",  Value = AuthMessage },
@@ -90,18 +77,14 @@ public sealed class PolymarketSigner
     }
 
     /// <summary>
-    /// The CLOB's HMAC signature. Two details that silently break it:
-    ///  * the secret arrives base64-URL encoded, so '-' and '_' must be mapped back to
-    ///    '+' and '/' before decoding - .NET's Convert.FromBase64String rejects them,
-    ///    where Node's Buffer.from(s, "base64") quietly accepts both alphabets;
-    ///  * the output is base64-URL too, but keeps its '=' padding.
-    /// The signed path is the bare path: no host, no query string.
+    /// L2 HMAC over the bare path (no host, no query). The secret is base64-URL, which .NET
+    /// will not decode as-is; the output is base64-URL but keeps its '=' padding.
     /// </summary>
     public static string BuildHmac(string secret, long timestamp, string method, string requestPath, string? body)
     {
         var normalised = secret.Replace('-', '+').Replace('_', '/');
 
-        // Restore padding if the issuer stripped it, otherwise FromBase64String throws.
+        // Restore stripped padding, or FromBase64String throws.
         switch (normalised.Length % 4)
         {
             case 2: normalised += "=="; break;
@@ -116,41 +99,28 @@ public sealed class PolymarketSigner
         return Convert.ToBase64String(digest).Replace('+', '-').Replace('/', '_');
     }
 
-    /// <summary>The Order type string. Hashed for the typehash, and sent verbatim inside an ERC-7739 signature.</summary>
+    /// <summary>Hashed for the typehash and sent verbatim inside an ERC-7739 signature.</summary>
     private const string ModernOrderType =
         "Order(uint256 salt,address maker,address signer,uint256 tokenId,uint256 makerAmount," +
         "uint256 takerAmount,uint8 side,uint8 signatureType,uint256 timestamp,bytes32 metadata,bytes32 builder)";
 
     private const string DomainType = "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
 
-    /// <summary>
-    /// ERC-7739 wrapper. Referenced struct types follow the primary type, so "Order"
-    /// is appended whole — change either string and the typehash stops matching.
-    /// </summary>
+    /// <summary>ERC-7739 wrapper; the referenced Order type is appended after the primary type.</summary>
     private const string TypedDataSignType =
         "TypedDataSign(Order contents,string name,string version,uint256 chainId,address verifyingContract,bytes32 salt)"
         + ModernOrderType;
 
-    /// <summary>Polymarket's smart-account domain, as the official client declares it.</summary>
+    /// <summary>Deposit Wallet (smart account) domain, as the official client declares it.</summary>
     private const string DepositWalletName = "DepositWallet";
     private const string DepositWalletVersion = "1";
 
-    /// <summary>signatureType for a Deposit Wallet: the account is a contract and verifies via ERC-1271.</summary>
+    /// <summary>Deposit Wallet signature type: a contract account verified via ERC-1271.</summary>
     public const int SignatureTypePoly1271 = 3;
 
     /// <summary>
-    /// Signs an order for a Deposit Wallet account.
-    ///
-    /// These accounts are contracts, so the exchange verifies through ERC-1271 rather
-    /// than recovering an address. The payload is ERC-7739 nested typed data: the outer
-    /// domain is the exchange's, and the message restates the wallet's own domain so the
-    /// wallet can confirm the signature was meant for it. The CLOB rejects anything else
-    /// from such an account with "maker address not allowed, please use the deposit
-    /// wallet flow".
-    ///
-    /// The signature is then suffixed with the material a verifier needs to re-derive
-    /// what was signed: domain separator, contents hash, the contents type string, and
-    /// its length as a big-endian uint16.
+    /// Deposit Wallet order: ERC-7739 nested typed data (exchange domain outside, wallet domain in
+    /// the message), suffixed with domain separator, contents hash, type string and its uint16 length.
     /// </summary>
     public string SignOrderAsDepositWallet(OrderStruct order, ExchangeDomain exchange)
     {
@@ -198,11 +168,11 @@ public sealed class PolymarketSigner
              + length;
     }
 
-    private static byte[] Utf8(string s) => System.Text.Encoding.UTF8.GetBytes(s);
+    private static byte[] Utf8(string s) => Encoding.UTF8.GetBytes(s);
     private static byte[] Keccak(byte[] data) => Sha3Keccack.Current.CalculateHash(data);
     private static byte[] Bytes32(string hex) => Convert.FromHexString(hex[2..]);
 
-    /// <summary>Left-pads a uint to the 32-byte word abi.encode uses for static types.</summary>
+    /// <summary>Left-pads to a 32-byte abi.encode word.</summary>
     private static byte[] Word(BigInteger value)
     {
         var bytes = value.ToByteArray(isUnsigned: true, isBigEndian: true);
@@ -227,19 +197,15 @@ public sealed class PolymarketSigner
     }
 
     /// <summary>
-    /// Signs the exchange Order struct against <paramref name="exchange"/>, the verifying
-    /// contract the market trades on. Signing against the wrong exchange produces a valid
-    /// signature for the wrong contract, and the CLOB rejects it with "signature does not
-    /// match order hash".
+    /// Signs the Order against <paramref name="exchange"/>. The wrong exchange yields
+    /// "signature does not match order hash".
     /// </summary>
     public string SignOrder(OrderStruct order, ExchangeDomain exchange)
     {
         if (order.SignatureType == SignatureTypePoly1271)
             return SignOrderAsDepositWallet(order, exchange);
 
-        // Two different structs, not two versions of one: the modern contracts dropped
-        // taker/expiration/nonce/feeRateBps and added timestamp/metadata/builder. Signing
-        // the legacy shape at a modern exchange gets "invalid order version".
+        // The legacy struct at a modern exchange gets "invalid order version".
         var (fields, values) = exchange.Modern ? ModernOrder(order) : LegacyOrder(order);
 
         var raw = new TypedDataRaw
@@ -256,9 +222,6 @@ public sealed class PolymarketSigner
                 ["Order"] = fields,
             },
             PrimaryType = "Order",
-            // The domain is whatever the exchange itself declares via ERC-5267, not a
-            // constant. The current contracts report version "2"; every published client
-            // still signs "1".
             DomainRawValues = Domain(exchange),
             Message = values,
         };
@@ -266,11 +229,7 @@ public sealed class PolymarketSigner
         return SignRaw(raw);
     }
 
-    /// <summary>
-    /// Order(uint256 salt,address maker,address signer,uint256 tokenId,uint256 makerAmount,
-    /// uint256 takerAmount,uint8 side,uint8 signatureType,uint256 timestamp,bytes32 metadata,
-    /// bytes32 builder) — typehash 0xbb86318a…18589, present in both current exchanges.
-    /// </summary>
+    /// <summary>The modern struct (<see cref="ModernOrderType"/>), typehash 0xbb86318a…18589.</summary>
     private static (MemberDescription[], MemberValue[]) ModernOrder(OrderStruct o) =>
     ([
         new MemberDescription { Name = "salt",          Type = "uint256" },
@@ -299,7 +258,7 @@ public sealed class PolymarketSigner
         new MemberValue { TypeName = "bytes32", Value = Convert.FromHexString(o.Builder[2..]) },
     ]);
 
-    /// <summary>The legacy struct — typehash 0xa852566c…9767c, used by the legacy exchanges.</summary>
+    /// <summary>The legacy struct, typehash 0xa852566c…9767c.</summary>
     private static (MemberDescription[], MemberValue[]) LegacyOrder(OrderStruct o) =>
     ([
         new MemberDescription { Name = "salt",          Type = "uint256" },
@@ -340,8 +299,7 @@ public sealed class PolymarketSigner
 
     private string SignRaw(TypedDataRaw raw)
     {
-        // EncodeTypedDataRaw returns 0x1901 || domainSeparator || hashStruct; the signer's
-        // own SignTypedDataV4 does exactly this keccak-then-sign on the typed overload.
+        // EncodeTypedDataRaw returns 0x1901 || domainSeparator || hashStruct.
         var encoded = Eip712TypedDataSigner.Current.EncodeTypedDataRaw(raw);
         var hash = Sha3Keccack.Current.CalculateHash(encoded);
         return EthECDSASignature.CreateStringSignature(_key.SignAndCalculateV(hash));

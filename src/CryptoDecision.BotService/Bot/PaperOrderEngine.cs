@@ -1,69 +1,45 @@
+using CryptoDecision.BotService.Exchanges;
 using CryptoDecision.Shared.Bot;
 using CryptoDecision.Shared.Signals;
 
 namespace CryptoDecision.BotService.Bot;
 
-/// <summary>
-/// How the bot places and closes orders. Implemented by <see cref="PaperOrderEngine"/> for
-/// simulation and OkxOrderEngine for live trading; RoutingOrderEngine picks per trade.
-/// </summary>
+/// <summary>How the bot places and closes orders; RoutingOrderEngine picks the engine per trade.</summary>
 public interface IOrderEngine
 {
-    /// <param name="geometry">
-    /// Stop and target for this entry. Required: an entry without one is refused. Passed into
-    /// the engine because the exchange-side OCO is armed inside OpenPositionAsync and must
-    /// guard the same levels the bot watches.
-    /// </param>
+    /// <param name="geometry">Required stop and target; the engine arms the exchange-side OCO from it.</param>
     Task<BotTrade> OpenPositionAsync(string symbol, string strategy, string side, decimal price, decimal capitalUsd, CancellationToken ct, StopGeometry? geometry = null, string? entryPath = null);
     Task<BotTrade> CloseTradeAsync(BotTrade trade, decimal exitPrice, string reason, CancellationToken ct);
 
-    /// <summary>
-    /// Null when this engine can trade the configuration; otherwise why not, phrased for an
-    /// operator. Lets the bot refuse to start rather than, say, paper-trade while bot_config
-    /// says live.
-    /// </summary>
+    /// <summary>Null when this engine can trade the configuration; otherwise why not.</summary>
     string? DescribeRefusal(BotOptions opts);
 
     /// <summary>Whether a SHORT entry can actually be executed under this configuration.</summary>
     bool SupportsShort(BotOptions opts);
 
-    /// <summary>
-    /// Checks whether the venue already closed this position on its own and, if so, records
-    /// the close from the exchange's fill. Returns the closed trade, or null if still open.
-    /// </summary>
+    /// <summary>Records a close the venue made on its own; returns the closed trade, or null if still open.</summary>
     Task<BotTrade?> ReconcileAsync(BotTrade trade, CancellationToken ct);
 }
 
 /// <summary>
-/// Paper trading engine: simulates fills without placing any order.
-///
-/// Fills use the real top of book and the real per-leg fees (entry rests like the live
-/// post-only order, exit crosses like the live OCO). Sizing, the ceiling, the geometry,
-/// leverage and margin mode come from the same places the live engine reads.
-///
-/// Still an upper bound: every resting entry is assumed to fill, and slippage past the
-/// stop is not modelled.
+/// Simulates fills at the real top of book with real per-leg fees and the live sizing.
+/// An upper bound: every resting entry fills and stop slippage is not modelled.
 /// </summary>
 public sealed class PaperOrderEngine(
     BotRepository      repo,
     BotStateService    state,
-    CryptoDecision.BotService.Exchanges.OkxOptions okxOptions,
-    // Read-only, for the real top of book. See FillPriceAsync.
-    CryptoDecision.BotService.Exchanges.OkxTradingClient trading,
-    CryptoDecision.BotService.Exchanges.OkxInstrumentCache instruments,
+    OkxOptions         okxOptions,
+    OkxTradingClient   trading,
+    OkxInstrumentCache instruments,
     ILogger<PaperOrderEngine> log) : IOrderEngine
 {
-    // Per leg, as live: maker on the post-only entry, taker on the OCO exit.
+    // Maker on the post-only entry, taker on the OCO exit, as live.
     private const decimal EntryFeeRate = TradingCosts.OkxMakerFeeRate;
     private const decimal ExitFeeRate  = TradingCosts.OkxTakerFeeRate;
 
     /// <summary>
-    /// Where a simulated order fills, from the real top of book. <paramref name="maker"/>
-    /// true models the resting entry (a buy on the bid, a sell on the ask); false models the
-    /// exit crossing (a sell hits the bid, a buy lifts the ask).
-    ///
-    /// Falls back to the passed price, with a warning, when the book cannot be read — a
-    /// simulation must never block on the network, but the fallback must not be silent.
+    /// Simulated fill price from the real book: maker rests on its own side, taker crosses.
+    /// Falls back to <paramref name="fallback"/>, with a warning, when the book is unreadable.
     /// </summary>
     private async Task<decimal> FillPriceAsync(
         string symbol, string side, bool maker, decimal fallback, CancellationToken ct)
@@ -98,10 +74,8 @@ public sealed class PaperOrderEngine(
         }
     }
 
-    /// <summary>Simulation can honour any configuration, so it never refuses.</summary>
     public string? DescribeRefusal(BotOptions opts) => null;
 
-    /// <summary>Simulation can always short.</summary>
     public bool SupportsShort(BotOptions opts) => true;
 
     /// <summary>Nothing outside this process can close a simulated position.</summary>
@@ -114,8 +88,7 @@ public sealed class PaperOrderEngine(
         StopGeometry? geometry = null,
         string? entryPath = null)
     {
-        // Same sizing call as the live engine, including the per-order ceiling, so a paper
-        // run rehearses the live one.
+        // Same sizing and ceiling as live, so a paper run rehearses the live one.
         var sized = EntrySizing.Resolve(
             capitalUsd, state.Options.RiskPctPerTrade, okxOptions.MaxOrderNotionalUsd,
             geometry, state.Options.FixedNotionalUsd);
@@ -128,12 +101,10 @@ public sealed class PaperOrderEngine(
                 "so this simulated fill matches what the live engine would have placed.",
                 sized.AskedNotionalUsd, okxOptions.MaxOrderNotionalUsd);
 
-        // The entry rests, so it fills on its own side of the book.
         price = await FillPriceAsync(symbol, side, maker: true, price, ct);
 
         var qty = Math.Round(notional / price, 6);
 
-        // Notional is the position's value; the fee is a separate cost, as in the live engine.
         var filledNotional = Math.Round(qty * price, 4);
         var entryFee       = Math.Round(filledNotional * EntryFeeRate, 8);
         var trade = new BotTrade
@@ -149,12 +120,10 @@ public sealed class PaperOrderEngine(
             OpenedAt    = DateTime.UtcNow,
             Mode        = "PAPER",
             EntryPath   = entryPath,
-            // The venue whose prices drove this simulated fill.
             Exchange    = state.Options.Exchange,
             Leverage    = okxOptions.Leverage,
             MarginMode  = okxOptions.MarginMode,
 
-            // Same levels the live engine would arm, so paper exits where live would.
             StopPrice     = geometry?.RebaseTo(price, side).StopPrice,
             TargetPrice   = geometry?.RebaseTo(price, side).TargetPrice,
             AtrPctAtEntry = geometry is null ? null : (decimal)geometry.AtrPctUsed,
@@ -169,19 +138,14 @@ public sealed class PaperOrderEngine(
         return trade;
     }
 
-    /// <summary>
-    /// Settles a simulated position, charging both legs: gross P&amp;L less the entry and exit
-    /// fees, the same shape as OkxOrderEngine.ApplyExit. Funding is not modelled.
-    /// </summary>
+    /// <summary>Settles a simulated position net of both fee legs; funding is not modelled.</summary>
     public async Task<BotTrade> CloseTradeAsync(
         BotTrade trade, decimal exitPrice, string reason, CancellationToken ct)
     {
-        // The exit crosses the spread. The side is the CLOSING order's: closing a LONG is a
-        // sell that hits the bid, closing a SHORT is a buy that lifts the ask.
+        // The exit crosses the spread on the closing order's side.
         var closingSide = trade.Side == "SHORT" ? "BUY" : "SELL";
         exitPrice = await FillPriceAsync(trade.Symbol, closingSide, maker: false, exitPrice, ct);
 
-        // Charged on the value being closed, as the exchange bills it.
         var exitFee = Math.Round(trade.Quantity * exitPrice * ExitFeeRate, 8);
 
         var rawPnl = trade.Side == "SHORT"

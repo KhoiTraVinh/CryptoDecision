@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace CryptoDecision.PolymarketService.Polymarket;
 
-/// <summary>A tradable match market, reduced to what the entry rule actually reads.</summary>
+/// <summary>A tradable match market, reduced to what the entry rule reads.</summary>
 public sealed record EsportsMarket(
     string ConditionId,
     string Question,
@@ -12,12 +12,11 @@ public sealed record EsportsMarket(
     bool NegRisk,
     decimal VolumeUsd);
 
-/// <summary>One side of the book, best price first.</summary>
 public sealed record BookLevel(decimal Price, decimal Size);
 
-public sealed record OrderBook(string TokenId, IReadOnlyList<BookLevel> Bids, IReadOnlyList<BookLevel> Asks)
+/// <summary>Asks sorted cheapest first.</summary>
+public sealed record OrderBook(string TokenId, IReadOnlyList<BookLevel> Asks)
 {
-    /// <summary>Cheapest price someone is willing to sell at, or null when nobody is offering.</summary>
     public decimal? BestAsk => Asks.Count > 0 ? Asks[0].Price : null;
 }
 
@@ -25,24 +24,15 @@ public sealed record OrderBook(string TokenId, IReadOnlyList<BookLevel> Bids, IR
 public sealed record ApiCreds(string Key, string Secret, string Passphrase);
 
 /// <summary>
-/// An exchange contract and the EIP-712 domain it verifies against. Name and version
-/// are read from the contract with ERC-5267 rather than assumed: the live exchanges
-/// report version "2" while every published client still signs "1".
-///
-/// <paramref name="Modern"/> says which Order struct the contract verifies. ERC-5267
-/// support is the discriminator: only the modern contracts implement it.
+/// An exchange and its EIP-712 domain, read via ERC-5267 because live exchanges report
+/// version "2" while published clients sign "1". <paramref name="Modern"/> = implements ERC-5267 (new Order struct).
 /// </summary>
 public sealed record ExchangeDomain(string Address, string Name, string Version, bool Modern);
 
 /// <summary>
-/// The exchange Order struct. Amounts are integer strings in the collateral's 6-decimal
-/// base units.
-///
-/// Carries the union of both struct shapes; which subset is signed depends on the
-/// exchange. The modern contracts dropped <see cref="Taker"/>, <see cref="Nonce"/> and
-/// <see cref="FeeRateBps"/> from the signed type and added <see cref="Timestamp"/>,
-/// <see cref="Metadata"/> and <see cref="Builder"/>. <see cref="Expiration"/> survives
-/// in the REST body but is no longer signed.
+/// The exchange Order struct; amounts are integer strings in 6-decimal base units. Holds both
+/// shapes: modern contracts sign Timestamp/Metadata/Builder instead of Taker/Nonce/FeeRateBps,
+/// and no longer sign Expiration (still sent in the body).
 /// </summary>
 public sealed class OrderStruct
 {
@@ -57,16 +47,15 @@ public sealed class OrderStruct
     public string Nonce { get; init; } = "0";
     public string FeeRateBps { get; init; } = "0";
 
-    /// <summary>Unix milliseconds. Signed by the modern struct, absent from the old one.</summary>
+    /// <summary>Unix milliseconds.</summary>
     public string Timestamp { get; init; } = "0";
 
     public string Metadata { get; init; } = Zero.Bytes32;
     public string Builder { get; init; } = Zero.Bytes32;
 
-    /// <summary>0 = BUY, 1 = SELL. This is what gets signed.</summary>
+    /// <summary>0 = BUY, 1 = SELL. Signed as a number, sent as <see cref="SideName"/>.</summary>
     public int SideCode { get; init; }
 
-    /// <summary>The string the REST body carries for the same field. Signed as a number, sent as text.</summary>
     public string SideName => SideCode == 0 ? "BUY" : "SELL";
 
     public int SignatureType { get; init; }
@@ -79,9 +68,8 @@ public static class Zero
 }
 
 /// <summary>
-/// POST /order body. Null members are dropped by the serializer, so one shape serves
-/// both the modern contracts (timestamp/metadata/builder) and the old ones
-/// (taker/nonce/feeRateBps) without sending fields the other side does not expect.
+/// POST /order body. Fields the target exchange does not use are left null (they are still
+/// serialized as null: the Web serializer defaults do not drop nulls).
 /// </summary>
 public sealed class SignedOrderPayload
 {
@@ -113,15 +101,9 @@ public sealed class PostOrderBody
     [JsonPropertyName("orderType")] public string OrderType { get; init; } = "GTC";
 }
 
-/// <summary>
-/// What came back from POST /order, read defensively because the shape varies by version.
-/// For a GTC order <see cref="Ok"/> means accepted, not filled, and <see cref="FilledShares"/>
-/// is usually zero — the rest of the size is now sitting on the book.
-/// </summary>
+/// <summary>POST /order outcome. For GTC, <see cref="Ok"/> means accepted, not filled.</summary>
 public sealed record OrderResult(bool Ok, decimal FilledShares, decimal NotionalUsd, string? OrderId, string? Error);
 
-/// <summary>An order currently resting on the CLOB. Read back from the exchange, never cached to disk.</summary>
 public sealed record OpenOrder(string Id, string TokenId, string Side, decimal Price, decimal OriginalSize, decimal SizeMatched);
 
-/// <summary>A position the exchange says we hold. The source of truth for "have I already entered this".</summary>
-public sealed record ExchangePosition(string TokenId, string ConditionId, string Title, string Outcome, decimal Size, decimal AvgPrice);
+public sealed record ExchangePosition(string TokenId, string ConditionId, string Outcome, decimal Size, decimal AvgPrice);

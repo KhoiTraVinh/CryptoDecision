@@ -369,14 +369,13 @@ services:
       Okx__MarginMode:                 "${OKX_MARGIN_MODE:-isolated}"
 
       # ── HV (XVENUE_FLOW) ───────────────────────────────────────────────────
-      #
-      # Entry: 15 minutes of spot volume across the three venues at or above
-      # HV_THRESHOLD_USD, with the heavier side.
-      # Exit: stop = max(fee floor, MinStopPct), target = stop x TargetRiskMultiple, or
-      # the hold limit (bot_config.high_volume_max_hold_minutes). A wider stop is not
-      # riskier here: notional is fixed, and a narrow stop pays the same round trip on
-      # more frequent stop-outs.
-      FlowStrategy__Signal__RatioHighVolumeUsd: "${HV_THRESHOLD_USD:-16000000}"
+      # Entry: trades across the three venues in the last TRADE_COUNT_WINDOW_MINUTES at
+      # TRADE_COUNT_SURGE_MULTIPLE x the 7-day normal, with 15 min volume >= HV_MIN_VOLUME_USD;
+      # enter with the side with more trades. Exit: stop = max(fee floor, MinStopPct),
+      # target = stop x TargetRiskMultiple, or bot_config.high_volume_max_hold_minutes.
+      FlowStrategy__Signal__TradeCountSurgeMultiple: "${TRADE_COUNT_SURGE_MULTIPLE:-4}"
+      FlowStrategy__Signal__CountWindowMinutes:      "${TRADE_COUNT_WINDOW_MINUTES:-5}"
+      FlowStrategy__Signal__MinVolumeUsd:            "${HV_MIN_VOLUME_USD:-3300000}"
       FlowStrategy__TargetRiskMultiple:         "${TARGET_RISK_MULTIPLE:-2.0}"
       FlowStrategy__MinStopPct:                 "${MIN_STOP_PCT:-0.020}"
 

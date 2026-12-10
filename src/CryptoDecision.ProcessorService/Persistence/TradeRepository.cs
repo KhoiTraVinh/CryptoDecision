@@ -7,14 +7,8 @@ using NpgsqlTypes;
 namespace CryptoDecision.ProcessorService.Persistence;
 
 /// <summary>
-/// All write operations for the trades + klines tables.
-///
-/// BulkInsertTradesAsync uses PostgreSQL COPY binary protocol:
-///   • No SQL parsing overhead per row
-///   • Single network round-trip for entire batch
-///   • PostgreSQL routes rows to the correct daily partition automatically
-///   • ~10–20× faster than parameterised INSERT at scale
-/// Deduplication: COPY to temp table → INSERT ON CONFLICT (exchange, trade_id, trade_time) DO NOTHING.
+/// Writes trades and klines. Trades go COPY → temp table → INSERT ON CONFLICT DO NOTHING,
+/// which deduplicates Kafka redeliveries.
 /// </summary>
 public sealed class TradeRepository(
     NpgsqlDataSource dataSource,
@@ -31,7 +25,6 @@ public sealed class TradeRepository(
 
         var sw = Stopwatch.StartNew();
 
-        // Ensure today's and tomorrow's partitions exist before writing
         await using var setupConn = await dataSource.OpenConnectionAsync(ct);
         await dbInit.EnsureDailyPartitionAsync(setupConn, DateTime.UtcNow, ct);
         await dbInit.EnsureDailyPartitionAsync(setupConn, DateTime.UtcNow.AddDays(1), ct);
@@ -40,9 +33,7 @@ public sealed class TradeRepository(
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var tx   = await conn.BeginTransactionAsync(ct);
 
-        // Step 1: COPY binary to a temp staging table (no constraints → full speed).
-        // The temp table mirrors the exact columns we write; id/is_whale are omitted
-        // because they are BIGSERIAL / GENERATED ALWAYS in the real table.
+        // Staging table without constraints; id and is_whale are generated in the real table.
         await using (var setup = new NpgsqlCommand("""
             CREATE TEMP TABLE tmp_trades (
                 symbol         VARCHAR(20)    NOT NULL,
@@ -60,9 +51,7 @@ public sealed class TradeRepository(
             await setup.ExecuteNonQueryAsync(ct);
         }
 
-        // Wrap writer in an explicit block so it is disposed (COPY closed) before
-        // running the next SQL command. Npgsql requires the connection to leave
-        // Copy state before accepting a new query.
+        // The writer must be disposed (COPY closed) before the next command.
         await using (var writer = await conn.BeginBinaryImportAsync(
             "COPY tmp_trades (symbol, trade_id, price, quantity, quote_qty, is_buyer_maker, trade_time, ingested_at, exchange) FROM STDIN (FORMAT BINARY)",
             ct))
@@ -84,9 +73,6 @@ public sealed class TradeRepository(
             await writer.CompleteAsync(ct);
         }
 
-        // Step 2: Idempotent insert from staging table into the real partitioned table.
-        // ON CONFLICT (exchange, trade_id, trade_time) DO NOTHING deduplicates Kafka
-        // at-least-once redeliveries without extra in-memory state or Redis.
         long inserted;
         await using (var ins = new NpgsqlCommand("""
             WITH rows AS (

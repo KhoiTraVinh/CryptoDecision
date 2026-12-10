@@ -16,15 +16,12 @@ try
 {
     var builder = Host.CreateApplicationBuilder(args);
 
-
-    // ─── Serilog ─────────────────────────────────────────────────────────────
     builder.Services.AddSerilog((svc, cfg) =>
         cfg.ReadFrom.Configuration(builder.Configuration)
            .ReadFrom.Services(svc)
            .Enrich.FromLogContext()
            .Enrich.WithMachineName());
 
-    // ─── Settings ─────────────────────────────────────────────────────────────
     builder.Services.Configure<ConsumerSettings>(
         builder.Configuration.GetSection(ConsumerSettings.Section));
     builder.Services.Configure<PartitionSettings>(
@@ -32,39 +29,28 @@ try
     builder.Services.Configure<FlowBarSettings>(
         builder.Configuration.GetSection(FlowBarSettings.Section));
 
-    // Validated before any worker runs. The collection defaults to empty (the binder
-    // appends), so a missing section would idle the whole pipeline while reporting healthy.
+    // A missing section would leave Symbols empty and idle the pipeline while healthy.
     builder.Configuration.GetSection(FlowBarSettings.Section).Get<FlowBarSettings>()
         ?.Validate();
 
-    // ─── PostgreSQL ───────────────────────────────────────────────────────────
     var pgConnStr = builder.Configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres required");
 
     var ds = new NpgsqlDataSourceBuilder(pgConnStr).Build();
     builder.Services.AddSingleton(ds);
-    builder.Services.AddSingleton<NpgsqlDataSource>(ds);
 
-    // ─── ActivitySource (distributed tracing) ────────────────────────────────
     builder.Services.AddSingleton(new ActivitySource("CryptoDecision.Processor"));
-
-    // ─── Custom Metrics ───────────────────────────────────────────────────────
     builder.Services.AddSingleton<ProcessorMetrics>();
 
-
-    // ─── Repositories ─────────────────────────────────────────────────────────
     builder.Services.AddSingleton<DatabaseInitializer>();
     builder.Services.AddSingleton<TradeRepository>();
 
-    // ─── Health checks ─────────────────────────────────────────────────────────
     builder.Services.AddHealthChecks()
         .AddCheck<PostgresHealthCheck>("postgres");
 
-    // ─── Message Deserializers (OCP — pluggable deserialization) ──────────────
     builder.Services.AddSingleton<IMessageDeserializer<TradeBatch>, TradeBatchDeserializer>();
     builder.Services.AddSingleton<IMessageDeserializer<KlineBatch>, KlineBatchDeserializer>();
 
-    // ─── Workers ─────────────────────────────────────────────────────────────
     builder.Services.AddHostedService<TradeProcessorWorker>();
     builder.Services.AddHostedService<KlineProcessorWorker>();
     builder.Services.AddHostedService<PartitionMaintenanceWorker>();
@@ -73,7 +59,7 @@ try
 
     var host = builder.Build();
 
-    // Run schema initialization before workers start consuming
+    // Schema first, before workers start consuming.
     using (var scope = host.Services.CreateScope())
     {
         var init = scope.ServiceProvider.GetRequiredService<DatabaseInitializer>();

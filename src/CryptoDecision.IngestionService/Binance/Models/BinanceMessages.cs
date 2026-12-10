@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace CryptoDecision.IngestionService.Binance.Models;
 
-// ── Combined stream wrapper ─────────────────────────────────────────────────
+// Keys are case-sensitive: Binance uses "e"/"E", "t"/"T" etc. as distinct fields.
 
 public sealed class CombinedStreamMessage
 {
@@ -13,12 +13,9 @@ public sealed class CombinedStreamMessage
     public System.Text.Json.JsonElement Data { get; init; }
 }
 
-// ── Trade stream (@trade) ────────────────────────────────────────────────────
-
+/// <summary>@trade stream payload.</summary>
 public sealed class BinanceTradeMessage
 {
-    [JsonPropertyName("e")] public string EventType  { get; init; } = string.Empty;  // "trade"
-    [JsonPropertyName("E")] public long   EventTime  { get; init; }
     [JsonPropertyName("s")] public string Symbol     { get; init; } = string.Empty;
     [JsonPropertyName("t")] public long   TradeId    { get; init; }
     [JsonPropertyName("p")] public string Price      { get; init; } = string.Empty;
@@ -27,12 +24,9 @@ public sealed class BinanceTradeMessage
     [JsonPropertyName("m")] public bool   IsBuyerMaker { get; init; }
 }
 
-// ── Kline stream (@kline_1m) ─────────────────────────────────────────────────
-
+/// <summary>@kline_1m stream payload.</summary>
 public sealed class BinanceKlineMessage
 {
-    [JsonPropertyName("e")] public string EventType { get; init; } = string.Empty;  // "kline"
-    [JsonPropertyName("E")] public long   EventTime { get; init; }
     [JsonPropertyName("s")] public string Symbol    { get; init; } = string.Empty;
 
     [JsonPropertyName("k")] public BinanceKlineData Kline { get; init; } = new();
@@ -42,8 +36,6 @@ public sealed class BinanceKlineData
 {
     [JsonPropertyName("t")] public long   OpenTime        { get; init; }
     [JsonPropertyName("T")] public long   CloseTime       { get; init; }
-    [JsonPropertyName("s")] public string Symbol          { get; init; } = string.Empty;
-    [JsonPropertyName("i")] public string Interval        { get; init; } = string.Empty;
     [JsonPropertyName("o")] public string Open            { get; init; } = string.Empty;
     [JsonPropertyName("h")] public string High            { get; init; } = string.Empty;
     [JsonPropertyName("l")] public string Low             { get; init; } = string.Empty;

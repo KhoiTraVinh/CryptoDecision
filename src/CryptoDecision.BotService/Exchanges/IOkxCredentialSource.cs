@@ -3,37 +3,26 @@ namespace CryptoDecision.BotService.Exchanges;
 /// <summary>The three values every signed OKX request needs.</summary>
 public sealed record OkxCredentials(string ApiKey, string Secret, string Passphrase);
 
-/// <summary>
-/// Where <see cref="OkxSignedClient"/> gets the credentials to sign with: the operator's
-/// from configuration, or a customer's linked through the app. The signing code does not
-/// know which it holds.
-/// </summary>
+/// <summary>Credentials <see cref="OkxSignedClient"/> signs with: configured or app-linked.</summary>
 public interface IOkxCredentialSource
 {
     /// <summary>Credentials to sign with, or null when there are none to use.</summary>
     Task<OkxCredentials?> GetAsync(CancellationToken ct);
 
     /// <summary>
-    /// Null when a signed call could be made; otherwise the reason it cannot, phrased
-    /// for an operator reading a log line. Synchronous because it gates the order path
-    /// in places that are not async, so implementations answer from a snapshot rather
-    /// than going to the database on the hot path.
+    /// Null when a signed call could be made, else the reason. Answers from a snapshot, so it
+    /// can gate non-async parts of the order path.
     /// </summary>
     string? DescribeRefusal();
 
     /// <summary>One line for the startup banner: which account this process trades.</summary>
     string Describe();
 
-    /// <summary>
-    /// Loads the snapshot <see cref="DescribeRefusal"/> answers from. Called once at
-    /// startup and again whenever the source may have changed.
-    /// </summary>
+    /// <summary>Loads the snapshot <see cref="DescribeRefusal"/> answers from.</summary>
     Task PrimeAsync(CancellationToken ct);
 }
 
-/// <summary>
-/// Credentials from Okx:ApiKey / ApiSecret / Passphrase. Used when the client API is off.
-/// </summary>
+/// <summary>Credentials from Okx:ApiKey / ApiSecret / Passphrase; used when the client API is off.</summary>
 public sealed class ConfiguredOkxCredentialSource(OkxOptions opts) : IOkxCredentialSource
 {
     public Task<OkxCredentials?> GetAsync(CancellationToken ct) =>

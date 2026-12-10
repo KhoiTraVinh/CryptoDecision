@@ -3,10 +3,7 @@ using CryptoDecision.IngestionService.Binance.Models;
 
 namespace CryptoDecision.IngestionService.Serialization;
 
-/// <summary>
-/// Source generator context for Binance WebSocket messages. 
-/// Eliminates reflection overhead during high-frequency deserialization.
-/// </summary>
+/// <summary>Source-generated deserializer for Binance stream messages.</summary>
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(CombinedStreamMessage))]
 [JsonSerializable(typeof(BinanceTradeMessage))]

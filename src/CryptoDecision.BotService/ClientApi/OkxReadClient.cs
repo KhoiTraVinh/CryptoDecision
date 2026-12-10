@@ -13,12 +13,8 @@ public sealed record OkxCreds(string ApiKey, string Secret, string Passphrase);
 public sealed record OkxReadResult(bool Ok, JsonElement Data, string? Code, string? Error);
 
 /// <summary>
-/// Signed GETs against OKX using credentials supplied per call, rather than the ones in
-/// configuration that <see cref="Exchanges.OkxSignedClient"/> is bound to.
-///
-/// Every method here is a READ. There is no code path in this class that can place,
-/// amend or cancel an order — which is what makes it safe to point at a key belonging to
-/// somebody else.
+/// Signed GETs with per-call credentials. Read-only by design, so it is safe to point at a
+/// customer's key.
 /// </summary>
 public sealed class OkxReadClient(
     IHttpClientFactory factory,
@@ -34,7 +30,7 @@ public sealed class OkxReadClient(
         var timestamp = DateTime.UtcNow.ToString(
             "yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
-        // timestamp + VERB + path (query included) + body — OKX signs exactly this.
+        // timestamp + VERB + path-with-query + body.
         using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(creds.Secret));
         var signature = Convert.ToBase64String(
             hmac.ComputeHash(Encoding.UTF8.GetBytes(timestamp + "GET" + path)));
@@ -60,9 +56,6 @@ public sealed class OkxReadClient(
 
         try
         {
-            // Cloned because the JsonDocument is disposed when this scope ends and a
-            // JsonElement into a disposed document throws on first read, at the caller,
-            // far from here.
             using var doc = JsonDocument.Parse(text);
             var root = doc.RootElement;
             var code = root.TryGetProperty("code", out var c) ? c.GetString() : null;
@@ -71,21 +64,19 @@ public sealed class OkxReadClient(
             if (code != "0")
                 return new OkxReadResult(false, default, code, Friendly(code, msg));
 
+            // Cloned: the document is disposed when this scope ends.
             var data = root.TryGetProperty("data", out var d) ? d.Clone() : default;
             return new OkxReadResult(true, data, code, null);
         }
         catch (JsonException)
         {
-            // HTML, not JSON: Cloudflare blocked the caller rather than OKX refusing it.
+            // HTML usually means Cloudflare blocked us, not OKX.
             log.LogWarning("[ClientApi] Non-JSON reply from OKX for {Path}", path);
             return new OkxReadResult(false, default, null, "OKX returned an unexpected reply.");
         }
     }
 
-    /// <summary>
-    /// The three OKX codes a customer can actually fix, each with a different fix. A
-    /// single "invalid key" would send them to re-paste a key that was never the problem.
-    /// </summary>
+    /// <summary>Distinct messages for the OKX errors a customer can fix.</summary>
     public static string Friendly(string? code, string? msg) => code switch
     {
         "50110" => $"This server's IP is not on the key's whitelist. Add it on the OKX API "
@@ -96,11 +87,7 @@ public sealed class OkxReadClient(
         _ => $"OKX rejected the request: {msg ?? code ?? "unknown error"}",
     };
 
-    /// <summary>
-    /// Closed positions, or why they could not be read. The error is OKX's reason in
-    /// <see cref="Friendly"/> form, so the customer sees "IP not on the whitelist" rather
-    /// than a generic failure.
-    /// </summary>
+    /// <summary>Closed positions, or the <see cref="Friendly"/> reason they could not be read.</summary>
     public sealed record ClosedPositionsResult(IReadOnlyList<ClosedPosition>? Positions, string? Error);
 
     /// <summary>One closed position, as OKX settled it.</summary>
@@ -108,17 +95,13 @@ public sealed class OkxReadClient(
         string Side, string Symbol, DateTime ClosedAt, string CloseReason, decimal PnlUsd);
 
     /// <summary>
-    /// Closed positions straight from the exchange.
-    ///
-    /// <c>realizedPnl</c> is the number reported, NOT the bot's own <c>pnl_usd</c>: OKX nets
-    /// fees and funding into it (pnl + fee + fundingFee), while the bot excludes funding. The
-    /// customer sees what their exchange statement says.
+    /// Closed positions from the exchange. Reports OKX's <c>realizedPnl</c> (fees and funding
+    /// netted), not the bot's <c>pnl_usd</c>, to match the customer's statement.
     /// </summary>
     public async Task<ClosedPositionsResult> GetClosedPositionsAsync(
         OkxCreds creds, int limit, string? instId, CancellationToken ct)
     {
-        // Filtered at OKX rather than after fetching, so the 100-row budget is spent on
-        // the pair the bot trades, not on positions it never opened.
+        // Filtered at OKX so the row limit is spent on the traded pair.
         var query = $"/api/v5/account/positions-history?instType=SWAP&limit={limit}"
                   + (string.IsNullOrWhiteSpace(instId) ? "" : $"&instId={instId}");
 
@@ -153,11 +136,7 @@ public sealed class OkxReadClient(
         return new ClosedPositionsResult(list, null);
     }
 
-    /// <summary>
-    /// Only types 1 and 2 are confirmed in OKX's documentation; 3–5 (liquidation / partial
-    /// liquidation / ADL) are not. Calling a position LIQUIDATED when it was not is worse
-    /// than "Closed" about one that was, so liquidation is detected from liqPenalty instead.
-    /// </summary>
+    /// <summary>Only types 1 and 2 are documented, so liquidation is detected from liqPenalty.</summary>
     private string CloseReason(string? type, decimal liqPenalty)
     {
         if (liqPenalty != 0m) return "Liquidated";
@@ -167,7 +146,6 @@ public sealed class OkxReadClient(
             case "1": return "Closed partially";
             case "2": return "Closed";
             default:
-                // Logged so an unmapped code can be identified from a real occurrence.
                 if (!string.IsNullOrEmpty(type))
                     log.LogInformation(
                         "[ClientApi] positions-history returned close type {Type}, which is not "
@@ -176,11 +154,7 @@ public sealed class OkxReadClient(
         }
     }
 
-    /// <summary>
-    /// Spendable USD-stable collateral. Sums the USDT and USDC legs of the trading
-    /// account: a customer who funded in one and reads a balance of zero because we
-    /// looked at the other would reasonably think the link failed.
-    /// </summary>
+    /// <summary>Spendable USDT + USDC, so a customer funded in either sees a balance.</summary>
     public async Task<decimal?> GetAvailableUsdAsync(OkxCreds creds, CancellationToken ct)
     {
         var res = await GetAsync(creds, "/api/v5/account/balance", ct);

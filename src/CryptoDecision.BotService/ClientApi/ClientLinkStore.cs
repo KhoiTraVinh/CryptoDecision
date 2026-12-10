@@ -5,7 +5,6 @@ using Npgsql;
 namespace CryptoDecision.BotService.ClientApi;
 
 /// <summary>A linked key as the API reports it. Never carries the secret.</summary>
-/// <param name="AccountId">The account the bearer token belongs to.</param>
 public sealed record ClientLink(
     int AccountId,
     string ApiKeyMasked,
@@ -13,11 +12,8 @@ public sealed record ClientLink(
     DateTime LinkedAt);
 
 /// <summary>
-/// Reads and writes <c>client_link</c>: one row per trading account (id = bot_config.id).
-///
-/// Secret and passphrase are AES-GCM ciphertext under <c>ClientApi:EncryptionKey</c>, which
-/// lives in the environment, never in the database. The bearer token is stored only as its
-/// SHA-256. A dump of this table alone yields nothing usable.
+/// <c>client_link</c>, one row per account. Secrets are AES-GCM under an env-held key and the
+/// bearer token is stored as SHA-256, so a table dump alone is useless.
 /// </summary>
 public sealed class ClientLinkStore
 {
@@ -49,10 +45,7 @@ public sealed class ClientLinkStore
               + "Generate one with: openssl rand -base64 32");
     }
 
-    /* ── Crypto ─────────────────────────────────────────────────────────── */
-
-    // nonce (12) ‖ tag (16) ‖ ciphertext, base64. The nonce is fresh per encryption and
-    // safe to store beside the ciphertext.
+    // base64(nonce 12 | tag 16 | ciphertext); a fresh nonce per encryption.
     private string Encrypt(string plain)
     {
         var nonce = RandomNumberGenerator.GetBytes(12);
@@ -90,13 +83,8 @@ public sealed class ClientLinkStore
     public static string Mask(string apiKey) =>
         apiKey.Length <= 8 ? "••••" : apiKey[..4] + "…" + apiKey[^4..];
 
-    /* ── Commands ───────────────────────────────────────────────────────── */
-
     /// <summary>
-    /// The account a new link should attach to, or null when every provisioned account
-    /// already has a key:
-    ///   1. a key that is already linked keeps its account (e.g. after an app reinstall);
-    ///   2. otherwise the lowest provisioned account (a bot_config row exists) with no key.
+    /// The key's existing account, else the lowest provisioned account with no key, else null.
     /// Never invents an id: a key on an account no container trades would never trade.
     /// </summary>
     public async Task<int?> AllocateAccountAsync(string apiKey, CancellationToken ct)
@@ -158,7 +146,7 @@ public sealed class ClientLinkStore
         return token;
     }
 
-    /// <summary>Removes one account's key. The kill switch, scoped to that account.</summary>
+    /// <summary>Removes one account's key: that account's kill switch.</summary>
     public async Task<bool> UnlinkAsync(int accountId, CancellationToken ct)
     {
         await using var conn = await _db.OpenConnectionAsync(ct);
@@ -167,12 +155,7 @@ public sealed class ClientLinkStore
         return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
 
-    /* ── Queries ────────────────────────────────────────────────────────── */
-
-    /// <summary>
-    /// The link for a bearer token, or null if none matches. token_hash is unique, so the
-    /// token alone identifies the account.
-    /// </summary>
+    /// <summary>The link for a bearer token, or null if none matches.</summary>
     public async Task<ClientLink?> GetByTokenAsync(string token, CancellationToken ct)
     {
         const string sql = """
@@ -195,10 +178,7 @@ public sealed class ClientLinkStore
             r.GetDateTime(3));
     }
 
-    /// <summary>
-    /// Decrypted credentials for one account. Kept separate from <see cref="GetByTokenAsync"/>
-    /// so code serving the app only ever holds a type that cannot leak a secret.
-    /// </summary>
+    /// <summary>Decrypted credentials; separate so app-serving code never holds a secret.</summary>
     public async Task<(string ApiKey, string Secret, string Passphrase)?> GetCredentialsAsync(
         int accountId, CancellationToken ct)
     {

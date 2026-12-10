@@ -287,7 +287,7 @@ WITH o AS (SELECT COALESCE(strategy,'?') s, COALESCE(entry_path,'') p, side
 c AS (SELECT row_to_json(b) j FROM bot_config b WHERE b.id=1)
 SELECT COALESCE((SELECT max(n) FROM (SELECT count(*) n FROM o GROUP BY s) x),0),
        COALESCE((j->>'max_open_trades_per_strategy'),'-'),
-       (SELECT count(*) FROM o WHERE p IN ('HIGH_VOLUME','HIGH_VOLUME_REVERSAL')),
+       (SELECT count(*) FROM o WHERE p IN ('HIGH_VOLUME','HIGH_VOLUME_REVERSAL','TRADE_COUNT')),
        COALESCE((j->>'max_open_high_volume'),'-'),
        COALESCE((j->>'active_strategies'),'?')
 FROM c;

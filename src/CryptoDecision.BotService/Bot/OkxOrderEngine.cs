@@ -4,24 +4,13 @@ using CryptoDecision.Shared.Signals;
 
 namespace CryptoDecision.BotService.Bot;
 
-/// <summary>
-/// A post-only entry rested its full window without being crossed. The expected cost of
-/// maker entries, so the caller logs it as a Warning. Not thrown when the exchange cancels
-/// a post-only order right after accepting it — that is a pricing defect and stays an error.
-/// </summary>
+/// <summary>A post-only entry rested its full window unfilled; an expected cost, logged as a warning.</summary>
 public sealed class MakerEntryNotFilledException(string message)
     : InvalidOperationException(message);
 
 /// <summary>
-/// Places real orders on OKX USDT-margined perpetual swaps.
-///
-/// Leverage brings liquidation, so this engine keeps the stop loss the thing that closes a
-/// losing trade: leverage is set per instrument before the first order,
-/// <see cref="DescribeRefusal"/> rejects a stop too close to liquidation, and every entry
-/// arms a reduce-only OCO at the exchange before returning.
-///
-/// The trade row is built from the actual fill, every refusal happens before placement,
-/// and <see cref="BotTrade.Quantity"/> is in base units (contracts are derived at order time).
+/// Places real orders on OKX USDT-margined perpetual swaps. Every entry arms a reduce-only
+/// OCO; <see cref="BotTrade.Quantity"/> is in base units, contracts are derived at order time.
 /// </summary>
 public sealed class OkxOrderEngine(
     OkxTradingClient   trading,
@@ -34,10 +23,7 @@ public sealed class OkxOrderEngine(
 {
     public const string ExchangeName = "OKX";
 
-    /// <summary>
-    /// How much of the distance to liquidation the stop loss may occupy. At 0.5 the stop
-    /// fires no later than halfway there, leaving room for funding and fee drag.
-    /// </summary>
+    /// <summary>Share of the distance to liquidation the stop may occupy, leaving room for fees and funding.</summary>
     private const decimal MaxStopShareOfLiquidation = 0.5m;
 
     public string? DescribeRefusal(BotOptions opts)
@@ -45,20 +31,17 @@ public sealed class OkxOrderEngine(
         var configRefusal = okxOptions.DescribeRefusal();
         if (configRefusal is not null) return configRefusal;
 
-        // Asked of the credential source, since the key may be the app-linked one. With
-        // nothing linked this must be a refusal, not an exception at signing time.
+        // The key may be the app-linked one; with none linked, refuse rather than throw at signing.
         var credentialRefusal = credentials.DescribeRefusal();
         if (credentialRefusal is not null) return credentialRefusal;
 
-        // A read-only key authenticates and reads fine and is refused only when an order is
-        // submitted, so check the permission up front. Null = not read yet, not a refusal.
+        // A read-only key is refused only at order time. Null = not read yet.
         if (trading.CanTrade == false)
             return "this OKX API key is read-only. Enable the Trade permission on it in the OKX API " +
                    "settings, or create a key that has it — a read-only key authenticates fine and " +
                    "is refused only at the moment an order is placed (code 50123).";
 
-        // With the stop too far out for the leverage, the exchange liquidates first — a
-        // worse price plus a liquidation fee.
+        // A stop too far out for the leverage gets liquidated first, at a worse price plus a fee.
         var liquidationDistance = okxOptions.ApproxLiquidationDistance;
         var maxStop             = liquidationDistance * MaxStopShareOfLiquidation;
 
@@ -74,7 +57,6 @@ public sealed class OkxOrderEngine(
         return null;
     }
 
-    /// <summary>Perpetuals can be shorted.</summary>
     public bool SupportsShort(BotOptions opts) => true;
 
     // ── Entry ─────────────────────────────────────────────────────────────────
@@ -102,8 +84,7 @@ public sealed class OkxOrderEngine(
 
         await trading.EnsureLeverageAsync(instrument.InstId, ct);
 
-        // Sizing is notional-based, as in paper mode: leverage only reduces the margin, so a
-        // leverage change can never silently multiply exposure. Shared with the paper engine.
+        // Notional-based, so leverage only changes margin, never exposure.
         var sizingOpts = state.Options;
 
         var sized = EntrySizing.Resolve(
@@ -127,8 +108,7 @@ public sealed class OkxOrderEngine(
 
         if (sized.CapBound)
         {
-            // Restate the risk after the cap: while it binds, risk_pct_per_trade no longer
-            // describes anything and the real risk is the ceiling times the stop.
+            // While the cap binds, the real risk is the ceiling times the stop.
             var stopPct    = geometry is { StopPct: > 0m } g ? g.StopPct : 0m;
             var askedRisk  = sized.AskedNotionalUsd * stopPct;
             var cappedRisk = notional * stopPct;
@@ -148,7 +128,6 @@ public sealed class OkxOrderEngine(
                 $"Order notional ${notional} is below the ${okxOptions.MinOrderNotionalUsd} minimum. " +
                 "Raise the amount per trade, or the exchange will reject the order as dust.");
 
-        // notional → base units → contracts, floored onto the contract grid.
         var targetBase = notional / price;
         var contracts  = OkxSizing.FloorToStep(targetBase / instrument.ContractValue, instrument.LotSize);
 
@@ -158,11 +137,9 @@ public sealed class OkxOrderEngine(
                 $"({instrument.ContractValue} {instrument.BaseCcy} each), under OKX's " +
                 $"{instrument.MinSize} minimum. Raise the position size.");
 
-        // Re-check the minimum against what will actually be sent: flooring only shrinks.
         var actualNotional = contracts * instrument.ContractValue * price;
 
-        // If only the lot grid pushed a valid request under the minimum, step up one lot
-        // rather than refuse — but never past the per-order ceiling.
+        // If only the lot grid pushed it under the minimum, step up one lot, within the ceiling.
         if (actualNotional < okxOptions.MinOrderNotionalUsd
             && notional >= okxOptions.MinOrderNotionalUsd)
         {
@@ -189,7 +166,6 @@ public sealed class OkxOrderEngine(
                 $"below the ${okxOptions.MinOrderNotionalUsd} minimum, and one lot up would breach the " +
                 $"${okxOptions.MaxOrderNotionalUsd} per-order ceiling. Raise the amount per trade or the ceiling.");
 
-        // Margin is checked against the order actually being sent.
         var marginNeeded = actualNotional / okxOptions.Leverage;
         var available    = await trading.GetAvailableAsync(instrument.QuoteCcy, ct);
 
@@ -205,7 +181,7 @@ public sealed class OkxOrderEngine(
         var (orderId, fill) = await AcquireEntryFillAsync(
             instrument, entrySide, payloadPos, contracts, price, ct);
 
-        // A linear perp charges its fee in the quote currency, so the filled size arrives intact.
+        // A linear perp charges fees in quote currency, so the filled size is intact.
         var filledBase   = fill.FilledContracts * instrument.ContractValue;
         var entryFeeUsd  = fill.FeeAbs;
         var filledNotion = filledBase * fill.AveragePrice;
@@ -228,7 +204,6 @@ public sealed class OkxOrderEngine(
             Leverage     = okxOptions.Leverage,
             MarginMode   = okxOptions.MarginMode,
 
-            // Set in memory too, so this cycle already manages the right levels.
             StopPrice     = geometry?.RebaseTo(fill.AveragePrice, side).StopPrice,
             TargetPrice   = geometry?.RebaseTo(fill.AveragePrice, side).TargetPrice,
             AtrPctAtEntry = geometry is null ? null : (decimal)geometry.AtrPctUsed,
@@ -265,10 +240,7 @@ public sealed class OkxOrderEngine(
         return trade;
     }
 
-    /// <summary>
-    /// Gets an entry fill: resting on the book when maker entries are on, crossing the spread
-    /// otherwise. Throws when no position was opened; the caller treats that as a refused entry.
-    /// </summary>
+    /// <summary>Gets an entry fill, post-only or market; throws when no position was opened.</summary>
     private async Task<(string OrderId, OkxFill Fill)> AcquireEntryFillAsync(
         OkxInstrument instrument, string entrySide, string? payloadPos,
         decimal contracts, decimal signalPrice, CancellationToken ct)
@@ -291,8 +263,7 @@ public sealed class OkxOrderEngine(
 
         var isBuy = entrySide == "buy";
 
-        // Passive side: buy at the bid, sell at the ask. The offset steps away from the touch,
-        // never across it, since a crossing post-only order is refused.
+        // Passive side; the offset steps away from the touch, since a crossing post-only is refused.
         var offset = instrument.TickSize * okxOptions.MakerPriceOffsetTicks;
 
         var limitPrice = isBuy
@@ -316,8 +287,7 @@ public sealed class OkxOrderEngine(
                 $"({placement.RejectCode}: {placement.RejectMessage ?? "no message"}). Usually the " +
                 "book moved and the order would have crossed. Nothing is resting.");
 
-        var orderId = placement.OrdId!;
-
+        var orderId    = placement.OrdId!;
         var restedFrom = DateTime.UtcNow;
 
         var fill = await trading.WaitForRestingFillAsync(
@@ -326,14 +296,11 @@ public sealed class OkxOrderEngine(
 
         if (fill is null)
         {
-            // Two causes reach here and need different fixes: the window genuinely ran out
-            // (re-decide next cycle), or OKX cancelled the post-only order almost at once
-            // because it would have crossed (the limit was on the wrong side of the book).
-            var waited  = DateTime.UtcNow - restedFrom;
-            var budget  = TimeSpan.FromMilliseconds(
+            var waited = DateTime.UtcNow - restedFrom;
+            var budget = TimeSpan.FromMilliseconds(
                 (double)okxOptions.MakerFillPollAttempts * okxOptions.MakerFillPollDelayMs);
 
-            // Ending in under one poll interval means the exchange ended it.
+            // Ending in under one poll interval means the exchange killed it as crossing.
             var instant = waited < TimeSpan.FromMilliseconds(
                 Math.Max(50, okxOptions.MakerFillPollDelayMs));
 
@@ -344,19 +311,14 @@ public sealed class OkxOrderEngine(
                     "filling and was cancelled. No position was opened. This is the expected " +
                     "cost of maker entries — the next cycle will re-decide.");
 
-            throw new InvalidOperationException(instant
-                ? $"Post-only {entrySide} on {instrument.InstId} at {limitPrice} was accepted and " +
-                  $"then CANCELLED BY THE EXCHANGE after {waited.TotalMilliseconds:F0}ms — it did " +
-                  "not rest and did not time out. A post-only order is killed when it would have " +
-                  "crossed, so the limit was on the wrong side of the book by the time OKX saw it. " +
-                  "No position was opened. This is a pricing problem, not the cost of maker entries."
-                : $"Post-only {entrySide} on {instrument.InstId} rested at {limitPrice} for " +
-                  $"{waited.TotalSeconds:F0}s of a {budget.TotalSeconds:F0}s window without filling " +
-                  "and was cancelled. No position was opened. This is the expected cost of maker " +
-                  "entries — the next cycle will re-decide.");
+            throw new InvalidOperationException(
+                $"Post-only {entrySide} on {instrument.InstId} at {limitPrice} was accepted and " +
+                $"then CANCELLED BY THE EXCHANGE after {waited.TotalMilliseconds:F0}ms — it did " +
+                "not rest and did not time out. A post-only order is killed when it would have " +
+                "crossed, so the limit was on the wrong side of the book by the time OKX saw it. " +
+                "No position was opened. This is a pricing problem, not the cost of maker entries.");
         }
 
-        // A partial fill under the minimum is closed out rather than kept unmanaged.
         var filledNotional = fill.FilledContracts * instrument.ContractValue * fill.AveragePrice;
 
         if (!fill.FullyFilled && filledNotional < okxOptions.MinOrderNotionalUsd)
@@ -397,11 +359,7 @@ public sealed class OkxOrderEngine(
         return (orderId, fill);
     }
 
-    /// <summary>
-    /// Closes a fill too small to keep with a reduce-only market order. Never throws, so the
-    /// caller's refusal reason is not replaced; a failure is critical because it leaves a real
-    /// unmanaged position.
-    /// </summary>
+    /// <summary>Market-closes a fill too small to keep. Never throws, so the caller's reason survives.</summary>
     private async Task UnwindDustAsync(
         OkxInstrument instrument, string entrySide, string? payloadPos,
         decimal contracts, CancellationToken ct)
@@ -430,11 +388,7 @@ public sealed class OkxOrderEngine(
 
     // ── Exchange-side protection ──────────────────────────────────────────────
 
-    /// <summary>
-    /// Rebuilds the geometry from levels stored on a trade, for re-arming an OCO. Reproduces
-    /// the entry decision rather than re-measuring the market. Null when the trade has no
-    /// usable stored levels, which falls back to the configured percentages.
-    /// </summary>
+    /// <summary>Rebuilds the geometry from a trade's stored levels, or null when it has none usable.</summary>
     private static StopGeometry? GeometryFromTrade(BotTrade trade)
     {
         if (!trade.HasGeometry || trade.EntryPrice <= 0m) return null;
@@ -450,8 +404,7 @@ public sealed class OkxOrderEngine(
             ? (trade.TargetPrice!.Value - entry) / entry
             : (entry - trade.TargetPrice!.Value) / entry;
 
-        // Levels that don't straddle the entry are corrupt; re-arming would put the stop on
-        // the wrong side.
+        // Levels that don't straddle the entry are corrupt.
         if (stopPct <= 0m || targetPct <= 0m) return null;
 
         return new StopGeometry(
@@ -460,25 +413,20 @@ public sealed class OkxOrderEngine(
             StopPrice:   trade.StopPrice.Value,
             TargetPrice: trade.TargetPrice.Value,
             AtrPctUsed:  (double)(trade.AtrPctAtEntry ?? 0m),
-            RewardRisk:  stopPct > 0m ? targetPct / stopPct : 0m,
+            RewardRisk:  targetPct / stopPct,
             Basis:       "restored from the stored levels");
     }
 
-    /// <summary>
-    /// Places the reduce-only OCO guarding an open position and persists its id. Never
-    /// throws: the position exists either way and the bot still watches it, so a failure is
-    /// logged as critical instead of unwinding a real fill.
-    /// </summary>
+    /// <summary>Places and persists the reduce-only OCO for a position. Never throws; failures are critical.</summary>
     private async Task ArmProtectiveExitAsync(
         BotTrade trade, OkxInstrument instrument, string positionSide, decimal contracts,
         StopGeometry? geometry, CancellationToken ct)
     {
-        var opts    = state.Options;
-        var isLong  = positionSide == "long";
-        var entry   = trade.EntryPrice;
+        var opts   = state.Options;
+        var isLong = positionSide == "long";
+        var entry  = trade.EntryPrice;
 
-        // The OCO is the stop that fires when the bot is down, so it must guard the
-        // strategy's own levels (rebased onto the fill), not bot_config's percentages.
+        // Guard the strategy's own levels, rebased onto the fill, not bot_config's percentages.
         var levels = geometry?.RebaseTo(entry, trade.Side);
 
         var takeProfitPct = levels?.TargetPct ?? opts.TakeProfitPct;
@@ -531,9 +479,8 @@ public sealed class OkxOrderEngine(
     }
 
     /// <summary>
-    /// Closes the row for a position the exchange no longer has, using the exchange's
-    /// realised P&amp;L. A price-derived estimate understates liquidation losses, and the
-    /// daily-loss breaker sums these numbers.
+    /// Closes the row for a position the exchange no longer has, at the exchange's realised
+    /// P&amp;L, since a price estimate understates liquidation losses.
     /// </summary>
     private async Task SettleVanishedPositionAsync(
         BotTrade trade, OkxInstrument instrument, string positionSide, string reason,
@@ -551,9 +498,7 @@ public sealed class OkxOrderEngine(
                 trade.Id);
         }
 
-        // The history row must be this position's: matching open price (within 0.1%) and not
-        // settled before this position opened. Otherwise the trade would be closed at another
-        // trade's price. OpenedAt is used because there is no close of our own yet.
+        // The history row must be this position's: open price within 0.1%, settled after it opened.
         var settledBeforeOpen =
             history?.UpdatedAt is { } settled && settled < trade.OpenedAt;
 
@@ -592,8 +537,7 @@ public sealed class OkxOrderEngine(
             return;
         }
 
-        // No attributable history. The row still has to close or it is retried forever; the
-        // _UNCONFIRMED reason marks the number as a placeholder.
+        // Close anyway or it is retried forever; _UNCONFIRMED marks the P&L as a placeholder.
         log.LogError(
             "[OKX] Trade {Id} has no position on {InstId} and no history entry that can be " +
             "attributed to it ({Why}). Closing at the entry price with zero P&L so it stops being " +
@@ -626,7 +570,7 @@ public sealed class OkxOrderEngine(
 
         var algoId = trade.ExitAlgoId;
 
-        // A live position with no exchange-side guard (the arm failed at entry): re-arm it.
+        // No exchange-side guard (the arm failed at entry): re-arm it.
         if (string.IsNullOrEmpty(algoId))
         {
             var positionSide = trade.Side == "SHORT" ? "short" : "long";
@@ -738,8 +682,7 @@ public sealed class OkxOrderEngine(
             trade.ExitAlgoId = null;
         }
 
-        // The exchange's position is the source of truth; it can differ from the row after a
-        // manual close, a liquidation or another bot on the same key.
+        // The exchange's position is the source of truth, not the row.
         var position = await trading.GetPositionAsync(instrument.InstId, positionSide, ct);
 
         if (position is null)
@@ -769,7 +712,6 @@ public sealed class OkxOrderEngine(
             contracts = reduced;
         }
 
-        // Opposite side, reduce-only.
         var exitSide   = positionSide == "long" ? "sell" : "buy";
         var payloadPos = config.IsHedgeMode ? positionSide : null;
 
@@ -779,8 +721,7 @@ public sealed class OkxOrderEngine(
         var fill       = await trading.WaitForFillAsync(instrument.InstId, orderId, ct);
         var closedBase = fill.FilledContracts * instrument.ContractValue;
 
-        // A partial close keeps the trade OPEN with the remainder and re-arms its OCO,
-        // since the OCO was cancelled above.
+        // A partial close keeps the remainder OPEN and re-arms the OCO cancelled above.
         if (fill.FilledContracts < contracts)
         {
             var residualBase = trade.Quantity - closedBase;
@@ -810,7 +751,7 @@ public sealed class OkxOrderEngine(
         }
         catch (Exception ex)
         {
-            // The row stays OPEN (the safe direction); log what is needed to fix it by hand.
+            // The row stays OPEN, the safe direction.
             log.LogCritical(ex,
                 "[OKX] CLOSED BUT NOT RECORDED — trade {Id} was closed by order {OrdId} at {Price} " +
                 "(P&L {Pnl}), and the bot_trades update failed. The row still reads OPEN. " +
@@ -829,14 +770,8 @@ public sealed class OkxOrderEngine(
     }
 
     /// <summary>
-    /// Replaces the derived P&amp;L with the exchange's realised figure, which includes
-    /// funding that the price-and-fee arithmetic cannot see. Best-effort: on any doubt the
-    /// derived figure is kept and the log says funding is excluded.
-    ///
-    /// positions-history returns the most recent SETTLED row, which right after a close is
-    /// often the previous position's. Three checks guard against crediting the wrong trade:
-    /// matching open price, settlement not before this close, and a gap small enough to be
-    /// funding for this hold time.
+    /// Replaces the derived P&amp;L with the exchange's realised figure (includes funding),
+    /// only when the latest history row provably belongs to this trade.
     /// </summary>
     private async Task ReconcileRealisedPnlAsync(
         BotTrade trade, OkxInstrument instrument, string positionSide, CancellationToken ct)
@@ -892,9 +827,7 @@ public sealed class OkxOrderEngine(
             return;
         }
 
-        // Check 2: a row that settled before this position closed is an earlier position.
-        // Price alone is not enough, since a re-entry can land at nearly the same price.
-        // The tolerance is for clock skew only.
+        // Check 2: settled before this close means an earlier position (a re-entry can match price).
         if (trade.ClosedAt is { } closedAt && history.UpdatedAt is { } settledAt)
         {
             var skew = TimeSpan.FromSeconds(30);
@@ -917,8 +850,7 @@ public sealed class OkxOrderEngine(
         var derived = trade.PnlUsd ?? 0m;
         var delta   = realised - derived;
 
-        // Check 3: the gap must be plausible as funding plus fee rounding. Funding scales with
-        // hold time, so the bound does too: 5 bps flat plus 10 bps per hour.
+        // Check 3: the gap must be plausible as funding: 5 bps flat plus 10 bps per hour held.
         var heldHours = Math.Max(0, (DateTime.UtcNow - trade.OpenedAt).TotalHours);
         var bound     = trade.NotionalUsd * (0.0005m + 0.0010m * (decimal)heldHours);
 
@@ -950,11 +882,7 @@ public sealed class OkxOrderEngine(
             trade.Id, realised, derived, delta);
     }
 
-    /// <summary>
-    /// Writes an exit onto the trade. Shared by bot-driven closes and exchange-driven ones,
-    /// so both are accounted for identically. P&amp;L is signed by side; fees are already USD
-    /// on a linear perp. Funding is not included here (see <see cref="ReconcileRealisedPnlAsync"/>).
-    /// </summary>
+    /// <summary>Writes an exit onto the trade, for bot and exchange closes alike; excludes funding.</summary>
     private static void ApplyExit(
         BotTrade trade, decimal closedBase, decimal exitPrice, decimal exitFeeUsd,
         string? orderId, string reason)

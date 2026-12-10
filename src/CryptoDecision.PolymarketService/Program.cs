@@ -20,17 +20,12 @@ try
 
     builder.Services.Configure<PolymarketOptions>(builder.Configuration.GetSection(PolymarketOptions.Section));
 
-    // Fail at startup rather than on the first order: a bad stake or an unreachable
-    // price level is a configuration bug, and discovering it mid-match is worse.
+    // Fail at startup, not mid-match on the first order.
     var settings = builder.Configuration.GetSection(PolymarketOptions.Section).Get<PolymarketOptions>() ?? new PolymarketOptions();
     settings.Validate();
 
-    // Polymarket rate-limits by IP and all three hosts are read on every cycle, so each
-    // client gets a timeout short enough that a hung call cannot stall the scan loop.
-    //
-    // Compression is mandatory: Gamma answers /events pages over 50 with 406
-    // {"error":"gzip_required"}, and the scan asks for 100. HttpClient does not negotiate
-    // encoding on its own, so the handler has to opt in.
+    // Short timeouts so a hung call cannot stall the scan loop. Compression is required:
+    // Gamma answers /events pages over 50 with 406 {"error":"gzip_required"}.
     static void Compressed(IHttpClientBuilder b) =>
         b.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
         {

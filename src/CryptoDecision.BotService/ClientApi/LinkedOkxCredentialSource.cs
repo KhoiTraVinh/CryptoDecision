@@ -4,19 +4,15 @@ using CryptoDecision.Shared.Bot;
 namespace CryptoDecision.BotService.ClientApi;
 
 /// <summary>
-/// Signs with the key linked through the app for this process's account, read from
-/// <c>client_link</c>.
-///
-/// Deliberately never falls back to Okx__ApiKey: a silent fallback would trade the
-/// operator's own account the moment a customer unlinks. No link means no trading.
+/// Signs with this account's app-linked key from <c>client_link</c>. Never falls back to
+/// Okx__ApiKey: an unlink must stop trading, not switch to the operator's account.
 /// </summary>
 public sealed class LinkedOkxCredentialSource(
     ClientLinkStore store,
     BotAccount account,
     ILogger<LinkedOkxCredentialSource> log) : IOkxCredentialSource
 {
-    // Cached briefly to keep the order path off the database. The TTL is also how long an
-    // unlink made in another process can take to apply here.
+    // Keeps the order path off the database; also how long an unlink elsewhere takes to apply.
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(15);
 
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -77,10 +73,7 @@ public sealed class LinkedOkxCredentialSource(
             ? "the app-linked key — none linked, so no orders can be placed"
             : $"the app-linked key {ClientLinkStore.Mask(_cached.ApiKey)}";
 
-    /// <summary>
-    /// Forces the next read to hit the database, so a re-link or unlink in this process takes
-    /// effect immediately.
-    /// </summary>
+    /// <summary>Forces the next read to hit the database.</summary>
     public void Invalidate() => _loadedAt = DateTime.MinValue;
 
     public async Task PrimeAsync(CancellationToken ct)

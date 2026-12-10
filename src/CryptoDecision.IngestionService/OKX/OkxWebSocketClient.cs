@@ -11,13 +11,8 @@ using Microsoft.Extensions.Options;
 namespace CryptoDecision.IngestionService.OKX;
 
 /// <summary>
-/// OKX v5 public WebSocket client.
-/// Extends ExchangeWebSocketClient (Template Method) — only subscription, ping, and message processing differ.
-///
-/// OKX heartbeat protocol (application-level, not WS ping frames):
-///   - Server sends {"event":"ping"} if no message for 30s
-///   - Client must respond {"op":"pong"}
-///   - Client should also proactively send {"op":"ping"} every 25s
+/// OKX v5 public client. Heartbeat is app-level text: "ping" every 25s (OKX drops a socket
+/// idle for 30s), and a server {"event":"ping"} is answered with "pong".
 /// </summary>
 public sealed class OkxWebSocketClient(
     OkxTradeChannel tradeChannel,
@@ -41,13 +36,12 @@ public sealed class OkxWebSocketClient(
 
     protected override void ConfigureWebSocket(ClientWebSocket ws)
     {
-        ws.Options.KeepAliveInterval = TimeSpan.Zero; // OKX uses app-level heartbeat
+        ws.Options.KeepAliveInterval = TimeSpan.Zero;
     }
 
     protected override async Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct)
     {
-        // Built per connection rather than cached: a reconnect after a config
-        // reload then subscribes to what is configured now, not at process start.
+        // Built per connection, so a reconnect picks up reloaded config.
         var args = string.Join(",", subscription.Value.OkxInstIds
             .Select(id => $"{{\"channel\":\"trades\",\"instId\":\"{id}\"}}"));
 
@@ -78,7 +72,6 @@ public sealed class OkxWebSocketClient(
         {
             var root = doc.RootElement;
 
-            // Handle server ping: {"event":"ping"} → respond pong
             if (root.TryGetProperty("event", out var evtEl))
             {
                 var evt = evtEl.GetString();

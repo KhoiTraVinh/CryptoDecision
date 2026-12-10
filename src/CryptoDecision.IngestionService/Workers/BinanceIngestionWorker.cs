@@ -3,11 +3,7 @@ using CryptoDecision.IngestionService.Channels;
 
 namespace CryptoDecision.IngestionService.Workers;
 
-/// <summary>
-/// Top-level worker that owns the Binance WebSocket connection lifecycle.
-/// Runs the reconnect loop indefinitely until shutdown is signalled.
-/// Publishes channel fill metrics every 30s for monitoring.
-/// </summary>
+/// <summary>Runs the Binance WebSocket, logs channel depth every 30s, completes channels on shutdown.</summary>
 public sealed class BinanceIngestionWorker(
     BinanceWebSocketClient wsClient,
     TradeChannel tradeChannel,
@@ -18,13 +14,12 @@ public sealed class BinanceIngestionWorker(
     {
         logger.LogInformation("BinanceIngestionWorker starting");
 
-        // Telemetry loop runs in background while WebSocket runs in foreground
         var metricsTask = ReportMetricsAsync(stoppingToken);
         var wsTask      = wsClient.RunAsync(stoppingToken);
 
         await Task.WhenAll(wsTask, metricsTask);
 
-        // Signal channel completion so downstream workers drain and exit cleanly
+        // Lets the downstream publishers drain and exit.
         tradeChannel.Writer.TryComplete();
         klineChannel.Writer.TryComplete();
 

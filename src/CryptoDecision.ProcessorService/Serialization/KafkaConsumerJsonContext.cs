@@ -3,10 +3,7 @@ using CryptoDecision.ProcessorService.Models;
 
 namespace CryptoDecision.ProcessorService.Serialization;
 
-/// <summary>
-/// Source generator context for Kafka Consumer messages.
-/// Eliminates reflection overhead when consuming data batches from Kafka.
-/// </summary>
+/// <summary>Source-generated JSON context for consumed Kafka batches.</summary>
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(TradeBatch))]
 [JsonSerializable(typeof(KlineBatch))]

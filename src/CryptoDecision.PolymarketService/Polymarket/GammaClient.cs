@@ -1,12 +1,10 @@
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.PolymarketService.Polymarket;
 
-/// <summary>
-/// Gamma is Polymarket's public catalogue - no key, no auth. This bot asks it which esports
-/// match markets are open right now and how much has traded through them.
-/// </summary>
+/// <summary>Gamma, Polymarket's public catalogue: which esports match markets are open, and their volume.</summary>
 public sealed class GammaClient(
     HttpClient http,
     IOptions<PolymarketOptions> options,
@@ -14,17 +12,11 @@ public sealed class GammaClient(
 {
     private readonly PolymarketOptions _opt = options.Value;
 
-    /// <summary>
-    /// Market kinds that are not a match/map/series winner. Their prices mean something else,
-    /// so a 1c ask on a handicap line is not the same bet.
-    /// </summary>
+    /// <summary>Side-market kinds; a 1c ask on a handicap line is not the same bet as on a winner.</summary>
     private static readonly string[] ExcludedKinds =
         ["handicap", "over/under", "total rounds", "total maps", "games total", "correct score", "o/u", "spread"];
 
-    /// <summary>
-    /// Whether an outcome label is a Yes/No or Over/Under leg rather than a team name — what
-    /// separates a match winner from a side market.
-    /// </summary>
+    /// <summary>Yes/No or Over/Under labels mark a side market; a winner market has two team names.</summary>
     private static bool IsBinaryLabel(string outcome) =>
         outcome.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
         outcome.Equals("no", StringComparison.OrdinalIgnoreCase) ||
@@ -41,9 +33,8 @@ public sealed class GammaClient(
     ];
 
     /// <summary>
-    /// The canonical game for a market: question prefix first, event tags second, raw prefix
-    /// if neither matches. The prefix wins because events are sometimes mis-tagged; tags only
-    /// matter for tournament-named markets whose question does not name the game.
+    /// Canonical game: question prefix, then event tags, then the raw prefix. The prefix wins
+    /// because events are sometimes mis-tagged.
     /// </summary>
     private static string ResolveGame(string question, IReadOnlyList<(int Id, string Label)> tags)
     {
@@ -60,7 +51,6 @@ public sealed class GammaClient(
         return prefix;
     }
 
-    /// <summary>The tags on an event (id and label), where Gamma records the competition.</summary>
     private static IReadOnlyList<(int Id, string Label)> EventTags(JsonElement ev)
     {
         if (!ev.TryGetProperty("tags", out var tags) || tags.ValueKind != JsonValueKind.Array) return [];
@@ -89,16 +79,13 @@ public sealed class GammaClient(
         return found;
     }
 
-    /// <summary>Counters for one scan. A class rather than ref parameters, which async forbids.</summary>
+    /// <summary>Skip counters for one scan; a class because async methods cannot take refs.</summary>
     private sealed class Skipped
     {
         public int Kind, Volume, Window, Game;
     }
 
-    /// <summary>
-    /// Every open esports market worth watching. related_tags=true pulls the children of the
-    /// Esports tag without enumerating them.
-    /// </summary>
+    /// <summary>Open esports markets worth watching. related_tags=true includes the Esports child tags.</summary>
     public async Task<IReadOnlyList<EsportsMarket>> FetchMarketsAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
@@ -134,10 +121,6 @@ public sealed class GammaClient(
 
     private EsportsMarket? Map(JsonElement m, IReadOnlyList<(int Id, string Label)> leagues, DateTimeOffset now, Skipped skipped)
     {
-        ref var skippedKind = ref skipped.Kind;
-        ref var skippedVolume = ref skipped.Volume;
-        ref var skippedWindow = ref skipped.Window;
-        ref var skippedGame = ref skipped.Game;
         if (Bool(m, "closed") == true) return null;
         if (Bool(m, "active") == false) return null;
         if (Bool(m, "enableOrderBook") == false) return null;
@@ -150,46 +133,37 @@ public sealed class GammaClient(
         var outcomes = JsonArrayOfStrings(m, "outcomes");
         var tokenIds = JsonArrayOfStrings(m, "clobTokenIds");
 
-        // A mismatch means we cannot say which token is which outcome. Never guess.
+        // A mismatch means we cannot say which token is which outcome.
         if (tokenIds.Count == 0 || tokenIds.Count != outcomes.Count) return null;
 
-        // Two outcomes only, so the other side is the complement.
         if (tokenIds.Count != 2) return null;
 
-        string? game;
-
+        if (IsBinaryLabel(outcomes[0]) || IsBinaryLabel(outcomes[1]))
         {
-            // A winner market's outcomes are two team names; side markets carry Yes/No or
-            // Over/Under. This catches tournament-named matches a prefix list would miss.
-            if (IsBinaryLabel(outcomes[0]) || IsBinaryLabel(outcomes[1]))
-            {
-                skippedKind++;
-                return null;
-            }
-
-            var lower = question.ToLowerInvariant();
-            if (ExcludedKinds.Any(k => lower.Contains(k)))
-            {
-                skippedKind++;
-                return null;
-            }
-
-            game = ResolveGame(question, leagues);
+            skipped.Kind++;
+            return null;
         }
 
-        // The Esports tag admits every title Polymarket lists; only configured games are
-        // played. Applied to the resolved game (prefix or tags), not the raw prefix, so an
-        // unrecognised game is dropped rather than silently using fallback thresholds.
+        var lower = question.ToLowerInvariant();
+        if (ExcludedKinds.Any(k => lower.Contains(k)))
+        {
+            skipped.Kind++;
+            return null;
+        }
+
+        var game = ResolveGame(question, leagues);
+
+        // Filter on the resolved game, so an unrecognised one is dropped instead of using fallback thresholds.
         if (_opt.Games.Length > 0 && !_opt.Games.Contains(game, StringComparer.OrdinalIgnoreCase))
         {
-            skippedGame++;
+            skipped.Game++;
             return null;
         }
 
         var volume = Dec(m, "volumeNum") ?? Dec(m, "volume") ?? 0m;
         if (volume < _opt.MinVolumeUsd)
         {
-            skippedVolume++;
+            skipped.Volume++;
             return null;
         }
 
@@ -200,7 +174,7 @@ public sealed class GammaClient(
 
             if (minutesLeft < _opt.MinMinutesToEnd || minutesLeft > _opt.MaxHoursToEnd * 60)
             {
-                skippedWindow++;
+                skipped.Window++;
                 return null;
             }
         }
@@ -213,9 +187,8 @@ public sealed class GammaClient(
     }
 
     /// <summary>
-    /// Reads one page of events and maps it in place, returning how many events it held.
-    /// Mapping happens inside the JsonDocument's scope so the page is never cloned onto the
-    /// heap — large pages can exceed the container's memory limit.
+    /// Maps one page of events in place and returns its event count. Mapped inside the
+    /// JsonDocument scope so large pages are never cloned (memory limit).
     /// </summary>
     private async Task<int> ReadPageAsync(
         string url, List<EsportsMarket> results, DateTimeOffset now, Skipped skipped, CancellationToken ct)
@@ -233,7 +206,7 @@ public sealed class GammaClient(
             if (!ev.TryGetProperty("markets", out var markets) || markets.ValueKind != JsonValueKind.Array)
                 continue;
 
-            // Competition lives on the event, not the market, so it is read once here.
+            // Tags live on the event, not the market.
             var leagues = EventTags(ev);
 
             foreach (var m in markets.EnumerateArray())
@@ -246,7 +219,7 @@ public sealed class GammaClient(
         return page.GetArrayLength();
     }
 
-    // -- Gamma returns some fields as JSON-encoded strings; read both shapes. ---
+    // Gamma returns some fields as JSON-encoded strings; read both shapes.
 
     private static IReadOnlyList<string> JsonArrayOfStrings(JsonElement parent, string name)
     {
@@ -265,7 +238,7 @@ public sealed class GammaClient(
             }
             catch (JsonException)
             {
-                // A market we cannot map is a market we skip.
+                // Unmappable market: skipped.
             }
         }
 
@@ -284,8 +257,8 @@ public sealed class GammaClient(
         return v.ValueKind switch
         {
             JsonValueKind.Number => v.TryGetDecimal(out var d) ? d : null,
-            JsonValueKind.String => decimal.TryParse(v.GetString(), System.Globalization.NumberStyles.Any,
-                System.Globalization.CultureInfo.InvariantCulture, out var s) ? s : null,
+            JsonValueKind.String => decimal.TryParse(v.GetString(), NumberStyles.Any,
+                CultureInfo.InvariantCulture, out var s) ? s : null,
             _ => null,
         };
     }
@@ -293,7 +266,7 @@ public sealed class GammaClient(
     private static DateTimeOffset? Date(JsonElement p, string name)
     {
         var s = Str(p, name);
-        return DateTimeOffset.TryParse(s, System.Globalization.CultureInfo.InvariantCulture,
-            System.Globalization.DateTimeStyles.AdjustToUniversal, out var d) ? d : null;
+        return DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture,
+            DateTimeStyles.AdjustToUniversal, out var d) ? d : null;
     }
 }

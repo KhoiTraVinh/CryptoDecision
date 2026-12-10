@@ -1,13 +1,6 @@
 namespace CryptoDecision.ProcessorService.Kafka;
 
-/// <summary>
-/// Pluggable deserialization strategy for Kafka messages.
-/// Eliminates typeof(T) type dispatch in KafkaConsumerBase (OCP fix).
-///
-/// Interview point: each consumer type gets its own deserializer —
-/// adding a new message schema = one new IMessageDeserializer implementation.
-/// The consumer base class never changes.
-/// </summary>
+/// <summary>Deserializes one Kafka message type; one implementation per schema.</summary>
 public interface IMessageDeserializer<TMessage> where TMessage : class
 {
     TMessage? Deserialize(string json);

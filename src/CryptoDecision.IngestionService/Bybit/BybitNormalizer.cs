@@ -5,12 +5,7 @@ using CryptoDecision.IngestionService.Normalization;
 
 namespace CryptoDecision.IngestionService.Bybit;
 
-/// <summary>
-/// Adapter: converts Bybit v5 wire-format trade records into the internal Trade model.
-///
-/// Side mapping: "Buy"  = taker is buying  → IsBuyerMaker = false
-///               "Sell" = taker is selling  → IsBuyerMaker = true
-/// </summary>
+/// <summary>Bybit v5 trade to <see cref="Trade"/>. Taker "Sell" means the buyer was the maker.</summary>
 public sealed class BybitNormalizer : ITradeNormalizer<BybitTrade>
 {
     public Trade Normalize(BybitTrade t)

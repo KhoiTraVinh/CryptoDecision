@@ -4,10 +4,7 @@ using CryptoDecision.Shared.Signals;
 
 namespace CryptoDecision.BotService.Bot;
 
-/// <summary>
-/// Resolves ITradingStrategy by name and delegates to it. Also supplies the live price from
-/// the venue orders go to, and applies the hold-time exits that are common to all strategies.
-/// </summary>
+/// <summary>Delegates to strategies by name, supplies the live price and applies hold-time exits.</summary>
 public sealed class StrategyEvaluator
 {
     private readonly IReadOnlyDictionary<string, ITradingStrategy> _strategies;
@@ -15,10 +12,7 @@ public sealed class StrategyEvaluator
     private readonly IOrderEngine _orderEngine;
     private readonly ILogger<StrategyEvaluator> _log;
 
-    /// <summary>
-    /// Strategy names already reported as owning open positions with no implementation.
-    /// Reported once each rather than every cycle.
-    /// </summary>
+    // Unregistered strategies with open positions, so each is reported once.
     private readonly HashSet<string> _orphanedStrategiesReported =
         new(StringComparer.OrdinalIgnoreCase);
 
@@ -38,10 +32,7 @@ public sealed class StrategyEvaluator
             string.Join(", ", _strategies.Keys));
     }
 
-    /// <summary>
-    /// The exit geometry a named strategy will place, or null when it is not registered or
-    /// expresses none. Used by the startup risk gate.
-    /// </summary>
+    /// <summary>The exit geometry a strategy will place, or null when unregistered or undeclared.</summary>
     public StrategyRiskProfile? DescribeRisk(string strategy, BotOptions opts) =>
         _strategies.TryGetValue(strategy, out var impl) ? impl.DescribeRisk(opts) : null;
 
@@ -63,8 +54,7 @@ public sealed class StrategyEvaluator
         var ctx      = new StrategyContext(opts, currentPrice);
         var decision = await impl.EvaluateEntryAsync(ctx, ct);
 
-        // Drop SHORT signals the venue cannot fill here, at Information level, rather than
-        // letting the order engine refuse each one as an error.
+        // Drop unfillable SHORTs here rather than have the engine refuse each as an error.
         if (decision.Pass && decision.Side == "SHORT" && !_orderEngine.SupportsShort(opts))
         {
             _log.LogInformation(
@@ -78,23 +68,17 @@ public sealed class StrategyEvaluator
         return decision;
     }
 
-    /// <param name="clockTrusted">
-    /// False when the wall clock jumped between cycles. The timeout is skipped while false;
-    /// price-based exits are unaffected. See <see cref="BotStateService.TouchEval"/>.
-    /// </param>
+    /// <param name="clockTrusted">False after a wall-clock jump; the timeout is skipped, price exits are not.</param>
     public async Task<ExitDecision> EvaluateExitAsync(
         BotTrade trade, decimal currentPrice, BotOptions opts, bool clockTrusted = true,
         CancellationToken ct = default)
     {
         var held = DateTime.UtcNow - trade.OpenedAt;
 
-        // Hold limit, keyed on the entry path: news-print entries get HighVolumeMaxHoldMinutes
-        // (reversal legs HighVolumeReversalMaxHoldMinutes) and close as HV_TIMEOUT; everything
-        // else gets MaxHoldMinutes. A 0 on either news-print knob falls back to the next one.
+        // Hold limit by entry path; a 0 on an HV knob falls back to the next one.
         _strategies.TryGetValue(trade.Strategy, out var impl);
 
-        var isWave  = EntryPaths.IsWaiver(trade.EntryPath);
-
+        var isWave     = EntryPaths.IsHighVolume(trade.EntryPath);
         var isReversal = string.Equals(trade.EntryPath, EntryPaths.HighVolumeReversal, StringComparison.Ordinal);
 
         var waveHold = isReversal && opts.HighVolumeReversalMaxHoldMinutes > 0
@@ -126,8 +110,7 @@ public sealed class StrategyEvaluator
                 trade.Id, held.TotalMinutes, maxHold);
         }
 
-        // A position whose strategy is not registered has no stop or target evaluated, since
-        // those live in the strategy. Reported once per name, at Error.
+        // Stop and target live in the strategy, so an unregistered one leaves only the timeout.
         if (impl is null)
         {
             if (_orphanedStrategiesReported.Add(trade.Strategy))

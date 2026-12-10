@@ -4,19 +4,8 @@ using CryptoDecision.Shared.Signals;
 namespace CryptoDecision.BotService.Bot;
 
 /// <summary>
-/// Sends each order to the engine that should handle it.
-///
-/// Entries follow the current configuration; exits follow the trade. That
-/// asymmetry is the whole reason this class exists. <c>paper_mode</c> lives in
-/// bot_config and can be flipped at any moment, including while
-/// positions are open — and an exit routed by the current setting instead of by
-/// the trade's own record would simulate the close of a real position (leaving
-/// coins sitting on the exchange with the bot believing it had sold them), or
-/// try to sell coins for a trade that was only ever imaginary.
-///
-/// So <see cref="OpenPositionAsync"/> reads <see cref="BotStateService.Options"/>,
-/// and <see cref="CloseTradeAsync"/> reads <see cref="BotTrade.Mode"/> and
-/// <see cref="BotTrade.Exchange"/>. A position always closes where it opened.
+/// Routes entries by the current config and exits by the trade's own mode and exchange, so
+/// flipping paper_mode with positions open never closes one on the wrong engine.
 /// </summary>
 public sealed class RoutingOrderEngine(
     BotStateService  state,
@@ -46,11 +35,7 @@ public sealed class RoutingOrderEngine(
             && okx.SupportsShort(opts);
     }
 
-    /// <summary>
-    /// Routed by the trade, like <see cref="CloseTradeAsync"/> — asking the current
-    /// configuration whether a position was closed elsewhere would check the wrong
-    /// venue the moment paper_mode changes.
-    /// </summary>
+    /// <summary>Routed by the trade, like <see cref="CloseTradeAsync"/>.</summary>
     public Task<BotTrade?> ReconcileAsync(BotTrade trade, CancellationToken ct)
     {
         if (!trade.IsLive)

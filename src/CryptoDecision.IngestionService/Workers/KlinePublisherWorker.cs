@@ -4,11 +4,7 @@ using CryptoDecision.IngestionService.Models;
 
 namespace CryptoDecision.IngestionService.Workers;
 
-/// <summary>
-/// Reads klines from the channel and publishes each candle directly to Kafka.
-/// Klines are low-volume (1/sec per symbol) so no batching needed.
-/// Only publishes closed candles to avoid updating the same partition repeatedly.
-/// </summary>
+/// <summary>Publishes each closed 1m kline to Kafka, unbatched (one per minute per symbol).</summary>
 public sealed class KlinePublisherWorker(
     KlineChannel channel,
     KafkaProducerService producer,
@@ -20,7 +16,6 @@ public sealed class KlinePublisherWorker(
 
         await foreach (var kline in channel.Reader.ReadAllAsync(stoppingToken))
         {
-            // Skip interim ticks; only publish when candle is finalized
             if (!kline.IsClosed) continue;
 
             var batch = new KlineBatch(

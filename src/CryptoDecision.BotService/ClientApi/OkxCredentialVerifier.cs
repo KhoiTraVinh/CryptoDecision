@@ -6,13 +6,8 @@ namespace CryptoDecision.BotService.ClientApi;
 public sealed record OkxKeyCheck(bool Ok, string? Permissions, string? Uid, string? Error);
 
 /// <summary>
-/// Checks a customer-supplied OKX key by reading /api/v5/account/config with it.
-///
-/// Deliberately not built on <see cref="Exchanges.OkxSignedClient"/>: that client signs
-/// with the credentials in configuration — the account the bot already trades — and it
-/// sits on the live order path. Verifying somebody else's key is a different job, and
-/// threading "sign with these instead" through the trading client would put a parameter
-/// on every signed call whose only safe value is null.
+/// Checks a customer-supplied OKX key by reading /api/v5/account/config with it. Kept off
+/// <see cref="Exchanges.OkxSignedClient"/>, which signs for the traded account on the order path.
 /// </summary>
 public sealed class OkxCredentialVerifier(
     OkxReadClient okx,
@@ -38,8 +33,7 @@ public sealed class OkxCredentialVerifier(
             uid  = first.TryGetProperty("uid",  out var u) ? u.GetString() : null;
         }
 
-        // The whole point of verifying before storing: a read-only key authenticates
-        // perfectly and then fails at the first order, hours later, with nobody watching.
+        // A read-only key authenticates fine, then fails at the first order.
         if (perm is null || !perm.Contains("trade", StringComparison.OrdinalIgnoreCase))
         {
             return new OkxKeyCheck(false, perm, uid,
@@ -47,9 +41,7 @@ public sealed class OkxCredentialVerifier(
               + "Create a new key with both ticked — leave Withdraw off.");
         }
 
-        // Not a hard failure: OKX has never returned withdraw here for a key made the way
-        // the app asks, so refusing outright would most likely mean refusing a good key
-        // over a field we misread. Loud in the log is the right weight.
+        // Warn, don't refuse: a withdraw flag here is more likely a misread than a bad key.
         if (perm.Contains("withdraw", StringComparison.OrdinalIgnoreCase))
         {
             log.LogWarning(

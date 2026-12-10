@@ -1,5 +1,4 @@
 using Npgsql;
-using NpgsqlTypes;
 
 namespace CryptoDecision.Shared.Signals;
 
@@ -17,10 +16,7 @@ public sealed record SignalRecord(
 /// <summary>How much of the table is labelled, and over what span.</summary>
 public sealed record OutcomeCoverage(int Decided, int Pending, DateTime? First, DateTime? Last)
 {
-    /// <summary>
-    /// Below this many decided signals (and seven days of span), statistics describe one
-    /// market regime rather than the rule. A floor, not a target.
-    /// </summary>
+    /// <summary>Below this many decided signals (or seven days), statistics describe one regime.</summary>
     public const int MinimumForStatistics = 200;
 
     public bool Sufficient => Decided >= MinimumForStatistics
@@ -29,9 +25,8 @@ public sealed record OutcomeCoverage(int Decided, int Pending, DateTime? First, 
 }
 
 /// <summary>
-/// Reads and writes signal_outcomes: every signal the strategy made and what the market did
-/// next. Every method is safe to call twice — writes are idempotent on the natural key, and
-/// labelling only moves a row from unresolved to resolved.
+/// Reads and writes signal_outcomes: every signal and what the market did next. All methods
+/// are idempotent.
 /// </summary>
 public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
 {
@@ -39,26 +34,21 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
     public static DateTime BucketOf(DateTime utc) =>
         Buckets.FloorUtc(utc);
 
-    // ── Write path (BotService) ───────────────────────────────────────────────
-
     /// <summary>
-    /// Records an actionable signal, or returns the id already recorded for this bucket.
-    /// The strategy re-proposes the same bucket every cycle until the next bar closes, so
-    /// ON CONFLICT DO NOTHING keeps the first proposal.
+    /// Records an actionable signal, or returns the id already recorded for this bucket
+    /// (the first proposal in a bucket wins).
     /// </summary>
     public async Task<long?> RecordSignalAsync(SignalRecord r, CancellationToken ct = default)
     {
         const string sql = """
             INSERT INTO signal_outcomes (
                 symbol, side, strategy, bucket_start, signal_at,
-                aggregate_z, aggregate_ofi, agreeing_venues, participating_venues,
-                excluded_venues, dispersion_bps, atr_pct, signal_price,
-                stop_pct, target_pct, reward_risk, venue_votes, trigger_value)
+                aggregate_ofi, participating_venues, atr_pct, signal_price,
+                stop_pct, target_pct, reward_risk, trigger_value)
             VALUES (
                 @symbol, @side, @strategy, @bucket, @signalAt,
-                @z, @ofi, @agree, @part,
-                @excluded, @disp, @atr, @price,
-                @stopPct, @targetPct, @rr, @votes, @trigger)
+                @ofi, @part, @atr, @price,
+                @stopPct, @targetPct, @rr, @trigger)
             ON CONFLICT (symbol, side, bucket_start, strategy) DO NOTHING
             RETURNING id
             """;
@@ -74,31 +64,20 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
             cmd.Parameters.AddWithValue("strategy", r.Strategy);
             cmd.Parameters.AddWithValue("bucket",   r.BucketStart);
             cmd.Parameters.AddWithValue("signalAt", r.SignalAt);
-            cmd.Parameters.AddWithValue("z",        (decimal)flow.AggregateZ);
-            cmd.Parameters.AddWithValue("ofi",      (decimal)flow.AggregateOfi);
-            cmd.Parameters.AddWithValue("agree",    (short)flow.AgreeingVenues);
-            cmd.Parameters.AddWithValue("part",     (short)flow.ParticipatingVenues);
-            // NULL, not 0: no current rule scores venues, so "excluded" was never measured.
-            cmd.Parameters.AddWithValue("excluded", DBNull.Value);
-            cmd.Parameters.AddWithValue("disp",     (decimal)flow.DispersionBps);
+            cmd.Parameters.AddWithValue("ofi",      (decimal)flow.Ofi);
+            cmd.Parameters.AddWithValue("part",     (short)flow.Venues);
             cmd.Parameters.AddWithValue("atr",      (decimal)geo.AtrPctUsed);
             cmd.Parameters.AddWithValue("price",    r.SignalPrice);
             cmd.Parameters.AddWithValue("stopPct",  geo.StopPct);
             cmd.Parameters.AddWithValue("targetPct", geo.TargetPct);
             cmd.Parameters.AddWithValue("rr",       geo.RewardRisk);
-            // 0 is written as NULL: no rule fires at zero strength, so 0 means "not recorded".
+            // 0 means "not recorded": no trigger fires at zero strength.
             cmd.Parameters.AddWithValue("trigger",
                 flow.TriggerValue != 0.0 ? (decimal)flow.TriggerValue : DBNull.Value);
-            // NULL: no current rule produces a per-venue breakdown.
-            cmd.Parameters.Add(new NpgsqlParameter("votes", NpgsqlDbType.Jsonb)
-            {
-                Value = DBNull.Value,
-            });
 
             if (await cmd.ExecuteScalarAsync(ct) is long inserted) return inserted;
         }
 
-        // Conflict: the bucket is already recorded; return the existing id.
         const string existing = """
             SELECT id FROM signal_outcomes
             WHERE symbol = @symbol AND side = @side AND strategy = @strategy
@@ -114,10 +93,7 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
         return await find.ExecuteScalarAsync(ct) as long?;
     }
 
-    /// <summary>
-    /// Links the signal to the trade it became. Only filled entries get one, so "signalled
-    /// but never placed" stays visible as its own state.
-    /// </summary>
+    /// <summary>Links the signal to the trade it became (filled entries only).</summary>
     public async Task AttachTradeAsync(long id, long botTradeId, CancellationToken ct = default)
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);
@@ -128,19 +104,10 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    // ── Label path ────────────────────────────────────────────────────────────
-
     /// <summary>
-    /// Resolves every unlabelled signal whose horizon has passed, from the tick stream, in
-    /// one statement. Resolved rows are only revisited when <paramref name="labelVersion"/>
-    /// is raised.
-    ///
-    ///   • Entry is the first OKX print at or after the signal (the venue the bot trades).
-    ///   • Stop and target are the strategy's own percentages from the row.
-    ///   • Both levels are searched independently on ticks; the earlier hit wins.
-    ///   • Nothing after <paramref name="horizonMinutes"/> counts — the hold limit would
-    ///     have closed the position. The limit is passed in so it cannot drift.
-    ///   • A signal whose ticks aged out of retention is EXPIRED, not TIMEOUT.
+    /// Labels every unresolved signal from OKX ticks: entry at the first print after the
+    /// signal, earlier of stop/target wins, nothing past the hold horizon counts.
+    /// Resolved rows are revisited only when <paramref name="labelVersion"/> is raised.
     /// </summary>
     public async Task<int> LabelAsync(
         string symbol, int horizonMinutes, int labelVersion = 1, CancellationToken ct = default)
@@ -190,9 +157,7 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
                        AND ((l.side = 'LONG'  AND t.price >= l.target_price)
                          OR (l.side = 'SHORT' AND t.price <= l.target_price))
                      ORDER BY t.trade_time ASC LIMIT 1) AS target_at,
-                    -- Where the position stood when the clock ran out, for the R of a
-                    -- timeout. A timeout is not zero: it is whatever the trade was
-                    -- worth when the hold limit closed it.
+                    -- Price at the horizon, for the R of a timeout.
                     (SELECT t.price FROM trades t
                      WHERE t.symbol = @symbol AND t.exchange = 'OKX'
                        AND t.trade_time <= l.signal_at + make_interval(mins => @horizon)
@@ -247,18 +212,13 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
         cmd.Parameters.AddWithValue("symbol",  symbol);
         cmd.Parameters.AddWithValue("horizon", horizonMinutes);
         cmd.Parameters.AddWithValue("version", (short)labelVersion);
-        // A backfill's first pass can have thousands of rows to resolve against millions of ticks.
+        // A backfill can resolve thousands of rows against millions of ticks.
         cmd.CommandTimeout = 300;
 
         return await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    // ── Read path ─────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// How much labelled evidence exists, so a caller can say "not enough yet" instead of
-    /// quoting a win rate from five trades.
-    /// </summary>
+    /// <summary>How much labelled evidence exists for a symbol.</summary>
     public async Task<OutcomeCoverage> GetCoverageAsync(
         string symbol, CancellationToken ct = default)
     {

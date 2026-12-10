@@ -10,12 +10,7 @@ using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.IngestionService.Bybit;
 
-/// <summary>
-/// Bybit v5 public spot WebSocket client.
-/// Extends ExchangeWebSocketClient (Template Method) — only subscription, ping, and message processing differ.
-///
-/// Bybit heartbeat: client sends {"op":"ping"} every 20s.
-/// </summary>
+/// <summary>Bybit v5 public spot client. Heartbeat is an app-level {"op":"ping"} every 20s.</summary>
 public sealed class BybitWebSocketClient(
     BybitTradeChannel tradeChannel,
     BybitNormalizer normalizer,
@@ -25,6 +20,7 @@ public sealed class BybitWebSocketClient(
 {
     private static readonly byte[] PingMsg = Encoding.UTF8.GetBytes("""{"op":"ping"}""");
 
+    // Case-sensitive: "s" (symbol) and "S" (side) are distinct keys.
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = false
@@ -42,7 +38,6 @@ public sealed class BybitWebSocketClient(
 
     protected override async Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct)
     {
-        // Bybit takes the undashed symbol form.
         var symbols = subscription.Value.BybitSymbols.ToArray();
         var args    = string.Join(",", symbols.Select(s => $"\"publicTrade.{s}\""));
         var payload = Encoding.UTF8.GetBytes($"{{\"op\":\"subscribe\",\"args\":[{args}]}}");

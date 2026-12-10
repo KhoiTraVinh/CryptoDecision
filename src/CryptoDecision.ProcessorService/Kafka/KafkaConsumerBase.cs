@@ -6,15 +6,9 @@ using Microsoft.Extensions.Options;
 namespace CryptoDecision.ProcessorService.Kafka;
 
 /// <summary>
-/// Kafka consumer base with at-least-once delivery: offsets are committed manually and only
-/// after successful processing; failures back off exponentially; W3C traceparent is
-/// continued from IngestionService.
-///
-/// On failure the consumer SEEKS back to the failed offset. Merely not committing is not
-/// enough — the fetch position has already advanced, so the next successful commit would
-/// bury the failed message permanently. Redelivery is bounded by
-/// <see cref="ConsumerSettings.MaxDeliveryAttempts"/>; giving up logs the full payload at
-/// Critical so it can be replayed by hand.
+/// At-least-once Kafka consumer: commits only after processing, and on failure seeks back to
+/// the failed offset (the fetch position has already advanced), up to
+/// <see cref="ConsumerSettings.MaxDeliveryAttempts"/>.
 /// </summary>
 public abstract class KafkaConsumerBase<TMessage> : BackgroundService
     where TMessage : class
@@ -49,8 +43,8 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
             BootstrapServers       = _settings.BootstrapServers,
             GroupId                = _settings.GroupId,
             AutoOffsetReset        = AutoOffsetReset.Earliest,
-            EnableAutoCommit       = false,          // we commit manually after DB write
-            MaxPollIntervalMs      = 300_000,        // 5 minutes max between polls
+            EnableAutoCommit       = false,
+            MaxPollIntervalMs      = 300_000,
             SessionTimeoutMs       = 45_000,
             FetchMinBytes          = 1,
             FetchWaitMaxMs         = 500
@@ -100,14 +94,13 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
 
                 if (message is null)
                 {
-                    // Skipped, not retried: it would deserialise to null forever. Logged with
-                    // the payload, since these rows are lost.
+                    // Skipped, not retried: it would deserialise to null forever.
                     _logger.LogError(
                         "Null deserialization on {Topic}[{Partition}]@{Offset} — skipping. The trades " +
                         "in this batch will never be persisted. Payload: {Payload}",
                         cr.Topic, cr.Partition.Value, cr.Offset.Value, cr.Message.Value);
 
-                    consumer.Commit(cr);  // skip poison pill
+                    consumer.Commit(cr);
                     retrying = null;
                     attempts = 0;
                     continue;
@@ -115,9 +108,8 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
 
                 await ProcessAsync(message, cr.Topic, stoppingToken);
 
-                // Commit only after successful processing.
                 consumer.Commit(cr);
-                backoff  = TimeSpan.FromSeconds(1);   // reset on success
+                backoff  = TimeSpan.FromSeconds(1);
                 retrying = null;
                 attempts = 0;
 
@@ -138,7 +130,6 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
             {
                 if (cr is null)
                 {
-                    // Nothing was consumed, so there is nothing to rewind to.
                     _logger.LogError(ex, "Consume loop failed before a message was read — retry in {B}s",
                         backoff.TotalSeconds);
                     await Task.Delay(backoff, stoppingToken);
@@ -158,7 +149,7 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
 
                 if (attempts >= _settings.MaxDeliveryAttempts)
                 {
-                    // Giving up is data loss; the full payload is the only remaining copy.
+                    // Data loss: the logged payload is the only remaining copy.
                     _logger.LogCritical(ex,
                         "Giving up on {Topic}[{P}]@{O} after {Attempts} attempts — COMMITTING PAST IT. " +
                         "These rows will never be persisted. Payload follows so it can be replayed by " +
@@ -178,15 +169,12 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
                     cr.Topic, cr.Partition.Value, cr.Offset.Value,
                     attempts, _settings.MaxDeliveryAttempts, backoff.TotalSeconds);
 
-                // Rewind, so the next Consume returns this message again.
                 try
                 {
                     consumer.Seek(cr.TopicPartitionOffset);
                 }
                 catch (KafkaException seekEx)
                 {
-                    // Partition revoked by a rebalance; the new owner resumes from the last
-                    // commit, which is before this message.
                     _logger.LogWarning(seekEx,
                         "Could not seek back to {Topic}[{P}]@{O}; the partition was most likely " +
                         "reassigned. The new owner resumes from the last commit, which is before " +
@@ -214,15 +202,10 @@ public sealed class ConsumerSettings
     public const string Section = "Kafka";
     public string BootstrapServers { get; set; } = "localhost:9092";
     public string GroupId          { get; set; } = "processor-group";
-    // Empty defaults on purpose: the binder merges array defaults with config values,
-    // producing duplicate topics that librdkafka rejects.
+    // Empty: the binder appends to array defaults, producing duplicate topics.
     public string[] TradeTopics    { get; set; } = [];
     public string[] KlineTopics    { get; set; } = [];
 
-    /// <summary>
-    /// How many times one message is redelivered before the consumer commits past it. Bounded
-    /// because a permanently bad message would otherwise block everything behind it; 10 at the
-    /// capped 60-second backoff outlasts a Postgres restart.
-    /// </summary>
+    /// <summary>Redeliveries before committing past a message; 10 at the 60 s cap outlasts a Postgres restart.</summary>
     public int MaxDeliveryAttempts { get; set; } = 10;
 }

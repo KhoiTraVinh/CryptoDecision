@@ -1,97 +1,57 @@
+using System.Globalization;
+
 namespace CryptoDecision.PolymarketService;
 
-/// <summary>
-/// Everything the esports entry bot needs. Bound from the "Polymarket" configuration
-/// section; every value is overridable with a <c>Polymarket__Name</c> environment
-/// variable, which is how the secrets are expected to arrive.
-/// </summary>
+/// <summary>Esports bot settings, bound from "Polymarket"; each is overridable as <c>Polymarket__Name</c>.</summary>
 public sealed class PolymarketOptions
 {
     public const string Section = "Polymarket";
 
-    // ── Wallet ────────────────────────────────────────────────────────────────
+    // Wallet
 
-    /// <summary>
-    /// Private key of the self-custody wallet. An exchange login cannot sign Polymarket
-    /// orders: the CLOB needs an EIP-712 signature. Supply as <c>Polymarket__PrivateKey</c>;
-    /// never commit it.
-    /// </summary>
+    /// <summary>Self-custody wallet key (the CLOB needs EIP-712 signatures). Never commit it.</summary>
     public string PrivateKey { get; set; } = "";
 
     /// <summary>
-    /// How Polymarket should interpret the signature:
-    ///   0 = EOA              — trade straight from the wallet address
-    ///   1 = POLY_PROXY       — email / Magic link sign-up
-    ///   2 = POLY_GNOSIS_SAFE — browser wallet with a Safe proxy holding the collateral
-    ///   3 = POLY_1271        — Deposit Wallet (ERC-1271); its address is both maker and signer
-    /// If orders are rejected or the preflight balance reads 0, check this and
-    /// <see cref="FunderAddress"/> first.
+    /// 0 = EOA, 1 = POLY_PROXY (email/Magic), 2 = POLY_GNOSIS_SAFE (Safe proxy holds funds),
+    /// 3 = POLY_1271 (Deposit Wallet, both maker and signer). Check with FunderAddress first when orders fail.
     /// </summary>
     public int SignatureType { get; set; } = 2;
 
-    /// <summary>
-    /// The address that holds the USDC and shares — the maker on every order. For type 2,
-    /// the Safe proxy shown on Polymarket's Deposit page; for type 0, leave empty. A wrong
-    /// value signs orders for an account with no money in it.
-    /// </summary>
+    /// <summary>The address holding funds and shares (the maker): the Deposit-page address; empty for type 0.</summary>
     public string FunderAddress { get; set; } = "";
 
-    // ── Safety ────────────────────────────────────────────────────────────────
+    // Safety
 
-    /// <summary>
-    /// When true the bot scans and decides but sends nothing. Turn off only after a
-    /// preflight run shows the right address and a non-zero balance.
-    /// </summary>
+    /// <summary>Scan and decide but send nothing.</summary>
     public bool DryRun { get; set; } = true;
 
-    /// <summary>USD per entry, treated as a ceiling: 20 whole shares at 1c, 6 at 3c ($0.18).</summary>
+    /// <summary>USD per entry, a ceiling: whole shares only (20 at 1c, 6 at 3c).</summary>
     public decimal StakeUsd { get; set; } = 0.20m;
 
-    /// <summary>
-    /// Per-game override of <see cref="StakeUsd"/>, as <c>"Dota 2=5,LoL=5"</c>. Unnamed
-    /// games use <see cref="StakeUsd"/>.
-    /// </summary>
+    /// <summary>Per-game <see cref="StakeUsd"/>, as <c>"Dota 2=5,LoL=5"</c>.</summary>
     public string StakeByGameCsv { get; set; } = "";
 
-    /// <summary>Parsed form of <see cref="StakeByGameCsv"/>.</summary>
     public Dictionary<string, decimal> StakeByGame { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// Stake used during the overnight window instead of <see cref="StakeUsd"/>.
-    /// 0 disables the schedule.
-    /// </summary>
+    /// <summary>Stake during the night window instead of <see cref="StakeUsd"/>; 0 disables the schedule.</summary>
     public decimal NightStakeUsd { get; set; } = 0m;
 
-    /// <summary>Start of the reduced-stake window, local hour, inclusive.</summary>
+    /// <summary>Night window start, local hour, inclusive.</summary>
     public int NightStartHour { get; set; } = 22;
 
-    /// <summary>
-    /// End of the reduced-stake window, local hour, exclusive. A value below
-    /// <see cref="NightStartHour"/> wraps past midnight.
-    /// </summary>
+    /// <summary>Night window end, local hour, exclusive; below the start it wraps past midnight.</summary>
     public int NightEndHour { get; set; } = 6;
 
-    /// <summary>
-    /// Hours to add to UTC for the local clock the window is expressed in (7 = Vietnam).
-    /// A fixed offset because the runtime image has no tzdata, so time zone lookups throw
-    /// there. Wrong by an hour anywhere that observes DST.
-    /// </summary>
+    /// <summary>Local clock offset from UTC (7 = Vietnam). Fixed because the runtime image has no tzdata.</summary>
     public int LocalUtcOffsetHours { get; set; } = 7;
 
-    /// <summary>
-    /// Per-game override of <see cref="NightStakeUsd"/>, as <c>"Dota 2=0.5,LoL=0.5"</c>.
-    /// Keys are resolved game names as in <see cref="Games"/>.
-    /// </summary>
+    /// <summary>Per-game <see cref="NightStakeUsd"/>, as <c>"Dota 2=0.5,LoL=0.5"</c>.</summary>
     public string NightStakeByGameCsv { get; set; } = "";
 
-    /// <summary>Parsed form of <see cref="NightStakeByGameCsv"/>.</summary>
     public Dictionary<string, decimal> NightStakeByGame { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// The stake for <paramref name="game"/> at <paramref name="utcNow"/>. Read at placement,
-    /// so a resting order keeps its size: re-sizing would mean re-posting and losing queue
-    /// position.
-    /// </summary>
+    /// <summary>Stake for a game at a time. Read at placement only, so resting orders keep their queue position.</summary>
     public decimal StakeFor(DateTimeOffset utcNow, string game)
     {
         var day = StakeByGame.TryGetValue(game, out var perGame) ? perGame : StakeUsd;
@@ -111,7 +71,6 @@ public sealed class PolymarketOptions
         return NightStakeUsd > 0 ? NightStakeUsd : day;
     }
 
-    /// <summary>One line for the startup log describing the stake schedule.</summary>
     public string StakeSummary()
     {
         var byGame = StakeByGame.Count == 0
@@ -134,190 +93,112 @@ public sealed class PolymarketOptions
         return $"{baseline} in {window}{overrides}, ${StakeUsd}{byGame} otherwise";
     }
 
-    /// <summary>
-    /// Ceiling on USD spent per UTC day. Counted in memory, so a restart resets it: a
-    /// runaway brake, not an accounting record. 0 disables it.
-    /// </summary>
+    /// <summary>USD cap per UTC day, counted in memory (a restart resets it); 0 disables.</summary>
     public decimal MaxDailyUsd { get; set; } = 15m;
 
-    // ── Strategy ──────────────────────────────────────────────────────────────
+    // Strategy
 
     /// <summary>
-    /// Price levels to buy at. Each level is a disjoint band: 0.03 fires for an ask in
-    /// (0.01, 0.03], 0.01 for an ask at or below 0.01, so a token can trigger each once.
-    ///
-    /// Empty on purpose: configuration binding appends to an existing collection rather
-    /// than replacing it. Defaults are applied in <see cref="Validate"/>.
+    /// Buy levels, each a disjoint band (0.03 fires for asks in (0.01, 0.03]). Arrays default
+    /// empty because the binder appends to existing items; defaults are set in <see cref="Validate"/>.
     /// </summary>
     public decimal[] EntryPrices { get; set; } = [];
 
-    /// <summary>
-    /// Comma-separated replacement for <see cref="EntryPrices"/>, e.g. "0.01". Indexed
-    /// environment variables for an array leave stale entries behind when the list shrinks.
-    /// </summary>
+    /// <summary>CSV replacement for <see cref="EntryPrices"/>; indexed env vars leave stale entries when a list shrinks.</summary>
     public string EntryPricesCsv { get; set; } = "";
 
-    /// <summary>
-    /// Never place a level below this: at sub-cent prices one tick is a large fraction of
-    /// the position's value.
-    /// </summary>
+    /// <summary>Lowest allowed level: below a cent one tick is a large fraction of the value.</summary>
     public decimal MinAskPrice { get; set; } = 0.01m;
 
-    /// <summary>
-    /// Arm a side only once its ask has fallen to this price, so the bet is on a comeback
-    /// in a game still being played rather than a resting bid on a mere underdog.
-    ///
-    /// Units are dollars: 1.0 means "arm immediately", not one cent. The level the order
-    /// rests at is <see cref="EntryPrices"/>. A market below <see cref="MinVolumeUsd"/> is
-    /// not eligible however early this would arm it.
-    /// </summary>
+    /// <summary>Arm a side once its ask falls to this (dollars; 1.0 arms immediately).</summary>
     public decimal ArmBelowAsk { get; set; } = 0.09m;
 
-    /// <summary>
-    /// Rest on both outcomes of a match instead of one. The second side is only armed if
-    /// the match swings and it collapses in turn.
-    /// </summary>
+    /// <summary>Allow resting on both outcomes when the match swings.</summary>
     public bool RestBothSides { get; set; } = true;
 
-    /// <summary>
-    /// Skip markets that have traded less than this, measured at entry.
-    /// </summary>
+    /// <summary>Skip markets that have traded less than this.</summary>
     public decimal MinVolumeUsd { get; set; } = 25_000m;
 
-    /// <summary>
-    /// Games to play, matched against the market's resolved game. Empty by default for the
-    /// binding reason on <see cref="EntryPrices"/>.
-    /// </summary>
+    /// <summary>Games to play, matched against the resolved game.</summary>
     public string[] Games { get; set; } = [];
 
-    /// <summary>
-    /// <see cref="Games"/> as a comma-separated string, e.g. <c>"Dota 2,LoL"</c>. When set it
-    /// replaces <see cref="Games"/>, so a game can be dropped with a one-line .env change.
-    /// </summary>
+    /// <summary>CSV form of <see cref="Games"/>, e.g. <c>"Dota 2,LoL"</c>; replaces it when set.</summary>
     public string GamesCsv { get; set; } = "";
 
-    /// <summary>
-    /// Games whose entry level may be armed again after the exchange cancels the resting
-    /// order, as <c>"Dota 2,LoL"</c>. Empty disables re-arming. See
-    /// EsportsEntryWorker.ReleaseVanishedOrders for the guards that stop a fill being
-    /// mistaken for a cancel.
-    /// </summary>
+    /// <summary>Games whose level may be re-armed after the exchange cancels the order; empty disables.</summary>
     public string ReArmGamesCsv { get; set; } = "";
 
-    /// <summary>Parsed form of <see cref="ReArmGamesCsv"/>.</summary>
     public HashSet<string> ReArmGames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// TEST STRATEGY, added 2026-12-07 at the user's request: rest a buy at the same level x
-    /// on BOTH sides of a match while its price sits between x and 1-x, e.g. 0.49/0.49 to
-    /// lock 2c a pair if both fill. Games as <c>"Dota 2,LoL"</c>; empty turns it off.
-    ///
-    /// Measured before building, on the real trade tapes of 500 Dota 2/LoL markets: no edge
-    /// (49/49 -1.1c to -2.9c per pair). A leg that fills alone is always the loser - had it
-    /// won, its price would have pulled the other leg's through. Run small.
+    /// Both-sides test games: buy at level x on both sides while the price is inside (x, 1-x).
+    /// Backtested with no edge; empty turns it off.
     /// </summary>
     public string PairGamesCsv { get; set; } = "";
 
-    /// <summary>Parsed form of <see cref="PairGamesCsv"/>.</summary>
     public HashSet<string> PairGames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// Levels to test, e.g. <c>"0.49,0.48,0.47,0.45"</c>. Each market gets ONE, chosen from
-    /// its condition id so a restart picks the same one and the levels share the sample.
-    /// </summary>
+    /// <summary>Pair levels; each market gets one, chosen by condition-id hash so restarts agree.</summary>
     public string PairLevelsCsv { get; set; } = "0.49,0.48,0.47,0.45";
 
-    /// <summary>Parsed form of <see cref="PairLevelsCsv"/>.</summary>
     public List<decimal> PairLevels { get; } = [];
 
-    /// <summary>Shares per leg. Polymarket's minimum is 5.</summary>
+    /// <summary>Shares per leg; Polymarket's minimum is 5.</summary>
     public decimal PairShares { get; set; } = 5m;
 
-    /// <summary>
-    /// Whether a position looks like a pair leg rather than a 1c entry, from its average
-    /// price. Pair legs are kept out of the 1c strategy's re-entry block and out of the
-    /// take-profit ladder: they are held to resolution.
-    /// </summary>
+    /// <summary>Whether an average price marks a pair leg (held to resolution, outside the 1c path).</summary>
     public bool IsPairLeg(decimal avgPrice) => avgPrice >= PairFloor;
 
-    /// <summary>The price from which a buy counts as a pair leg; unreachable when the test is off.</summary>
+    /// <summary>Price from which a buy counts as a pair leg; unreachable when the test is off.</summary>
     public decimal PairFloor =>
         PairGames.Count > 0 && PairLevels.Count > 0 ? PairLevels.Min() - 0.05m : decimal.MaxValue;
 
     /// <summary>
-    /// Games whose positions get a take-profit ladder, e.g. <c>"Dota 2"</c>. Empty turns the
-    /// whole sell path off and the bot is buy-and-hold, as it was before 2026-12-04.
-    ///
-    /// Measured 2026-12-04 on 1,544 Dota 2 positions bought at 1c (ours and @greenworld's):
-    /// of those that ever traded at 0.80, 84.6% won; at 0.90, 91.7%; at 0.95, 100%. So a
-    /// take-profit is roughly break-even against holding - within about one trade either
-    /// way over the whole sample. What it buys is lower variance, not higher expectancy:
-    /// a comeback to 0.90 that then throws is locked in instead of going to zero. Below
-    /// 0.80 holding wins clearly (by 9-21 cents a share), so no rung should sit there.
+    /// Games that get a take-profit ladder; empty means buy-and-hold. Backtest: break-even vs
+    /// holding at 0.80+ (lower variance only), and holding wins clearly below 0.80.
     /// </summary>
     public string TakeProfitGamesCsv { get; set; } = "";
 
-    /// <summary>Parsed form of <see cref="TakeProfitGamesCsv"/>.</summary>
     public HashSet<string> TakeProfitGames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Take-profit rungs as <c>price:fraction</c> pairs, e.g. <c>"0.90:0.5"</c> or
-    /// <c>"0.80:0.25,0.90:0.25"</c>. Each fraction is of the position as first filled, and
-    /// each rung is its own resting sell placed the moment the buy completes - so a rung
-    /// fills whenever the market trades through it, with no reaction time involved.
-    /// The fractions must sum to at most 1; whatever is left rides to resolution.
+    /// Rungs as <c>price:fraction</c>, e.g. <c>"0.80:0.25,0.90:0.25"</c>; fractions of the original
+    /// position, summing to at most 1. The remainder rides to resolution.
     /// </summary>
     public string TakeProfitLadderCsv { get; set; } = "";
 
-    /// <summary>Parsed form of <see cref="TakeProfitLadderCsv"/>, cheapest rung first.</summary>
+    /// <summary>Parsed ladder, cheapest rung first.</summary>
     public List<(decimal Price, decimal Fraction)> TakeProfitLadder { get; } = [];
 
-    /// <summary>
-    /// Polymarket's Conditional Tokens (ERC-1155) contract on Polygon. A sell needs the
-    /// exchange approved here to move our outcome tokens - a permission a buy never needs.
-    /// </summary>
+    /// <summary>Conditional Tokens (ERC-1155) for v1 markets; sells need the exchange approved here.</summary>
     public string ConditionalTokensAddress { get; set; } = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045";
 
-    /// <summary>
-    /// The ERC-1155 contract that holds the outcome tokens of v2 markets - NOT
-    /// <see cref="ConditionalTokensAddress"/>. Found 2026-12-04 from the TransferSingle log
-    /// of a v2 fill: the wallet held 50 shares here and zero on the classic contract.
-    /// Checking approval on the classic contract for a v2 token reads "not approved"
-    /// forever, which is exactly what the first take-profit build did.
-    /// </summary>
+    /// <summary>ERC-1155 contract holding v2 market tokens, NOT <see cref="ConditionalTokensAddress"/>.</summary>
     public string V2ConditionalTokensAddress { get; set; } = "0x006f54f7f9a22e0000cc2ab60031000000ae9fef";
 
     /// <summary>
-    /// Per-game arming ceilings as "Game=price" pairs. CS2 and Valorant collapse in one step
-    /// when a map ends; LoL and Dota bleed out over minutes, so a higher ceiling is useful.
-    /// Unmatched games fall back to <see cref="ArmBelowAsk"/>.
+    /// Per-game arm ceilings as "Game=price". CS2/Valorant collapse in one step at map end;
+    /// LoL/Dota bleed out over minutes, so they get a higher ceiling.
     /// </summary>
     public string ArmBelowAskByGameCsv { get; set; } = "";
 
-    /// <summary>Parsed form of <see cref="ArmBelowAskByGameCsv"/>.</summary>
     public Dictionary<string, decimal> ArmBelowAskByGame { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>The arming threshold that applies to one market.</summary>
     public decimal ArmFor(string game) =>
         ArmBelowAskByGame.TryGetValue(game, out var v) ? v : ArmBelowAsk;
 
-    /// <summary>
-    /// Floor of the arming band: a side is armed only while its ask is at or above this.
-    /// A side first seen below the floor is usually a map that has already ended. 0 disables.
-    /// </summary>
+    /// <summary>Arming floor; a side first seen below it is usually a finished map. 0 disables.</summary>
     public decimal ArmAboveAsk { get; set; } = 0m;
 
-    /// <summary>Per-game override of <see cref="ArmAboveAsk"/>, same "Game=price" form.</summary>
+    /// <summary>Per-game <see cref="ArmAboveAsk"/>, as "Game=price".</summary>
     public string ArmAboveAskByGameCsv { get; set; } = "";
 
-    /// <summary>Parsed form of <see cref="ArmAboveAskByGameCsv"/>.</summary>
     public Dictionary<string, decimal> ArmAboveAskByGame { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>The arming floor that applies to one market. 0 means no floor.</summary>
+    /// <summary>The arming floor for a game; 0 means none.</summary>
     public decimal ArmFloorFor(string game) =>
         ArmAboveAskByGame.TryGetValue(game, out var v) ? v : ArmAboveAsk;
 
-    /// <summary>One-line summary of the thresholds, for the startup log.</summary>
     public string ArmSummary()
     {
         var games = ArmBelowAskByGame.Keys.Union(ArmAboveAskByGame.Keys, StringComparer.OrdinalIgnoreCase);
@@ -330,66 +211,52 @@ public sealed class PolymarketOptions
             ArmAboveAsk > 0m ? $"other={ArmAboveAsk}-{ArmBelowAsk}" : $"other={ArmBelowAsk}"));
     }
 
-    /// <summary>Ignore matches scheduled to end further out than this. Cuts the scan universe.</summary>
+    /// <summary>Ignore matches ending further out than this.</summary>
     public double MaxHoursToEnd { get; set; } = 24;
 
-    /// <summary>Don't enter in the dying minutes; the book is thin and resolution is a coin-flip away.</summary>
+    /// <summary>Don't enter in the last minutes, when the book is thin.</summary>
     public double MinMinutesToEnd { get; set; } = 2;
 
-    // ── Cadence ───────────────────────────────────────────────────────────────
+    // Cadence
 
-    /// <summary>
-    /// Order-book scan interval. The last leg of a collapse can take only seconds, so a
-    /// slow scan can miss the arming band entirely. Gamma scans run on their own clocks.
-    /// </summary>
+    /// <summary>Book scan interval; the last leg of a collapse can take seconds.</summary>
     public int ScanIntervalSeconds { get; set; } = 5;
     public int MarketRefreshSeconds { get; set; } = 120;
     public int PositionRefreshSeconds { get; set; } = 300;
 
-    // ── Endpoints ─────────────────────────────────────────────────────────────
+    // Endpoints
 
     public string ClobUrl { get; set; } = "https://clob.polymarket.com";
     public string GammaUrl { get; set; } = "https://gamma-api.polymarket.com";
     public string DataApiUrl { get; set; } = "https://data-api.polymarket.com";
     public int ChainId { get; set; } = 137;
 
-    /// <summary>Gamma tag id for Esports. Children (CS2, LoL, Dota 2, Valorant) come with related_tags=true.</summary>
+    /// <summary>Gamma Esports tag; child games come with related_tags=true.</summary>
     public int EsportsTagId { get; set; } = 64;
 
     /// <summary>
-    /// The CTF Exchange an order is signed against (the EIP-712 verifyingContract).
-    /// Configurable because Polymarket is migrating to pUSD-collateralised exchanges; a
-    /// funded account whose /balance-allowance reads zero is the symptom of being on the
-    /// other rails.
+    /// CTF Exchange orders are signed against (EIP-712 verifyingContract). A funded account reading
+    /// zero allowance usually means the wrong rails (USDC.e vs pUSD).
     /// </summary>
     public string ExchangeAddress { get; set; } = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E";
 
-    /// <summary>The exchange used for neg-risk (multi-outcome) markets. See <see cref="ExchangeAddress"/>.</summary>
+    /// <summary>Exchange for neg-risk (multi-outcome) markets.</summary>
     public string NegRiskExchangeAddress { get; set; } = "0xC5d563A36AE78145C45a50134d48A1215220f80a";
 
-    /// <summary>
-    /// The exchange for markets the CLOB lists as version "v2" (EIP-712 domain version "3"),
-    /// neg-risk or not. Which exchange a token uses is read from its id; see
-    /// ClobClient.ExchangeFor.
-    /// </summary>
+    /// <summary>Exchange for CLOB version "v2" markets (EIP-712 domain version "3"), neg-risk or not.</summary>
     public string V2ExchangeAddress { get; set; } = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa";
 
-    /// <summary>
-    /// Read-only Polygon RPC endpoints, tried in order, used at startup to check the on-chain
-    /// balance and approval. The CLOB's /balance-allowance cannot be trusted for a pUSD
-    /// account, and free endpoints refuse traffic unpredictably. Empty by default for the
-    /// binding reason on <see cref="EntryPrices"/>.
-    /// </summary>
+    /// <summary>Read-only Polygon RPC endpoints, tried in order; free endpoints refuse traffic unpredictably.</summary>
     public string[] PolygonRpcUrls { get; set; } = [];
 
     public void Validate()
     {
-        // Binding unions arrays with existing content, so they start empty and are filled here.
+        // Binding appends to arrays, so they start empty and get defaults here.
         if (!string.IsNullOrWhiteSpace(EntryPricesCsv))
             EntryPrices = EntryPricesCsv
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(s => decimal.TryParse(s, System.Globalization.NumberStyles.Any,
-                            System.Globalization.CultureInfo.InvariantCulture, out var d)
+                .Select(s => decimal.TryParse(s, NumberStyles.Any,
+                            CultureInfo.InvariantCulture, out var d)
                         ? d
                         : throw new InvalidOperationException($"Polymarket:EntryPricesCsv has \"{s}\", which is not a number"))
                 .ToArray();
@@ -415,8 +282,8 @@ public sealed class PolymarketOptions
                     throw new InvalidOperationException($"Polymarket:ArmBelowAskByGameCsv has \"{pair}\", expected Game=price");
 
                 var name = pair[..eq].Trim();
-                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), System.Globalization.NumberStyles.Any,
-                        System.Globalization.CultureInfo.InvariantCulture, out var price))
+                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), NumberStyles.Any,
+                        CultureInfo.InvariantCulture, out var price))
                     throw new InvalidOperationException($"Polymarket:ArmBelowAskByGameCsv has \"{pair}\", which is not a number");
 
                 if (price <= 0m || price > 1m)
@@ -435,8 +302,8 @@ public sealed class PolymarketOptions
                     throw new InvalidOperationException($"Polymarket:ArmAboveAskByGameCsv has \"{pair}\", expected Game=price");
 
                 var name = pair[..eq].Trim();
-                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), System.Globalization.NumberStyles.Any,
-                        System.Globalization.CultureInfo.InvariantCulture, out var price))
+                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), NumberStyles.Any,
+                        CultureInfo.InvariantCulture, out var price))
                     throw new InvalidOperationException($"Polymarket:ArmAboveAskByGameCsv has \"{pair}\", which is not a number");
 
                 if (price < 0m || price >= 1m)
@@ -455,8 +322,8 @@ public sealed class PolymarketOptions
                     throw new InvalidOperationException($"Polymarket:StakeByGameCsv has \"{pair}\", expected Game=usd");
 
                 var name = pair[..eq].Trim();
-                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), System.Globalization.NumberStyles.Any,
-                        System.Globalization.CultureInfo.InvariantCulture, out var usd))
+                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), NumberStyles.Any,
+                        CultureInfo.InvariantCulture, out var usd))
                     throw new InvalidOperationException($"Polymarket:StakeByGameCsv has \"{pair}\", which is not a number");
 
                 if (usd <= 0m)
@@ -487,8 +354,8 @@ public sealed class PolymarketOptions
             {
                 var parts = pair.Split(':', StringSplitOptions.TrimEntries);
                 if (parts.Length != 2
-                    || !decimal.TryParse(parts[0], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var price)
-                    || !decimal.TryParse(parts[1], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var fraction))
+                    || !decimal.TryParse(parts[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var price)
+                    || !decimal.TryParse(parts[1], NumberStyles.Any, CultureInfo.InvariantCulture, out var fraction))
                     throw new InvalidOperationException($"Polymarket:TakeProfitLadderCsv has \"{pair}\", expected price:fraction");
 
                 if (price is <= 0m or >= 1m)
@@ -506,8 +373,7 @@ public sealed class PolymarketOptions
             throw new InvalidOperationException(
                 $"Polymarket:TakeProfitLadderCsv fractions sum to {TakeProfitLadder.Sum(r => r.Fraction)}; must be at most 1");
 
-        // Games without a ladder would silently sell nothing - the failure that looks like a
-        // working feature. Refuse it where the setting is visible.
+        // Games without a ladder would silently sell nothing.
         if (TakeProfitGames.Count > 0 && TakeProfitLadder.Count == 0)
             throw new InvalidOperationException("Polymarket:TakeProfitGamesCsv is set but TakeProfitLadderCsv is empty");
 
@@ -532,8 +398,8 @@ public sealed class PolymarketOptions
         if (PairLevels.Count == 0 && !string.IsNullOrWhiteSpace(PairLevelsCsv))
             foreach (var s in PairLevelsCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
-                if (!decimal.TryParse(s, System.Globalization.NumberStyles.Any,
-                        System.Globalization.CultureInfo.InvariantCulture, out var level) || level is < 0.20m or >= 0.50m)
+                if (!decimal.TryParse(s, NumberStyles.Any,
+                        CultureInfo.InvariantCulture, out var level) || level is < 0.20m or >= 0.50m)
                     throw new InvalidOperationException($"Polymarket:PairLevelsCsv has \"{s}\"; each level must be in [0.20, 0.50)");
                 PairLevels.Add(level);
             }
@@ -553,8 +419,8 @@ public sealed class PolymarketOptions
                     throw new InvalidOperationException($"Polymarket:NightStakeByGameCsv has \"{pair}\", expected Game=usd");
 
                 var name = pair[..eq].Trim();
-                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), System.Globalization.NumberStyles.Any,
-                        System.Globalization.CultureInfo.InvariantCulture, out var usd))
+                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), NumberStyles.Any,
+                        CultureInfo.InvariantCulture, out var usd))
                     throw new InvalidOperationException($"Polymarket:NightStakeByGameCsv has \"{pair}\", which is not a number");
 
                 if (usd <= 0m)

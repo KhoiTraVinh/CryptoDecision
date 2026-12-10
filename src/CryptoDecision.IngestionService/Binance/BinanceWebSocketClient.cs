@@ -10,11 +10,8 @@ using Microsoft.Extensions.Options;
 namespace CryptoDecision.IngestionService.Binance;
 
 /// <summary>
-/// Binance combined-stream WebSocket client.
-/// Extends ExchangeWebSocketClient (Template Method) — only message processing differs.
-///
-/// Binance uses WS-level keepalive (no app-level ping needed).
-/// Do NOT use PropertyNameCaseInsensitive — Binance uses both "e" and "E" as distinct keys.
+/// Binance combined-stream client: streams are chosen in the URL, keepalive is WS-level.
+/// Keys are case-sensitive ("e" and "E" are distinct), so never deserialize case-insensitively.
 /// </summary>
 public sealed class BinanceWebSocketClient(
     TradeChannel tradeChannel,
@@ -37,8 +34,6 @@ public sealed class BinanceWebSocketClient(
     {
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
     }
-
-    // No subscription needed — Binance combined stream uses URL path
 
     protected override async ValueTask ProcessMessageAsync(MemoryStream ms, ClientWebSocket ws, CancellationToken ct)
     {

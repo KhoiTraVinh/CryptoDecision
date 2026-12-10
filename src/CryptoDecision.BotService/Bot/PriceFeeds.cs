@@ -30,7 +30,7 @@ public sealed class BinancePriceFeed(
                 $"/api/v3/ticker/price?symbol={symbol}", ct);
             return resp?.Price;
         }
-        // The client's own timeout, not the caller's cancellation: see the OKX feed.
+        // The client's own timeout, not the caller's cancellation.
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             log.LogWarning(
@@ -46,11 +46,7 @@ public sealed class BinancePriceFeed(
     }
 }
 
-/// <summary>
-/// OKX perpetual swap ticker — the book live orders are matched against. Not spot: a perp
-/// trades at a basis to spot, and every threshold derived from this price is compared
-/// against fills on the swap book.
-/// </summary>
+/// <summary>OKX perpetual swap ticker, not spot: live orders fill on the swap book.</summary>
 public sealed class OkxPriceFeed(
     OkxTradingClient trading,
     ILogger<OkxPriceFeed> log) : IPriceFeed
@@ -63,11 +59,7 @@ public sealed class OkxPriceFeed(
         {
             return await trading.GetLastPriceAsync(OkxSymbols.ToSwapInstId(symbol), ct);
         }
-        // HttpClient.Timeout raises TaskCanceledException, an OperationCanceledException,
-        // which the filter below excludes. Uncaught, it escapes into the loop's handler and
-        // is misreported as the evaluation cycle overrunning its budget. An un-cancelled
-        // `ct` is what tells the client's own deadline apart from shutdown or the cycle
-        // deadline.
+        // An HttpClient timeout with ct un-cancelled; uncaught, it would read as a blown cycle budget.
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             log.LogWarning(
@@ -83,12 +75,7 @@ public sealed class OkxPriceFeed(
     }
 }
 
-/// <summary>
-/// Picks the price feed that matches where orders are going. Entry, stop, target and P&amp;L
-/// are all arithmetic on this one number, so it must come from the book the trade fills on;
-/// venues diverge most exactly when a stop matters. Paper mode keeps whatever venue the
-/// configuration names.
-/// </summary>
+/// <summary>Picks the price feed for the venue orders go to, since every level derives from it.</summary>
 public sealed class PriceFeedResolver
 {
     private readonly IReadOnlyDictionary<string, IPriceFeed> _feeds;
@@ -122,9 +109,7 @@ public sealed class PriceFeedResolver
 
         var price = await feed.GetPriceAsync(opts.Symbol, ct);
 
-        // A missing price is a normal transient outcome, but for a live position it
-        // means no exit was evaluated this cycle — worth saying out loud rather than
-        // returning a silent null.
+        // Live, a missing price means no exit was evaluated, so say so.
         if (price is null && !opts.PaperMode)
             _log.LogWarning(
                 "[Price] {Venue} returned no price for {Symbol}. No exits were evaluated this " +

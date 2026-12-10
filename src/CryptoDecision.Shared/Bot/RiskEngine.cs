@@ -1,41 +1,30 @@
 namespace CryptoDecision.Shared.Bot;
 
-/// <summary>
-/// Pure risk arithmetic over a bot configuration and its realised trade history: no
-/// database, no state, so every rule is directly testable.
-/// </summary>
+/// <summary>Pure risk arithmetic over a bot configuration and its realised trade history.</summary>
 public static class RiskEngine
 {
     /// <summary>The round-trip cost assumed when none is passed.</summary>
     public const decimal DefaultRoundTripFeeRate = TradingCosts.TakerRoundTrip;
 
-    /// <summary>
-    /// Above this required win rate a configuration is treated as unachievable: sustained
-    /// edges beyond ~65% on liquid crypto pairs are vanishingly rare.
-    /// </summary>
+    /// <summary>Above this breakeven win rate a configuration is treated as unachievable.</summary>
     public const decimal ImplausibleWinRate = 0.70m;
 
     /// <summary>Below this reward:risk ratio a configuration is flagged as inverted.</summary>
     public const decimal MinHealthyRewardRisk = 0.8m;
 
-    // ── Expectancy ────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// What a configuration mathematically requires in order to make money, before any
-    /// judgement about whether the strategy can deliver it.
-    /// </summary>
+    /// <summary>What a TP/SL pair requires arithmetically to make money, net of fees.</summary>
     public static ExpectancyProfile Expectancy(
         decimal takeProfitPct,
         decimal stopLossPct,
         decimal roundTripFeeRate = DefaultRoundTripFeeRate)
     {
-        // Fees are paid on both legs either way: they shrink the win and widen the loss.
+        // Fees shrink the win and widen the loss.
         var netWinPct  = takeProfitPct - roundTripFeeRate;
         var netLossPct = stopLossPct  + roundTripFeeRate;
 
         var denominator = netWinPct + netLossPct;
 
-        // Breakeven win rate: p·netWin = (1-p)·netLoss  →  p = netLoss / (netWin + netLoss)
+        // p·netWin = (1-p)·netLoss  →  p = netLoss / (netWin + netLoss)
         var breakevenWinRate = denominator > 0m
             ? netLossPct / denominator
             : 1m;
@@ -52,21 +41,10 @@ public static class RiskEngine
             BreakevenWinRate: Math.Clamp(breakevenWinRate, 0m, 1m));
     }
 
-    // ── Configuration validation ──────────────────────────────────────────────
-
     /// <summary>
-    /// Checks a configuration for setups that cannot profit or that risk more than the
-    /// account. Returns findings; the caller decides whether to warn or refuse to start.
+    /// Flags configurations that cannot profit or that risk more than the account.
+    /// <paramref name="geometry"/>, when given, replaces bot_config's TP/SL percentages.
     /// </summary>
-    /// <param name="geometry">
-    /// The exit geometry the strategy will actually place. When supplied, expectancy and
-    /// exposure are computed on it rather than on bot_config's percentages. Null is correct
-    /// for a strategy that genuinely exits on the configured percentages.
-    /// </param>
-    /// <param name="leverage">
-    /// Leverage at the venue. Margin (notional / leverage) is what the account has to find.
-    /// 1 is the safe default and right for spot.
-    /// </param>
     public static RiskAssessment Validate(
         BotOptions opts,
         decimal roundTripFeeRate = DefaultRoundTripFeeRate,
@@ -79,7 +57,6 @@ public static class RiskEngine
             ? Expectancy(g.TargetPct, g.StopPct, roundTripFeeRate)
             : Expectancy(opts.TakeProfitPct, opts.StopLossPct, roundTripFeeRate);
 
-        // ── Fees swallowing the target ──
         if (profile.NetWinPct <= 0m)
         {
             findings.Add(new RiskFinding(
@@ -97,9 +74,8 @@ public static class RiskEngine
                 $"{profile.TakeProfitPct:P2} target. Widen the target or trade less often."));
         }
 
-        // ── The fallback, judged as a fallback ──
-        // Only used by a position whose geometry could not be written, so an unsound pair
-        // is a warning, not a reason to refuse the whole configuration.
+        // The configured pair only manages a position whose geometry could not be written,
+        // so an unsound one is a warning.
         if (geometry is { StopPct: > 0m })
         {
             var fallback = Expectancy(opts.TakeProfitPct, opts.StopLossPct, roundTripFeeRate);
@@ -115,7 +91,6 @@ public static class RiskEngine
                     "managed by this."));
         }
 
-        // ── Inverted reward:risk ──
         if (profile.BreakevenWinRate >= ImplausibleWinRate)
         {
             findings.Add(new RiskFinding(
@@ -134,12 +109,10 @@ public static class RiskEngine
                 "win rate is required to break even."));
         }
 
-        // ── Aggregate exposure ──
         var strategyCount = Math.Max(1, opts.ActiveStrategies?.Count ?? 1);
         var maxConcurrent = strategyCount * Math.Max(1, opts.MaxOpenTradesPerStrategy);
 
-        // Notional per position, sized the way orders are (EntrySizing): the app's fixed
-        // amount when set, otherwise capital × risk_pct / stop_pct.
+        // Sized like EntrySizing: fixed amount when set, else capital × risk_pct / stop_pct.
         var stopPct = geometry?.StopPct ?? 0m;
         var fixedAmount = opts.FixedNotionalUsd > 0m && opts.CapitalUsd > 0m;
 
@@ -149,7 +122,6 @@ public static class RiskEngine
 
         var maxExposurePct = maxConcurrent * notionalPctPerPosition;
 
-        // On a leveraged venue the account has to find margin, not notional.
         var lever     = leverage > 0m ? leverage : 1m;
         var marginPct = maxExposurePct / lever;
 
@@ -177,8 +149,7 @@ public static class RiskEngine
                 $"{lever:F0}x."));
         }
 
-        // ── Worst-case drawdown vs the daily loss limit ──
-        // If every open position stops out together, does the daily limit even bind?
+        // Every open position stopping out together can overshoot the daily limit.
         var worstCaseLossPct = maxExposurePct * profile.NetLossPct;
         if (worstCaseLossPct > opts.DailyLossLimitPct)
         {
@@ -193,12 +164,7 @@ public static class RiskEngine
         return new RiskAssessment(profile, findings);
     }
 
-    // ── Circuit breakers over realised history ────────────────────────────────
-
-    /// <summary>
-    /// Evaluates stop conditions against closed trades, newest first. Returns the first
-    /// breach found, or null when trading may continue.
-    /// </summary>
+    /// <summary>Returns the first breached stop condition over closed trades (newest first), or null.</summary>
     public static CircuitBreak? CheckCircuitBreakers(
         IReadOnlyList<BotTrade> closedTradesNewestFirst,
         BotOptions opts,
@@ -206,7 +172,6 @@ public static class RiskEngine
         int maxConsecutiveLosses = 5,
         decimal maxDrawdownPct = 0.20m)
     {
-        // ── Daily loss limit ──
         var dailyLimitUsd = opts.CapitalUsd * opts.DailyLossLimitPct;
         if (todayPnlUsd <= -dailyLimitUsd)
         {
@@ -217,11 +182,8 @@ public static class RiskEngine
 
         if (closedTradesNewestFirst.Count == 0) return null;
 
-        // ── Consecutive losses ──
-        // A claim about one signal, so each strategy's streak is walked over its own trades
-        // only (interleaved strategies would otherwise break every streak) and within a
-        // bounded window (so a streak cannot span a strategy rewrite). The window is derived
-        // from the entry cap so the breaker always remains reachable.
+        // Streaks are per strategy and windowed; the window scales with the entry cap so
+        // the breaker stays reachable.
         var perDay      = Math.Max(1, opts.MaxEntriesPerDay);
         var streakDays  = Math.Max(2, (int)Math.Ceiling((double)maxConsecutiveLosses / perDay) * 2);
         var streakSince = DateTime.UtcNow - TimeSpan.FromDays(streakDays);
@@ -256,7 +218,6 @@ public static class RiskEngine
             }
         }
 
-        // ── Peak-to-trough drawdown on the realised equity curve ──
         var drawdown = MaxDrawdownPct(closedTradesNewestFirst, opts.CapitalUsd);
         if (drawdown >= maxDrawdownPct)
         {
@@ -268,10 +229,7 @@ public static class RiskEngine
         return null;
     }
 
-    /// <summary>
-    /// Largest peak-to-trough decline of the realised equity curve, as a fraction of peak
-    /// equity. Input is newest-first; the curve is walked chronologically.
-    /// </summary>
+    /// <summary>Largest peak-to-trough decline of realised equity, as a fraction of peak.</summary>
     public static decimal MaxDrawdownPct(
         IReadOnlyList<BotTrade> closedTradesNewestFirst, decimal startingCapital)
     {
@@ -305,14 +263,7 @@ public enum RiskSeverity
 
 public sealed record RiskFinding(RiskSeverity Severity, string Code, string Message);
 
-/// <summary>
-/// The exit geometry a strategy will actually place, at its narrowest. Reported by the
-/// strategy because bot_config's take_profit_pct / stop_loss_pct are only a fallback.
-/// </summary>
-/// <param name="Strategy">The name this profile belongs to, for the log line.</param>
-/// <param name="StopPct">Narrowest stop this configuration can produce, as a fraction.</param>
-/// <param name="TargetPct">The target that goes with that stop, as a fraction.</param>
-/// <param name="Basis">Where the two numbers came from, in one sentence.</param>
+/// <summary>The narrowest exit geometry a strategy will actually place (fractions).</summary>
 public sealed record StrategyRiskProfile(
     string  Strategy,
     decimal StopPct,

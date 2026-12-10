@@ -1,17 +1,12 @@
+using System.Globalization;
 using CryptoDecision.PolymarketService.Polymarket;
 using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.PolymarketService;
 
 /// <summary>
-/// The whole strategy: on an esports match market with real volume, leave a resting buy at
-/// 1c on whichever side is collapsing, and wait. If that side keeps losing, the price falls
-/// through the order and fills it; otherwise it expires when the market resolves. When the
-/// match swings and the other side collapses too, rest on that one as well — holding both
-/// tokens at 1c guarantees owning the winner. There is no exit leg.
-///
-/// Resting orders, not market buys: the price usually gaps straight through the entry band,
-/// so a taker would rarely fill at 1c and would mostly buy sides that are already dead.
+/// Rests a 1c buy on the collapsing side of a liquid esports match, optionally with a
+/// take-profit ladder. Resting, not taking: the price usually gaps straight through the band.
 /// </summary>
 public sealed partial class EsportsEntryWorker(
     GammaClient gamma,
@@ -32,19 +27,13 @@ public sealed partial class EsportsEntryWorker(
     /// <summary>orderId to the token it rests on, so orders on finished matches can be cancelled.</summary>
     private readonly Dictionary<string, string> _restingOrders = [];
 
-    /// <summary>
-    /// Every order this process placed, with its level and game, kept until accounted for.
-    /// Only this map can later tell a fill from a cancel.
-    /// </summary>
+    /// <summary>Orders this process placed, kept until accounted for; the only way to tell a fill from a cancel.</summary>
     private readonly Dictionary<string, (string TokenId, decimal Level, string Game)> _ourOrders = [];
 
-    /// <summary>
-    /// Orders absent from the book on one sync. A fill reaches the book before the position
-    /// feed, so an order must be missing on two consecutive syncs before it counts as cancelled.
-    /// </summary>
+    /// <summary>Orders missing on one sync; the position feed lags the book, so two syncs are required.</summary>
     private readonly HashSet<string> _missingOnce = [];
 
-    /// <summary>Sides seen under the arming floor this cycle; reset per cycle, read by the cycle log.</summary>
+    /// <summary>Sides seen under the arming floor this cycle, for the cycle log.</summary>
     private int _skippedBelowBand;
 
     private IReadOnlyList<EsportsMarket> _markets = [];
@@ -52,7 +41,6 @@ public sealed partial class EsportsEntryWorker(
     private DateTimeOffset _syncedAt = DateTimeOffset.MinValue;
     private DateTimeOffset _lastCycleLog = DateTimeOffset.MinValue;
 
-    /// <summary>Orders actually sent to the exchange this run.</summary>
     private int _ordersSent;
 
     private DateOnly _spendDay = DateOnly.FromDateTime(DateTime.UtcNow);
@@ -61,19 +49,16 @@ public sealed partial class EsportsEntryWorker(
     /// <summary>Polymarket rejects orders under 5 shares.</summary>
     private const decimal MinOrderShares = 5m;
 
-    /// <summary>When a take-profit sell for a token was last REJECTED; retried after two minutes, not every sync.</summary>
+    /// <summary>When a take-profit sell for a token was last rejected; retried after two minutes.</summary>
     private readonly Dictionary<string, DateTimeOffset> _takeProfitAt = [];
 
     /// <summary>
-    /// Shares this process has put up for sale, per token and rung price. The guard against
-    /// selling a rung twice: once a rung fills, its order leaves the book immediately, but the
-    /// activity feed and the position feed can take a while to show the sale. Without this
-    /// ledger that gap reads as "rung not placed" and the rung is sold again out of the
-    /// share that was meant to ride to resolution.
+    /// Shares put up for sale per token and rung. A filled rung leaves the book before the feeds
+    /// show the sale; without this ledger that gap would sell the rung twice.
     /// </summary>
     private readonly Dictionary<string, Dictionary<decimal, decimal>> _takeProfitPlaced = [];
 
-    /// <summary>Per exchange: may it move our outcome tokens, and when that was last read.</summary>
+    /// <summary>Per token contract and exchange: approval to move our outcome tokens, and when it was read.</summary>
     private readonly Dictionary<string, (bool Approved, DateTimeOffset At)> _approvals = new(StringComparer.OrdinalIgnoreCase);
 
     private DateTimeOffset _approvalWarnedAt = DateTimeOffset.MinValue;
@@ -99,9 +84,7 @@ public sealed partial class EsportsEntryWorker(
             log.LogInformation("Both-sides TEST on [{Games}]: {Shares} shares a leg at one of [{Levels}] per market",
                 string.Join(", ", _opt.PairGames), _opt.PairShares, string.Join(", ", _opt.PairLevels));
 
-        // Throws rather than returning: a BackgroundService that returns leaves the
-        // container "Up" with a dead bot. Throwing stops the host and the restart policy
-        // retries, so a real misconfiguration crash-loops loudly.
+        // Throws, not returns: a returned BackgroundService leaves the container "Up" with a dead bot.
         await PreflightAsync(ct);
 
         while (!ct.IsCancellationRequested)
@@ -133,10 +116,7 @@ public sealed partial class EsportsEntryWorker(
             _ordersSent, _committedToday);
     }
 
-    /// <summary>
-    /// Proves the wallet before the first order. Skipped in dry-run with no key configured,
-    /// so the scanner can be watched on its own.
-    /// </summary>
+    /// <summary>Proves the wallet before the first order; skipped in dry-run without a key.</summary>
     private async Task PreflightAsync(CancellationToken ct)
     {
         if (_opt.DryRun)
@@ -157,8 +137,7 @@ public sealed partial class EsportsEntryWorker(
             return;
         }
 
-        // The CLOB figure is the legacy USDC.e view and reads zero for a pUSD-funded account;
-        // the on-chain figure, read against the exchange this bot signs for, is the gate.
+        // The CLOB figure is legacy USDC.e and reads zero for pUSD; the on-chain figure is the gate.
         var (clobBalance, clobAllowance) = await clob.GetBalanceAllowanceAsync(ct);
         var onChain = await chain.ReadAccountStateAsync(_opt.ExchangeAddress, clob.HolderAddress, ct);
 
@@ -174,8 +153,7 @@ public sealed partial class EsportsEntryWorker(
             allowance is null ? "unknown" : allowance > 1_000_000_000m ? "unlimited" : allowance.Value.ToString("0.00"),
             clobBalance?.ToString("0.00") ?? "?", clobAllowance?.ToString("0.00") ?? "?");
 
-        // For signature types 1 and 2 the funds live in a proxy, never the wallet address
-        // itself, so equal addresses mean FunderAddress was set to the wallet by mistake.
+        // For non-EOA types the funds never sit at the wallet address itself.
         if (_opt.SignatureType != 0 &&
             string.Equals(clob.SignerAddress, clob.HolderAddress, StringComparison.OrdinalIgnoreCase))
         {
@@ -203,8 +181,6 @@ public sealed partial class EsportsEntryWorker(
 
         if (allowance is 0)
         {
-            // Orders would be accepted and never settle. Approvals need an on-chain
-            // transaction, which one manual trade on polymarket.com performs.
             log.LogError(
                 "Holder {Holder} has not approved exchange {Exchange} to move its collateral. Orders " +
                 "would rest and never fill. Either make one manual trade on polymarket.com with this " +
@@ -249,7 +225,7 @@ public sealed partial class EsportsEntryWorker(
         var nearest = 1m;
         var nearestOn = "";
 
-        // Why an armed side produced no order, so a waiting bot can be told from a broken one.
+        // Why armed sides placed nothing, to tell a waiting bot from a broken one.
         var tooLate = 0;
         var alreadyDone = 0;
         _skippedBelowBand = 0;
@@ -273,8 +249,7 @@ public sealed partial class EsportsEntryWorker(
 
                     if (_placed.Contains(Key(tokenId, level))) { alreadyDone++; continue; }
 
-                    // The order must rest, not cross: an ask at or below the level would fill
-                    // immediately as a taker, buying an already-collapsed side.
+                    // Must rest, not cross: an ask at or below the level would fill as a taker.
                     var ask = book.BestAsk;
                     if (ask is null) continue;
                     if (ask.Value <= level) { tooLate++; continue; }
@@ -299,10 +274,7 @@ public sealed partial class EsportsEntryWorker(
             nearest < 1m ? nearestOn : "-");
     }
 
-    /// <summary>
-    /// Whether a market still has a side we could act on. A committed market's other side is
-    /// excluded when RestBothSides is off, so its book is not fetched for nothing.
-    /// </summary>
+    /// <summary>Whether a market has an unplaced level left on a side we may still act on.</summary>
     private bool HasWorkLeft(EsportsMarket m)
     {
         var candidates = !_opt.RestBothSides && _committedSide.TryGetValue(m.ConditionId, out var side)
@@ -313,10 +285,8 @@ public sealed partial class EsportsEntryWorker(
     }
 
     /// <summary>
-    /// Which side of the match to arm, if any: a side whose ask sits inside the arming band
-    /// (<see cref="PolymarketOptions.ArmFloorFor"/> to <see cref="PolymarketOptions.ArmFor"/>).
-    /// The collapsing side selects itself. Two sides cannot be in the band at once, so at
-    /// most one new side arms per cycle.
+    /// Sides whose ask is inside the arming band (<see cref="PolymarketOptions.ArmFloorFor"/> to
+    /// <see cref="PolymarketOptions.ArmFor"/>), cheapest first.
     /// </summary>
     private IEnumerable<(string TokenId, string Outcome)> ChooseSides(EsportsMarket market, IReadOnlyDictionary<string, OrderBook> books)
     {
@@ -341,7 +311,7 @@ public sealed partial class EsportsEntryWorker(
         var arm = _opt.ArmFor(market.Game);
         var floor = _opt.ArmFloorFor(market.Game);
 
-        // Below the floor usually means the map is already over. Counted for the cycle log.
+        // Below the floor usually means the map is already over.
         if (floor > 0m)
             _skippedBelowBand += sides.Count(s => s.Ask < floor && s.Ask > 0m);
 
@@ -360,8 +330,7 @@ public sealed partial class EsportsEntryWorker(
     {
         if (_placed.Contains(Key(tokenId, level))) return false;
 
-        // Read per order: the overnight schedule changes it under a long-running process.
-        // Whole shares, rounded down, so the stake is a ceiling.
+        // Read per order (the night schedule changes it); whole shares, so the stake is a ceiling.
         var stake = _opt.StakeFor(DateTimeOffset.UtcNow, market.Game);
 
         var shares = Math.Floor(stake / level);
@@ -372,10 +341,8 @@ public sealed partial class EsportsEntryWorker(
             return false;
         }
 
-        // Budget against what the order actually costs, not the nominal stake.
         var notional = shares * level;
 
-        // With the cap at 0 the account balance is the only daily limit.
         if (_opt.MaxDailyUsd > 0 && _committedToday + notional > _opt.MaxDailyUsd)
         {
             log.LogWarning("Daily cap of ${Cap} reached (${Committed} committed); skipping {Question}",
@@ -418,10 +385,7 @@ public sealed partial class EsportsEntryWorker(
         return true;
     }
 
-    /// <summary>
-    /// Records a placement and pins the market to this side. The pin is only read when
-    /// <see cref="PolymarketOptions.RestBothSides"/> is off.
-    /// </summary>
+    /// <summary>Records a placement and pins the market to this side (read only when RestBothSides is off).</summary>
     private void Commit(EsportsMarket market, string tokenId, decimal level, string? orderId)
     {
         _placed.Add(Key(tokenId, level));
@@ -430,16 +394,14 @@ public sealed partial class EsportsEntryWorker(
         {
             _restingOrders[orderId] = tokenId;
 
-            // Game captured now: the market may have left the scan by the time the order is
-            // found missing.
+            // Game captured now: the market may have left the scan when the order goes missing.
             _ourOrders[orderId] = (tokenId, level, market.Game);
         }
     }
 
     /// <summary>
-    /// Rebuilds holdings and resting orders from the exchange. This is the whole
-    /// duplicate-entry defence and why the service needs no database: positions are on-chain
-    /// and open orders live on the CLOB, so both survive a restart.
+    /// Rebuilds holdings and resting orders from the exchange: the duplicate-entry defence, and
+    /// why no database is needed.
     /// </summary>
     private async Task SyncWithExchangeAsync(CancellationToken ct)
     {
@@ -451,8 +413,7 @@ public sealed partial class EsportsEntryWorker(
         var sells = new List<OpenOrder>();
         var positions = new List<ExchangePosition>();
 
-        // ORDER MATTERS: book first, positions second, so the position snapshot is newer. A
-        // fill between the two reads then appears as a held position, not as a cancel.
+        // Book first, positions second: a fill between the reads then shows as held, not cancelled.
         try
         {
             var orders = await clob.GetOpenOrdersAsync(ct);
@@ -460,15 +421,13 @@ public sealed partial class EsportsEntryWorker(
 
             foreach (var o in orders)
             {
-                // A resting take-profit. Tracked apart from the buys so nothing that manages
-                // entries - re-arm, the finished-market cancel - ever touches it.
+                // Take-profits are kept apart so entry management (re-arm, cancels) never touches them.
                 if (o.Side == "SELL") { sells.Add(o); continue; }
                 if (o.Side != "BUY") continue;
                 _restingOrders[o.Id] = o.TokenId;
                 if (IsPairOrder(o)) _pairOrderTokens.Add(o.TokenId);
                 _placed.Add(Key(o.TokenId, o.Price));
 
-                // Still on the book, so not missing: keeps "two consecutive syncs" honest.
                 _missingOnce.Remove(o.Id);
             }
 
@@ -487,9 +446,7 @@ public sealed partial class EsportsEntryWorker(
         {
             foreach (var p in await dataApi.GetPositionsAsync(address, ct))
             {
-                // A both-sides test leg: remembered so the market is never paired twice, and
-                // otherwise invisible here - it must not block a 1c entry on that token, count
-                // as a fill of a 1c order, or get a take-profit ladder. Held to resolution.
+                // Pair legs only mark the market as paired; they are invisible to the 1c path.
                 if (_opt.IsPairLeg(p.AvgPrice))
                 {
                     _pairConditions.Add(p.ConditionId);
@@ -500,64 +457,34 @@ public sealed partial class EsportsEntryWorker(
                 held.Add(p.TokenId);
                 positions.Add(p);
 
-                // Block every level on a held token: a position does not say which level
-                // bought it, and re-buying after a restart is the worse failure.
+                // A position does not say which level bought it, so block them all.
                 foreach (var level in _opt.EntryPrices) _placed.Add(Key(p.TokenId, level));
             }
         }
         catch (Exception ex)
         {
-            // Keep what we know: a failed read must never look like "I hold nothing".
+            // A failed read must never look like "holding nothing".
             log.LogWarning(ex, "Position sync failed; keeping the previous picture");
             heldIsComplete = false;
             ok = false;
         }
 
-        // Re-arming needs both reads; half a picture risks a double buy.
+        // Both need both reads: half a picture risks a double buy or a double sell.
         var rearmed = ordersRead && heldIsComplete ? ReleaseVanishedOrders(held) : 0;
-
-        // Same rule as re-arming: a sell decided on half a picture can sell twice.
         var takeProfits = ordersRead && heldIsComplete ? await PlaceTakeProfitsAsync(address, positions, sells, ct) : 0;
 
         log.LogInformation(
             "Exchange sync: {Resting} resting orders, {Markets} markets blocked from re-entry, {Rearmed} re-armed, {Pending} awaiting a second look, {TakeProfitResting} take-profit tokens resting, {TakeProfitPlaced} take-profit sells placed",
             _restingOrders.Count, _committedSide.Count, rearmed, _missingOnce.Count, sells.Select(o => o.TokenId).Distinct().Count(), takeProfits);
 
-        // Only advance the clock on a clean sync, so a failure retries next cycle.
+        // Only a clean sync advances the clock, so a failure retries next cycle.
         if (ok) _syncedAt = DateTimeOffset.UtcNow;
     }
 
     /// <summary>
-    /// Re-opens the entry level for orders the exchange cancelled, so a token is not locked out
-    /// for the life of the process. Guards:
-    ///
-    ///   holding the token  - a fill leaves a position; so does a partial fill, which keeps
-    ///                        the level locked. Buying one side twice is the worse error.
-    ///   two syncs missing  - the position feed lags the book by seconds.
-    ///   game on the list   - see PolymarketOptions.ReArmGamesCsv.
-    ///
-    /// Orders we cancel ourselves are dropped from the map when the cancel is issued.
-    /// </summary>
-    /// <summary>
-    /// Keeps every held position in a take-profit game covered by its ladder, as soon as
-    /// there are shares to cover - not after the buy has finished filling. A buy that fills
-    /// in part and then sits at 1c while the price recovers is exactly the comeback the
-    /// ladder exists for, and waiting for the rest of that buy meant never placing it.
-    ///
-    /// Each rung's target is its fraction of the ORIGINAL position (held now plus sold so
-    /// far), and only the shortfall is placed - so later buy fills are topped up, and a
-    /// rung that has filled is never sold again. Three guards, each against selling more
-    /// than intended:
-    ///
-    ///   ledger     - shares this process already put up per rung. A filled rung leaves
-    ///                the book at once but the feeds that show the sale lag behind it;
-    ///                without the ledger that gap reads as "rung missing" and sells it twice.
-    ///   exchange   - resting sells at the rung plus sales attributed to it (cheapest rung
-    ///                first, the order they fill in), so a restart starts from the truth.
-    ///   ceiling    - never more than held minus everything already resting for sale,
-    ///                manual orders included.
-    ///
-    /// Unreadable sale history skips the pass entirely: unknown must never mean "unsold".
+    /// Covers held take-profit positions with their ladder as soon as shares exist, even mid-fill.
+    /// Each rung targets its fraction of the original position (held + sold) and only the shortfall
+    /// is placed, capped by the ledger, the exchange's resting/sold shares, and unreserved holdings.
     /// </summary>
     private async Task<int> PlaceTakeProfitsAsync(
         string address, IReadOnlyList<ExchangePosition> positions, IReadOnlyList<OpenOrder> sells, CancellationToken ct)
@@ -571,8 +498,7 @@ public sealed partial class EsportsEntryWorker(
         {
             if (_takeProfitAt.TryGetValue(p.TokenId, out var at) && now - at < TimeSpan.FromMinutes(2)) continue;
 
-            // Game and neg-risk come from the live scan. A market no longer in it is over,
-            // and there is nothing left to sell into.
+            // A market no longer in the scan is over; nothing to sell into.
             var market = _markets.FirstOrDefault(m => m.TokenIds.Contains(p.TokenId));
             if (market is null || !_opt.TakeProfitGames.Contains(market.Game)) continue;
 
@@ -594,8 +520,7 @@ public sealed partial class EsportsEntryWorker(
         {
             var tokenSells = sells.Where(o => o.TokenId == p.TokenId).ToList();
             var soldShares = sold.GetValueOrDefault(p.TokenId);
-            // Shares a both-sides leg added to this token are held to resolution: they are
-            // neither part of the ladder's base nor available to it.
+            // Pair-leg shares on the same token are held to resolution, outside the ladder.
             var own = p.Size - pairBought.GetValueOrDefault(p.TokenId);
             if (own < MinOrderShares) continue;
 
@@ -603,8 +528,8 @@ public sealed partial class EsportsEntryWorker(
             var available = Floor2(own - tokenSells.Sum(Remaining));
             var ledger = _takeProfitPlaced.TryGetValue(p.TokenId, out var l) ? l : _takeProfitPlaced[p.TokenId] = [];
 
-            // Work out every rung's shortfall first, so nothing is sent for a position that
-            // turns out to be fully covered - and the approval read is only paid when needed.
+            // Plan every rung first, so the approval read is only paid when something is needed.
+            // Sales are attributed cheapest rung first, the order rungs fill in.
             var soldLeft = soldShares;
             var plan = new List<(decimal Price, decimal Fraction, decimal Need, decimal Covered)>();
             foreach (var (price, fraction) in _opt.TakeProfitLadder)
@@ -656,15 +581,8 @@ public sealed partial class EsportsEntryWorker(
     }
 
     /// <summary>
-    /// Whether the exchange may transfer this wallet's outcome tokens - the permission a
-    /// sell needs and a buy does not. Read on-chain and cached for ten minutes, so granting
-    /// it takes effect without a restart.
-    ///
-    /// The approval lives on the contract that HOLDS the token, and v1 and v2 tokens live
-    /// on different contracts (see PolymarketOptions.V2ConditionalTokensAddress). The first
-    /// build asked the classic contract about v2 tokens and read "not approved" for an
-    /// exchange that had been approved all along, so it would never have sold a single
-    /// Dota 2 position placed after 2026-12-03.
+    /// Whether the exchange may move our outcome tokens, checked on the contract that holds the
+    /// token (v1 and v2 differ). Cached ten minutes, so a new approval needs no restart.
     /// </summary>
     private async Task<bool> ExchangeMayMoveOutcomeTokensAsync(string tokenContract, string exchange, string owner, CancellationToken ct)
     {
@@ -689,6 +607,10 @@ public sealed partial class EsportsEntryWorker(
         return approved.Value;
     }
 
+    /// <summary>
+    /// Re-opens levels whose orders the exchange cancelled, for games in ReArmGames. An order counts
+    /// as cancelled only if missing two syncs running and its token is not held (a fill leaves a position).
+    /// </summary>
     private int ReleaseVanishedOrders(IReadOnlySet<string> heldTokens)
     {
         if (_opt.ReArmGames.Count == 0) { _ourOrders.Clear(); _missingOnce.Clear(); return 0; }
@@ -704,7 +626,6 @@ public sealed partial class EsportsEntryWorker(
                 continue;
             }
 
-            // First time missing: wait one more sync before believing it.
             if (_missingOnce.Add(orderId)) continue;
 
             _ourOrders.Remove(orderId);
@@ -734,8 +655,7 @@ public sealed partial class EsportsEntryWorker(
         var cancelled = await clob.CancelOrdersAsync(stale, ct);
         if (cancelled > 0)
         {
-            // Also dropped from _ourOrders, so our own cancel is never re-armed as if the
-            // exchange had made it.
+            // Dropped from _ourOrders too, so our own cancel is never re-armed.
             foreach (var id in stale)
             {
                 _restingOrders.Remove(id);
@@ -757,5 +677,5 @@ public sealed partial class EsportsEntryWorker(
     }
 
     private static string Key(string tokenId, decimal level) =>
-        tokenId + "|" + level.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+        tokenId + "|" + level.ToString("0.###", CultureInfo.InvariantCulture);
 }

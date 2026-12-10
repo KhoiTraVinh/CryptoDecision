@@ -2,18 +2,10 @@ using System.Collections.Concurrent;
 
 namespace CryptoDecision.BotService.Exchanges;
 
-/// <summary>
-/// Translation between the internal symbol form and OKX instrument ids.
-///
-/// The rest of this codebase says BTCUSDT; OKX says BTC-USDT for spot and
-/// BTC-USDT-SWAP for the USDT-margined perpetual. OkxNormalizer in the ingestion
-/// service does the same translation in the opposite direction by stripping the
-/// dash, which is lossless one way and ambiguous the other — you cannot tell
-/// BTC/USDT from BTCU/SDT without knowing the quote currencies. The list below is
-/// that knowledge, longest match first so USDT is not read as USD.
-/// </summary>
+/// <summary>Internal symbols (BTCUSDT) to OKX instrument ids (BTC-USDT, BTC-USDT-SWAP).</summary>
 public static class OkxSymbols
 {
+    // Splitting needs known quotes; longest first so USDT is not read as USD.
     private static readonly string[] QuoteCurrencies =
         ["USDT", "USDC", "TUSD", "EURT", "DAI", "EUR", "USD", "BTC", "ETH", "OKB"];
 
@@ -44,13 +36,7 @@ public static class OkxSymbols
             nameof(symbol));
     }
 
-    /// <summary>
-    /// Convert an internal symbol (BTCUSDT) to the perpetual swap instrument id
-    /// (BTC-USDT-SWAP). This is the instrument the bot trades, and therefore the
-    /// one whose price, tick size and contract value everything else must use —
-    /// a perp trades at a basis to spot, so the two books are not interchangeable
-    /// for a stop-loss calculation.
-    /// </summary>
+    /// <summary>Convert an internal symbol (BTCUSDT) to the traded perp id (BTC-USDT-SWAP).</summary>
     public static string ToSwapInstId(string symbol)
     {
         var s = (symbol ?? "").Trim().ToUpperInvariant();
@@ -64,27 +50,14 @@ public static class OkxSymbols
 /// <summary>Order size arithmetic against an instrument's lot grid.</summary>
 public static class OkxSizing
 {
-    /// <summary>
-    /// Round a size down onto the instrument's lot grid.
-    ///
-    /// Down, never to nearest: rounding up on an entry commits more than the
-    /// position size allows, and rounding up on an exit tries to close more than
-    /// is held. Both are rejected by the exchange, the second only after the first
-    /// leg has already been paid for.
-    /// </summary>
+    /// <summary>Round down onto the lot grid; rounding up oversizes entries and over-closes exits.</summary>
     public static decimal FloorToStep(decimal value, decimal step)
     {
         if (step <= 0m) return value;
         return decimal.Floor(value / step) * step;
     }
 
-    /// <summary>
-    /// Round a value up onto a step grid.
-    ///
-    /// Used for a stop-loss trigger price, where the two directions are not
-    /// equivalent: rounding a long's stop down moves it further from entry and
-    /// quietly widens the risk past what was configured.
-    /// </summary>
+    /// <summary>Round up onto a step grid, so a long's stop never widens past the configured risk.</summary>
     public static decimal CeilToStep(decimal value, decimal step)
     {
         if (step <= 0m) return value;
@@ -93,12 +66,8 @@ public static class OkxSizing
 }
 
 /// <summary>
-/// Instrument rules for the perpetuals this bot trades, fetched once per process.
-///
-/// Cached for the process lifetime. Contract value, lot and tick sizes change on
-/// the order of exchange announcements, not minutes, and the alternative — a
-/// public REST call on the path of every order — adds latency to the one
-/// operation that is timing sensitive. A container restart picks up any change.
+/// Perp instrument rules, cached for the process lifetime: they change rarely and a REST call
+/// per order would add latency. A restart picks up changes.
 /// </summary>
 public sealed class OkxInstrumentCache(
     OkxSignedClient client,
@@ -115,8 +84,7 @@ public sealed class OkxInstrumentCache(
         if (_cache.TryGetValue(instId, out var cached))
             return cached;
 
-        // Serialised so a burst of first-time orders on the same pair makes one
-        // request rather than one each.
+        // Serialised so a burst of first-time orders makes one request.
         await _gate.WaitAsync(ct);
         try
         {
@@ -134,9 +102,7 @@ public sealed class OkxInstrumentCache(
                 throw new OkxApiException("INSTRUMENT_NOT_LIVE",
                     $"OKX instrument '{instId}' is in state '{instrument.State}', not live.");
 
-            // A linear perp settles in the quote currency. An inverse one (settled
-            // in the coin) inverts every P&L and margin calculation in this codebase,
-            // so it is refused rather than silently mispriced.
+            // Inverse (coin-settled) contracts would invert every P&L calculation here.
             if (!string.Equals(instrument.SettleCcy, instrument.QuoteCcy, StringComparison.OrdinalIgnoreCase))
                 throw new OkxApiException("INVERSE_CONTRACT_UNSUPPORTED",
                     $"'{instId}' settles in {instrument.SettleCcy}, not {instrument.QuoteCcy}. " +

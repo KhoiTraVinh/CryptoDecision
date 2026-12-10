@@ -1,38 +1,19 @@
 #!/usr/bin/env bash
-# What FlowRatio actually reads: volume, OFI and the buy/sell imbalance, per closed
-# 15-minute bucket.
+# What HV reads: the trade-rate surge and the 15-minute volume floor, per bucket and live.
 #
 #     bash ~/cryptodecision/scripts/flow.sh          once
 #     bash ~/cryptodecision/scripts/flow.sh -w       every 30s until Ctrl-C
 #
-# Replaces z.sh, which reconstructed the ZScore statistic -- a 4-bucket rolling OFI
-# standardised against a 44-bucket MAD baseline, with per-venue agreement flags. None of
-# that decides anything any more. On 2026-09-11 it was flagging "<<< past +/-1.00" on
-# three consecutive buckets and "AGREES" on Bybit while the bot sat at RATIO_TOO_LOW and
-# would not have entered on any of them. A monitor that reports signals the strategy
-# ignores is worse than no monitor: it makes a correctly idle bot look broken, and it
-# would make a genuinely broken one look busy.
+# Two readings, not the same thing:
+#   1. The bot's own verdict (strategy_verdicts). Authoritative, but not refreshed while a
+#      position is open, the cooldown runs or the bot is disabled.
+#   2. The trigger recomputed in SQL, so there is a reading when the bot is not scoring.
 #
-# Two numbers are printed and they are NOT the same thing:
-#
-#   1. The bot's own verdict, from bot_config. Authoritative -- it is the scorer that
-#      actually ran. It can be stale: the loop stops forming verdicts while at the
-#      position limit and while the bot is disabled.
-#
-#   2. A reconstruction from flow_bars_15m, applying the SAME rule in SQL. This exists so
-#      there is a live reading when the bot is not scoring. Unlike z.sh's reconstruction,
-#      it is the deployed rule rather than a retired one, so "would fire" here is a claim
-#      worth checking rather than noise.
-#
-# Thresholds are READ FROM appsettings.json, never hardcoded. Config drift across tools
-# has already cost this repository three parameters; a monitor carrying its own copy of a
-# threshold is the fourth waiting to happen.
+# Thresholds are read from the running container, never hardcoded here.
 set -euo pipefail
 
 SYMBOL="${SYMBOL:-SOLUSDT}"
-REPO="${REPO:-$HOME/cryptodecision}"
 BOT="${BOT_CONTAINER:-bot}"
-CFG_REPO="$REPO/src/CryptoDecision.BotService/appsettings.json"
 
 PSQL="docker exec -i postgres psql -U ${POSTGRES_USER:-crypto} -d ${POSTGRES_DB:-crypto} -qtA -P pager=off"
 PSQLT="docker exec -i postgres psql -U ${POSTGRES_USER:-crypto} -d ${POSTGRES_DB:-crypto} -P pager=off -P border=0 -P footer=off"
@@ -41,67 +22,38 @@ bold() { printf '\033[1m%s\033[0m\n' "$1"; }
 dim()  { printf '  \033[2m%s\033[0m\n' "$1"; }
 m()    { awk "BEGIN{printf \"%.1f\", $1/1000000}"; }
 
-# Read the config ONCE, from the running container, because that is the copy in force.
-#
-# The first version of this script read $REPO/src/.../appsettings.json and silently fell
-# back to built-in defaults, because the host checkout holds only docker-compose, scripts
-# and sql -- src/ is never deployed, the images come from ghcr. So a script written
-# specifically to avoid carrying its own copy of a threshold was carrying its own copy of
-# every threshold, and saying "appsettings.json" while doing it. The repo path is kept as
-# a fallback for running this from a dev machine, and it is labelled differently, because
-# a checkout can be any commit whereas the container is what is running.
-RAW=""
-if RAW=$(docker exec "$BOT" cat /app/appsettings.json 2>/dev/null) && [ -n "$RAW" ]; then
-    SRC="$BOT:/app/appsettings.json -- deployed"
-elif [ -f "$CFG_REPO" ]; then
-    RAW=$(cat "$CFG_REPO")
-    SRC="repo checkout -- NOT necessarily what is deployed"
-else
-    SRC="BUILT-IN FALLBACK -- no config found, these numbers may be wrong"
-fi
-
-# One numeric key out of the Signal block. Empty when absent, which the caller reads as
-# "not deployed" rather than substituting a guess.
-cfg() {
-    [ -n "$RAW" ] || return 0
-    printf '%s' "$RAW" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\([0-9.]*\).*/\1/p" | head -1
+# The compose env var wins over appsettings.json, as it does inside the bot.
+setting() {
+    local v
+    v=$(docker exec "$BOT" printenv "$1" 2>/dev/null || true)
+    [ -n "$v" ] || v=$(docker exec "$BOT" cat /app/appsettings.json 2>/dev/null \
+        | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\([0-9.]*\).*/\1/p" | head -1)
+    printf '%s' "$v"
 }
 
-RATIO=$(cfg RatioMinimum);        RATIO=${RATIO:-2.1}
-MINVOL=$(cfg RatioMinVolumeUsd);  MINVOL=${MINVOL:-3000000}
-SETTLE=$(cfg RatioSettleMinutes); SETTLE=${SETTLE:-3}
-HIVOL=$(cfg RatioHighVolumeUsd);  HIVOL=${HIVOL:-0}
+COUNTX=$(setting FlowStrategy__Signal__TradeCountSurgeMultiple TradeCountSurgeMultiple)
+WINDOW=$(setting FlowStrategy__Signal__CountWindowMinutes CountWindowMinutes)
+MINVOL=$(setting FlowStrategy__Signal__MinVolumeUsd MinVolumeUsd)
+COUNTX=${COUNTX:-0}; WINDOW=${WINDOW:-5}; MINVOL=${MINVOL:-0}
 
 render() {
 clear 2>/dev/null || true
 bold "flow -- $SYMBOL -- $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
+if [ "$COUNTX" = "0" ]; then
+    printf '  \033[31mNo trigger read from %s -- container down, or the trigger is off.\033[0m\n' "$BOT"
+fi
 echo
 
 # -- 1. The scorer's own answer -----------------------------------------------
-bold "1. EACH STRATEGY'S VERDICT (the scorer that actually ran -- authoritative)"
-# One row per strategy, from strategy_verdicts. This read bot_config.last_verdict_*,
-# which is a single set of columns written from inside the loop over active_strategies --
-# so with two strategies each overwrote the other every cycle and this section showed
-# whichever ran last, permanently hiding the other. See sql/034.
-if [ "$($PSQL -c "SELECT to_regclass('public.strategy_verdicts') IS NOT NULL")" = "t" ]; then
-    $PSQLT <<SQL
+bold "1. VERDICT OF EACH ACTIVE STRATEGY (the scorer that actually ran -- authoritative)"
+$PSQLT <<SQL
 SELECT v.strategy,
-       CASE WHEN c.active_strategies @> ARRAY[v.strategy] THEN 'trading' ELSE 'idle' END AS state,
        v.code,
        date_trunc('second', now() - v.updated_at)::text AS age,
        left(v.detail, 96) AS detail
 FROM strategy_verdicts v, bot_config c
-WHERE c.id = 1 ORDER BY v.strategy;
+WHERE c.id = 1 AND c.active_strategies @> ARRAY[v.strategy] ORDER BY v.strategy;
 SQL
-    dim "a strategy marked idle is registered but not in active_strategies -- its verdict is stale"
-else
-    # No fallback to bot_config.last_verdict_*. sql/036 drops those columns, and the bot
-    # stopped writing them at sql/034 anyway -- so the "fallback" could only ever have
-    # printed a frozen code with a plausible-looking age beside it, which is worse than
-    # printing nothing.
-    warn_line="  strategy_verdicts is missing -- apply sql/034 and restart the bot."
-    printf '\033[33m%s\033[0m\n' "$warn_line"
-fi
 row=$($PSQL <<SQL
 SELECT enabled, (SELECT count(*) FROM bot_trades WHERE status='OPEN') FROM bot_config WHERE id=1;
 SQL
@@ -113,65 +65,53 @@ if [ "$en" = "f" ]; then
 fi
 echo
 
-# -- 2. Closed buckets, scored by the deployed rule ---------------------------
-bold "2. CLOSED BUCKETS -- every input the rule has"
-if [ "${HIVOL%%.*}" != "0" ]; then
-    dim "ratio >= ${RATIO}:1 on >= \$$(m "$MINVOL")M, OR any ratio on >= \$$(m "$HIVOL")M  ·  settle ${SETTLE} min  [$SRC]"
-else
-    dim "ratio >= ${RATIO}:1 on >= \$$(m "$MINVOL")M  ·  settle ${SETTLE} min  [$SRC]"
-fi
+# -- 2. Closed buckets --------------------------------------------------------
+bold "2. CLOSED BUCKETS -- volume and trade count"
 $PSQLT <<SQL
 WITH b AS (
   SELECT bucket_start,
          sum(buy_volume_usd)  AS buy,
          sum(sell_volume_usd) AS sell,
-         sum(buy_volume_usd + sell_volume_usd) AS vol
-  FROM flow_bars_15m WHERE symbol='$SYMBOL' GROUP BY bucket_start),
+         sum(buy_volume_usd + sell_volume_usd) AS vol,
+         sum(buy_count + sell_count) AS trades,
+         count(*) AS venues
+  FROM flow_bars_15m WHERE symbol='$SYMBOL' AND bucket_start > now() - interval '7 days'
+  GROUP BY bucket_start),
+base AS (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY trades) AS med
+         FROM b WHERE venues = (SELECT max(venues) FROM b)),
 g AS (SELECT to_timestamp(floor(extract(epoch from now())/900)*900) AS open_bar)
 SELECT to_char(bucket_start,'HH24:MI') AS bucket,
-       '\$' || to_char(vol/1e6,'FM990.00')  || 'M' AS volume,
-       '\$' || to_char(buy/1e6,'FM990.00')  || 'M' AS buy,
-       '\$' || to_char(sell/1e6,'FM990.00') || 'M' AS sell,
-       to_char(greatest(buy,sell)/nullif(least(buy,sell),0),'FM990.00') || ':1 ' ||
-         CASE WHEN buy >= sell THEN 'B' ELSE 'S' END AS imbalance,
+       '\$' || to_char(vol/1e6,'FM990.00') || 'M' AS volume,
        to_char((buy-sell)/nullif(vol,0),'S0.000') AS ofi,
-       CASE
-         WHEN $HIVOL > 0 AND vol >= $HIVOL
-           THEN '>>> ' || CASE WHEN buy >= sell THEN 'LONG' ELSE 'SHORT' END || '  (high volume)'
-         WHEN vol < $MINVOL
-           THEN 'VOLUME_TOO_THIN  (short \$' || to_char(($MINVOL-vol)/1e6,'FM990.00') || 'M)'
-         WHEN greatest(buy,sell)/nullif(least(buy,sell),0) < $RATIO
-           THEN 'RATIO_TOO_LOW  (needs \$' ||
-                to_char((least(buy,sell) - greatest(buy,sell)/$RATIO)/1e6,'FM990.00') ||
-                'M off the quiet side)'
-         ELSE '>>> ' || CASE WHEN buy >= sell THEN 'LONG' ELSE 'SHORT' END
-       END AS would_fire
-FROM b, g
+       trades,
+       to_char(trades/nullif(base.med,0),'FM990.0') || 'x' AS vs_normal
+FROM b, base, g
 WHERE bucket_start < g.open_bar AND bucket_start > now() - interval '3 hours'
 ORDER BY bucket_start DESC;
 SQL
 echo
 
-# -- 3. The live bucket, shown apart because the scorer must not read it ------
-bold "3. THE BUCKET STILL FORMING (the scorer does not read this)"
+# -- 3. What the trigger reads, live ------------------------------------------
+bold "3. LIVE TRIGGER: last ${WINDOW} min trades >= ${COUNTX}x normal AND 15 min volume >= \$$(m "$MINVOL")M"
 $PSQLT <<SQL
 WITH b AS (
-  SELECT bucket_start,
-         sum(buy_volume_usd)  AS buy,
-         sum(sell_volume_usd) AS sell,
-         sum(buy_volume_usd + sell_volume_usd) AS vol
-  FROM flow_bars_15m WHERE symbol='$SYMBOL' GROUP BY bucket_start),
-g AS (SELECT to_timestamp(floor(extract(epoch from now())/900)*900) AS open_bar)
-SELECT to_char(bucket_start,'HH24:MI') AS bucket,
-       '\$' || to_char(vol/1e6,'FM990.00') || 'M' AS so_far,
-       to_char(greatest(buy,sell)/nullif(least(buy,sell),0),'FM990.00') || ':1 ' ||
-         CASE WHEN buy >= sell THEN 'B' ELSE 'S' END AS imbalance,
-       to_char((buy-sell)/nullif(vol,0),'S0.000') AS ofi,
-       to_char(bucket_start + interval '15 min','HH24:MI') AS closes,
-       to_char(bucket_start + interval '15 min' + interval '$SETTLE min','HH24:MI') AS tradeable
-FROM b, g WHERE bucket_start >= g.open_bar;
+  SELECT bucket_start, sum(buy_count + sell_count) AS trades, count(*) AS venues
+  FROM flow_bars_15m WHERE symbol='$SYMBOL' AND bucket_start > now() - interval '7 days'
+  GROUP BY bucket_start),
+base AS (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY trades) * $WINDOW / 15.0 AS med
+         FROM b WHERE venues = (SELECT max(venues) FROM b)),
+t AS (SELECT sum(quote_qty) AS vol,
+             count(*) FILTER (WHERE trade_time >= now() - interval '$WINDOW minutes') AS n,
+             count(*) FILTER (WHERE trade_time >= now() - interval '$WINDOW minutes' AND NOT is_buyer_maker) AS nb
+      FROM trades WHERE symbol='$SYMBOL' AND trade_time >= now() - interval '15 minutes')
+SELECT n AS trades,
+       to_char(n / nullif(base.med,0),'FM990.0') || 'x' AS vs_normal,
+       '\$' || to_char(vol/1e6,'FM990.00') || 'M' AS volume_15m,
+       CASE WHEN $COUNTX > 0 AND n >= $COUNTX * base.med AND vol >= $MINVOL
+            THEN '>>> ' || CASE WHEN 2*nb >= n THEN 'LONG' ELSE 'SHORT' END
+            ELSE 'no' END AS fires
+FROM t, base;
 SQL
-dim "partial and still moving -- a live bucket turned +0.17 OFI into -0.081 an hour later"
 echo
 
 # -- 4. Per venue ------------------------------------------------------------
@@ -193,9 +133,8 @@ FROM flow_bars_15m f, l
 WHERE f.symbol='$SYMBOL' AND f.bucket_start = l.bs
 ORDER BY f.exchange;
 SQL
-dim "the rule reads the AGGREGATE. These are here to spot one venue, or one print,"
-dim "carrying the whole imbalance -- which the FlowRatio path does not check for itself,"
-dim "because it never calls Prepare and so never applies MaxConcentration."
+dim "the triggers read the AGGREGATE. This shows whether one venue, or one print,"
+dim "is carrying the whole move."
 echo
 
 # -- 5. Whether a signal could become a trade even if one fired ---------------
@@ -219,7 +158,7 @@ r AS (
   UNION ALL SELECT 2, 'per side',
     COALESCE((SELECT max(n) FROM (SELECT count(*) n FROM o GROUP BY s,side) x),0)::int, pd FROM l
   UNION ALL SELECT 3, 'high-volume (HV)',
-    (SELECT count(*) FROM o WHERE p IN ('HIGH_VOLUME','HIGH_VOLUME_REVERSAL'))::int, hv FROM l)
+    (SELECT count(*) FROM o WHERE p IN ('HIGH_VOLUME','HIGH_VOLUME_REVERSAL','TRADE_COUNT'))::int, hv FROM l)
 SELECT lim AS limit_on, cur AS open, COALESCE(cap::text,'--') AS cap,
        CASE WHEN cap IS NULL THEN 'not migrated'
             WHEN cap = 0 THEN 'disabled'

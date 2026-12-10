@@ -8,26 +8,19 @@ public sealed record Candle(
     decimal  Low,
     decimal  Close);
 
-/// <summary>Realised volatility over a candle series.</summary>
-/// <param name="AtrPct">Typical true range over the lookback, as a percentage of the last close.</param>
+/// <summary>Realised volatility; <c>AtrPct</c> is typical true range as a percent of the last close.</summary>
 public sealed record VolatilityRead(double AtrPct, int Samples)
 {
     public bool IsUsable => Samples > 0 && AtrPct > 0.0;
 }
 
-/// <summary>True-range volatility, used to size stops against the market rather than a fixed percentage.</summary>
+/// <summary>True-range volatility, used to size stops against the market.</summary>
 public static class Volatility
 {
     /// <summary>
-    /// Typical true range over the candles (oldest first), measured on bars of
-    /// <paramref name="barMinutes"/> resampled from the input.
-    ///
-    /// The bar must match the holding period: per-minute ranges say nothing about how far
-    /// price wanders over hours. The median, not the mean, so one violent bar cannot widen
-    /// every stop for the next day.
+    /// Median true range of 1-minute candles (oldest first) resampled to <paramref name="barMinutes"/>.
+    /// The median keeps one violent bar from widening every stop.
     /// </summary>
-    /// <param name="candles">1-minute candles, oldest first.</param>
-    /// <param name="barMinutes">Bar size to resample onto. 1 measures the input as given.</param>
     public static VolatilityRead Measure(IReadOnlyList<Candle> candles, int barMinutes = 15)
     {
         var bars = barMinutes <= 1 ? candles : Resample(candles, barMinutes);
@@ -45,8 +38,7 @@ public static class Volatility
             var c         = bars[i];
             var prevClose = bars[i - 1].Close;
 
-            // True range includes the gap from the previous close, which is where an
-            // intrabar stop actually gets hit.
+            // Includes the gap from the previous close.
             ranges.Add(Math.Max(
                 (double)(c.High - c.Low),
                 Math.Max(
@@ -60,11 +52,7 @@ public static class Volatility
         return new VolatilityRead(atrPct, bars.Count);
     }
 
-    /// <summary>
-    /// Aggregates 1-minute candles onto a coarser epoch-aligned grid, so every reader agrees
-    /// where bar boundaries fall. The incomplete trailing bar is kept; callers that need only
-    /// closed bars must drop it themselves.
-    /// </summary>
+    /// <summary>Aggregates 1-minute candles onto an epoch-aligned grid; keeps the trailing partial bar.</summary>
     internal static List<Candle> Resample(IReadOnlyList<Candle> candles, int barMinutes)
     {
         var bars = new List<Candle>();
@@ -118,9 +106,7 @@ public static class Volatility
     }
 }
 
-/// <summary>Where the stop and the target go for one entry.</summary>
-/// <param name="StopPct">Adverse move that closes the position, as a fraction.</param>
-/// <param name="TargetPct">Favourable move that closes it, as a fraction.</param>
+/// <summary>Where the stop and the target go for one entry (percentages as fractions).</summary>
 /// <param name="RewardRisk">Net-of-fees win divided by net-of-fees loss.</param>
 public sealed record StopGeometry(
     decimal StopPct,
@@ -131,10 +117,7 @@ public sealed record StopGeometry(
     decimal RewardRisk,
     string  Basis)
 {
-    /// <summary>
-    /// Re-anchors the same distances onto the actual fill price. The percentages are the
-    /// decision; the prices follow the real fill, which can differ from the signal price.
-    /// </summary>
+    /// <summary>Re-anchors the same distances onto the actual fill price.</summary>
     public StopGeometry RebaseTo(decimal entryPrice, string side)
     {
         if (entryPrice <= 0m) return this;
@@ -156,17 +139,12 @@ public sealed record StopGeometry(
 }
 
 /// <summary>
-/// Volatility-scaled stop and target placement. The stop is a multiple of ATR, floored so it
-/// sits outside both the fee band and the market's noise; the target is a multiple of the
-/// stop, so reward:risk is a property of the configuration. When risk must come down, the
-/// answer is a smaller position, not a tighter stop.
+/// Volatility-scaled stops: the stop is a multiple of ATR, floored above fees and noise;
+/// the target is a multiple of the stop.
 /// </summary>
 public static class VolatilityStops
 {
-    /// <summary>
-    /// Smallest stop ever returned, as a multiple of the round-trip fee. Inside the fee band a
-    /// stop exits on cost rather than on price.
-    /// </summary>
+    /// <summary>Smallest stop ever returned, as a multiple of the round-trip fee.</summary>
     public const decimal MinStopAsFeeMultiple = 4m;
 
     /// <summary>Stop at a multiple of ATR, target at a multiple of the stop.</summary>
@@ -186,13 +164,12 @@ public static class VolatilityStops
 
         var basis = "atr";
 
-        // With no volatility reading, fall back to the fee floor rather than a literal.
         var atrPct = volatility.IsUsable ? volatility.AtrPct : 0.0;
         if (!volatility.IsUsable) basis = "fee-floor (no volatility reading)";
 
         var stopPct = (decimal)(atrPct * stopAtrMultiple) / 100m;
 
-        // Two floors kept apart (fees vs market noise) so the log says which one binds.
+        // Floors kept apart so the basis says which one binds.
         var feeFloor   = roundTripFeeRate * MinStopAsFeeMultiple;
         var noiseFloor = minStopPct ?? 0m;
         var floor      = Math.Max(feeFloor, noiseFloor);
@@ -205,7 +182,6 @@ public static class VolatilityStops
                 : $"{basis}, raised to fee floor";
         }
 
-        // A cap can put the stop inside the market's movement; sizing down is the better lever.
         if (maxStopPct is { } cap && stopPct > cap)
         {
             stopPct = cap;

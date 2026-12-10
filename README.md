@@ -1,9 +1,9 @@
 # CryptoDecision
 
-A news-print strategy on the SOL perpetual. Every taker trade from Binance, Bybit and OKX
-spot is collected and summed into 15-minute flow buckets in PostgreSQL. When 15 minutes of
-volume crosses a threshold, the bot enters **with** the side that traded more, on OKX, with
-a stop and target resting on the exchange.
+A trade-rate strategy on the SOL perpetual. Every taker trade from Binance, Bybit and OKX
+spot is collected into PostgreSQL. When the number of trades surges far above normal, the
+bot enters **with** the side that traded more often, on OKX, with a stop and target resting
+on the exchange.
 
 It trades **real funds** on the operator's OKX account.
 
@@ -35,38 +35,37 @@ book is a stop for a market the position is not in.
 
 ## The strategy: HV
 
-One strategy trades: `XVENUE_FLOW`, the news-print rule ("HV"), implemented by
-`CrossVenueFlowStrategy` with scoring in `CrossVenueFlowScorer`. Which registered strategies
-trade is `bot_config.active_strategies`, a database edit rather than a redeploy.
+One strategy trades: `XVENUE_FLOW` ("HV"), implemented by `CrossVenueFlowStrategy`. Which
+registered strategies trade is `bot_config.active_strategies`, a database edit rather than
+a redeploy.
 
 Strategies tried and removed, with their measurements, are in git history and
 `HYPOTHESES.md`: `CANDLE_REVERSAL` (buy a 0.60% dip; −0.10%/trade over 2,438 backtested
-trades) and `VOLUME_BREAKOUT` (trend + up-bar volume spike, 4×ATR stop / 5R target; commit
-`4ae724b`).
+trades) and `VOLUME_BREAKOUT` (trend + up-bar volume spike; commit `4ae724b`).
 
 ### Entry
 
-When the spot volume of the three venues over 15 minutes reaches `HV_THRESHOLD_USD`
-(default **$16M**), HV enters **with the side that traded more**, however narrow the lead.
-Price is not read for the signal.
+Read live off raw trades every cycle (30 s):
 
-- **Live first.** The rolling 15 minutes is read straight off raw trades every cycle, so
-  the entry does not wait up to 18 minutes for a bucket to close and settle.
-- **Settled fallback.** Otherwise the last closed `flow_bars_15m` bucket is scored once it
-  has settled for `RatioSettleMinutes` (3).
-- **Reversal leg.** An entry on the opposite side to the previous HV trade is the flow
-  turning over; it is recorded as `HIGH_VOLUME_REVERSAL` and gets its own hold limit.
+- trades across the three venues in the last `TRADE_COUNT_WINDOW_MINUTES` (5) reach
+  `TRADE_COUNT_SURGE_MULTIPLE` (4) × the 7-day normal rate (median 15-minute bucket ÷ 3), and
+- 15-minute volume is at least `HV_MIN_VOLUME_USD` ($3.3M).
 
-`bot_trades.entry_path` records which path fired. Refusals carry named codes:
+HV then enters **with the side that made more trades** in the window, recorded as
+`TRADE_COUNT`. On 7 weeks of our own data this fired a median 6 minutes before each of the
+9 moves of 4% in 60 minutes (5% of the move done); the former $16M volume trigger fired 37
+minutes in, with about half the move gone. It also fires about once a day with no move.
+
+An entry opposite to the previous HV trade is the flow turning over: recorded as
+`HIGH_VOLUME_REVERSAL`, with its own hold limit. `HIGH_VOLUME` marks older volume-trigger
+trades. Refusals carry named codes:
 
 | code | meaning |
 |---|---|
-| `BELOW_NEWS_PRINT` | under the threshold |
-| `BUCKET_NOT_SETTLED` | the bucket closed less than `RatioSettleMinutes` ago |
-| `BUCKET_PERFECTLY_BALANCED` | threshold reached with buy exactly equal to sell |
-| `ONE_SIDED_BUCKET` | no volume on one side at all; a data fault |
-| `NO_CLOSED_BUCKET` / `NO_FLOW_BARS` | nothing to score yet |
-| `FLOW_BARS_STALE` | newest bucket older than `MaxBarAge`; ingestion has stopped |
+| `BELOW_NEWS_PRINT` | trade rate or volume under the trigger |
+| `COUNT_PERFECTLY_BALANCED` | trigger reached with buys exactly equal to sells |
+| `NO_COUNT_BASELINE` | under two days of `flow_bars_15m` history |
+| `NO_FLOW_BARS` / `FLOW_BARS_STALE` | aggregation has not run, or has stopped |
 
 `strategy_verdicts` holds the current verdict, written every cycle.
 
@@ -74,9 +73,9 @@ Price is not read for the signal.
 
     max_open_trades_per_strategy   2
     max_open_per_side              1   never two positions the same way
-    max_open_high_volume           1   one news-print position at a time
-    cooldown_seconds             900   15 min between entries; seeded from the last trade at startup
-    stop-out block           12 h      no entry, either side, for 12 h after a stop (SL or EXCHANGE_SL)
+    max_open_high_volume           1   one HV position at a time
+    cooldown_seconds           86400   one entry a day on account 1; seeded from the last trade at startup
+    stop-out block           12 h      after a stop (SL/EXCHANGE_SL); binds only once cooldown < 12 h
     max_entries_per_day           20
     same-side loss block      60 min   after a losing trade on that side
     target lock                        after a target exit, the same side waits for the flow to turn
