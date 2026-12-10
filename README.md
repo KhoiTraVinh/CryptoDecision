@@ -86,12 +86,13 @@ All but the last three are `bot_config` columns, applied live without a restart.
 
     SL    2.00%   MinStopPct; the noise floor (1.5 x ATR never exceeds it on SOL)
     TP    4.00%   stop x TargetRiskMultiple (TARGET_RISK_MULTIPLE in .env, 2.0)
-    hold  60 min  high_volume_max_hold_minutes (reversal legs: 180)
+    hold  180 min high_volume_max_hold_minutes (account 1; reversal legs also 180)
 
 The stop and target rest on OKX as an OCO from the moment of entry, so they fire while the
 bot is down. The bot also checks them each cycle and closes on the hold limit. There is no
-other exit. With a 60-minute hold a 4% target is touched on roughly 10% of trades; most
-close on the timer.
+other exit. On the trade-count trigger (58 episodes, 7 weeks) a 4% target was reached before
+the stop 2% of the time at a 60-minute hold and 7% at 180, and the 180-minute hold was the
+only change that turned the sample positive; a 1/2/4% TP ladder made less than one 4% TP.
 
 Two floors sit under the stop: the **fee** floor (`roundTripFeeRate × MinStopAsFeeMultiple`,
 0.40%) and the **noise** floor (`MinStopPct`, 2.00%).
