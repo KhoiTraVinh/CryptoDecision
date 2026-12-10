@@ -30,6 +30,11 @@ WINDOW=$(setting FlowStrategy__Signal__CountWindowMinutes CountWindowMinutes)
 MINVOL=$(setting FlowStrategy__Signal__MinVolumeUsd MinVolumeUsd)
 MAXPS=$(setting FlowStrategy__Signal__MaxPerpSpotRatio MaxPerpSpotRatio)
 COUNTX=${COUNTX:-0}; WINDOW=${WINDOW:-5}; MINVOL=${MINVOL:-0}; MAXPS=${MAXPS:-0}
+# Trigger venues as a SQL list, e.g. 'BINANCE','OKX','BYBIT'.
+TV=$(docker exec "$BOT" printenv FlowStrategy__Signal__TriggerVenuesCsv 2>/dev/null || true)
+TV=${TV:-BINANCE,OKX,BYBIT}
+VENUES="'$(printf '%s' "$TV" | sed "s/ //g; s/,/','/g")'"
+NVEN=$(printf '%s' "$TV" | tr ',' '\n' | grep -c .)
 
 render() {
 clear 2>/dev/null || true
@@ -70,10 +75,10 @@ WITH b AS (
          sum(buy_volume_usd + sell_volume_usd) AS vol,
          sum(buy_count + sell_count) AS trades,
          count(*) AS venues
-  FROM flow_bars_15m WHERE symbol='$SYMBOL' AND bucket_start > now() - interval '7 days'
+  FROM flow_bars_15m WHERE symbol='$SYMBOL' AND exchange IN ($VENUES) AND bucket_start > now() - interval '7 days'
   GROUP BY bucket_start),
 base AS (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY trades) AS med
-         FROM b WHERE venues = (SELECT max(venues) FROM b)),
+         FROM b WHERE venues = $NVEN),
 g AS (SELECT to_timestamp(floor(extract(epoch from now())/900)*900) AS open_bar)
 SELECT to_char(bucket_start,'HH24:MI') AS bucket,
        '\$' || to_char(vol/1e6,'FM990.00') || 'M' AS volume,
@@ -91,13 +96,13 @@ bold "3. LIVE TRIGGER: last ${WINDOW} min trades >= ${COUNTX}x normal AND 15 min
 $PSQLT <<SQL
 WITH b AS (
   SELECT bucket_start, sum(buy_count + sell_count) AS trades, count(*) AS venues
-  FROM flow_bars_15m WHERE symbol='$SYMBOL' AND bucket_start > now() - interval '7 days'
+  FROM flow_bars_15m WHERE symbol='$SYMBOL' AND exchange IN ($VENUES) AND bucket_start > now() - interval '7 days'
   GROUP BY bucket_start),
 base AS (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY trades) * $WINDOW / 15.0 AS med
-         FROM b WHERE venues = (SELECT max(venues) FROM b)),
-t AS (SELECT sum(quote_qty) FILTER (WHERE symbol='$SYMBOL') AS vol,
-             count(*) FILTER (WHERE symbol='$SYMBOL' AND trade_time >= now() - interval '$WINDOW minutes') AS n,
-             count(*) FILTER (WHERE symbol='$SYMBOL' AND trade_time >= now() - interval '$WINDOW minutes' AND NOT is_buyer_maker) AS nb,
+         FROM b WHERE venues = $NVEN),
+t AS (SELECT sum(quote_qty) FILTER (WHERE symbol='$SYMBOL' AND exchange IN ($VENUES)) AS vol,
+             count(*) FILTER (WHERE symbol='$SYMBOL' AND exchange IN ($VENUES) AND trade_time >= now() - interval '$WINDOW minutes') AS n,
+             count(*) FILTER (WHERE symbol='$SYMBOL' AND exchange IN ($VENUES) AND trade_time >= now() - interval '$WINDOW minutes' AND NOT is_buyer_maker) AS nb,
              sum(quote_qty) FILTER (WHERE symbol='${SYMBOL}_PERP')
                / nullif(sum(quote_qty) FILTER (WHERE symbol='$SYMBOL' AND exchange='BINANCE'), 0) AS ps
       FROM trades WHERE symbol IN ('$SYMBOL', '${SYMBOL}_PERP') AND trade_time >= now() - interval '15 minutes')

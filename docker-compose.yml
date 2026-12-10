@@ -81,6 +81,12 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
         --topic binance.perp.trade.solusdt_perp --partitions 3 --replication-factor 1
         --config retention.ms=259200000 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic coinbase.trade.solusdt --partitions 3 --replication-factor 1
+        --config retention.ms=259200000 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic bitget.trade.solusdt --partitions 3 --replication-factor 1
+        --config retention.ms=259200000 &&
         echo All Kafka topics created successfully
     restart: "no"
 
@@ -285,6 +291,8 @@ services:
       FlowStrategy__Signal__CountWindowMinutes:      "${TRADE_COUNT_WINDOW_MINUTES:-5}"
       FlowStrategy__Signal__MinVolumeUsd:            "${HV_MIN_VOLUME_USD:-3300000}"
       FlowStrategy__Signal__MaxPerpSpotRatio:        "${HV_MAX_PERP_SPOT_RATIO:-5}"
+      # Spot venues the trigger sums. Add COINBASE,BITGET once they have 7 days of history.
+      FlowStrategy__Signal__TriggerVenuesCsv:        "${HV_TRIGGER_VENUES:-BINANCE,OKX,BYBIT}"
       FlowStrategy__TargetRiskMultiple:         "${TARGET_RISK_MULTIPLE:-2.0}"
       FlowStrategy__MinStopPct:                 "${MIN_STOP_PCT:-0.020}"
 

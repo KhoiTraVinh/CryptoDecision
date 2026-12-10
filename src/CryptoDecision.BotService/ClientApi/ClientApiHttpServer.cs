@@ -381,9 +381,9 @@ public sealed class ClientApiHttpServer(
         {
             try
             {
-                var live = await flowRepo.GetLiveFlowAsync(opts.Symbol, signal.CountWindowMinutes, ct);
+                var live = await flowRepo.GetLiveFlowAsync(opts.Symbol, signal.CountWindowMinutes, signal.TriggerVenues, ct);
                 volume = live.TotalUsd;
-                if (await flowRepo.GetTradeCountBaselineAsync(opts.Symbol, ct) is { } baseline and > 0)
+                if (await flowRepo.GetTradeCountBaselineAsync(opts.Symbol, signal.TriggerVenues, ct) is { } baseline and > 0)
                     countMultiple = live.TotalCount / (baseline * signal.CountWindowMinutes / 15.0);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

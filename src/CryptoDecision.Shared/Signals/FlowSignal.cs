@@ -14,11 +14,24 @@ namespace CryptoDecision.Shared.Signals;
 /// of SOL it kept 245 of 545 entries and turned +$18 into +$63; it did not hold on BTC or ETH.
 /// 0 = off.
 /// </param>
+/// <param name="TriggerVenuesCsv">
+/// Spot venues the trade count and volume are summed over. A venue added to ingestion stays
+/// out until it has 7 days of history: the baseline is a 7-day median, so adding it early
+/// inflates the multiple, and the baseline needs every listed venue in a bucket.
+/// </param>
 public sealed record FlowSignalOptions(
     double  TradeCountSurgeMultiple = 4.0,
     int     CountWindowMinutes      = 5,
     decimal MinVolumeUsd            = 3_300_000m,
-    double  MaxPerpSpotRatio        = 5.0);
+    double  MaxPerpSpotRatio        = 5.0,
+    string  TriggerVenuesCsv        = "BINANCE,OKX,BYBIT")
+{
+    public string[] TriggerVenues => TriggerVenuesCsv
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Select(v => v.ToUpperInvariant())
+        .Distinct()
+        .ToArray();
+}
 
 /// <summary>Values of bot_trades.entry_path. The position limits read them back.</summary>
 public static class EntryPaths

@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using CryptoDecision.IngestionService.Binance;
 using CryptoDecision.IngestionService.Bybit;
+using CryptoDecision.IngestionService.Bitget;
+using CryptoDecision.IngestionService.Coinbase;
 using CryptoDecision.IngestionService.Channels;
 using CryptoDecision.IngestionService.Configuration;
 using CryptoDecision.IngestionService.Health;
@@ -25,6 +27,8 @@ try
            .Enrich.WithMachineName()
            .Enrich.WithEnvironmentName());
 
+    builder.Services.Configure<CoinbaseSettings>(
+        builder.Configuration.GetSection(CoinbaseSettings.Section));
     builder.Services.Configure<BinancePerpSettings>(
         builder.Configuration.GetSection(BinancePerpSettings.Section));
     builder.Services.Configure<BinanceSettings>(
@@ -70,6 +74,10 @@ try
     builder.Services.AddSingleton<BybitWebSocketClient>();
     builder.Services.AddSingleton<BinancePerpTradeChannel>();
     builder.Services.AddSingleton<BinancePerpWebSocketClient>();
+    builder.Services.AddSingleton<CoinbaseTradeChannel>();
+    builder.Services.AddSingleton<CoinbaseWebSocketClient>();
+    builder.Services.AddSingleton<BitgetTradeChannel>();
+    builder.Services.AddSingleton<BitgetWebSocketClient>();
 
     // Per venue: WebSocket -> channel -> Kafka publisher.
     builder.Services.AddHostedService<BinanceIngestionWorker>();
@@ -85,6 +93,12 @@ try
     // Binance futures, for the spot-led filter: stored as SOLUSDT_PERP, never summed into spot.
     builder.Services.AddHostedService<BinancePerpIngestionWorker>();
     builder.Services.AddHostedService<BinancePerpKafkaBatchPublisherWorker>();
+
+    builder.Services.AddHostedService<CoinbaseIngestionWorker>();
+    builder.Services.AddHostedService<CoinbaseKafkaBatchPublisherWorker>();
+
+    builder.Services.AddHostedService<BitgetIngestionWorker>();
+    builder.Services.AddHostedService<BitgetKafkaBatchPublisherWorker>();
 
     // Opposite failure modes: "channels" catches Kafka falling behind, "feeds" catches a
     // socket delivering nothing (which leaves the channels empty).

@@ -143,7 +143,7 @@ public sealed class CrossVenueFlowStrategy(
             return FlowVerdict.Abstain("NO_COUNT_BASELINE",
                 "Not enough flow_bars_15m history for a 7-day trade-rate baseline.", 0.0, set.VenueCount);
 
-        var live     = await flowRepo.GetLiveFlowAsync(symbol, s.CountWindowMinutes, ct);
+        var live     = await flowRepo.GetLiveFlowAsync(symbol, s.CountWindowMinutes, s.TriggerVenues, ct);
         var multiple = live.TotalCount / (baseline * s.CountWindowMinutes / 15.0);
         var ofi      = live.TotalCount > 0 ? (double)(live.BuyCount - live.SellCount) / live.TotalCount : 0.0;
         var volume   = $"${live.TotalUsd / 1_000_000m:F2}M";
@@ -191,7 +191,7 @@ public sealed class CrossVenueFlowStrategy(
     {
         if (DateTime.UtcNow - _countBaselineAt > TimeSpan.FromMinutes(15))
         {
-            try { _countBaseline = await flowRepo.GetTradeCountBaselineAsync(symbol, ct); }
+            try { _countBaseline = await flowRepo.GetTradeCountBaselineAsync(symbol, tuning.Signal.TriggerVenues, ct); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 log.LogWarning(ex, "[XFlow] Trade-count baseline unreadable; count trigger skipped.");

@@ -13,11 +13,11 @@ public interface IFlowBarRepository
     Task<IReadOnlyList<Candle>> GetRecentCandlesAsync(
         string symbol, int minutes, CancellationToken ct = default);
 
-    /// <summary>15-minute taker volume and short-window trade counts, rolling to now, off raw trades.</summary>
-    Task<LiveFlow> GetLiveFlowAsync(string symbol, int countWindowMinutes, CancellationToken ct = default);
+    /// <summary>15-minute taker volume and short-window trade counts over <paramref name="venues"/>, off raw trades.</summary>
+    Task<LiveFlow> GetLiveFlowAsync(string symbol, int countWindowMinutes, string[] venues, CancellationToken ct = default);
 
-    /// <summary>Median trades per 15-minute bucket over 7 days, all venues; null until enough history.</summary>
-    Task<double?> GetTradeCountBaselineAsync(string symbol, CancellationToken ct = default);
+    /// <summary>Median trades per 15-minute bucket over 7 days across <paramref name="venues"/>; null until enough history.</summary>
+    Task<double?> GetTradeCountBaselineAsync(string symbol, string[] venues, CancellationToken ct = default);
 }
 
 /// <summary>Taker volume over the last 15 minutes and taker trade counts over the count window.</summary>
@@ -120,15 +120,15 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
         return new FlowBarSet(result, latest);
     }
 
-    public async Task<LiveFlow> GetLiveFlowAsync(string symbol, int countWindowMinutes, CancellationToken ct = default)
+    public async Task<LiveFlow> GetLiveFlowAsync(string symbol, int countWindowMinutes, string[] venues, CancellationToken ct = default)
     {
         // NOT is_buyer_maker = taker buy, as in flow_bars_15m. Perp trades sit under their
         // own symbol (SOLUSDT_PERP) and are only read for the perp/spot ratio.
         const string sql = """
-            SELECT COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @symbol AND NOT is_buyer_maker), 0),
-                   COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @symbol AND     is_buyer_maker), 0),
-                   COUNT(*) FILTER (WHERE symbol = @symbol AND NOT is_buyer_maker AND trade_time >= @countSince),
-                   COUNT(*) FILTER (WHERE symbol = @symbol AND     is_buyer_maker AND trade_time >= @countSince),
+            SELECT COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @symbol AND exchange = ANY(@venues) AND NOT is_buyer_maker), 0),
+                   COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @symbol AND exchange = ANY(@venues) AND     is_buyer_maker), 0),
+                   COUNT(*) FILTER (WHERE symbol = @symbol AND exchange = ANY(@venues) AND NOT is_buyer_maker AND trade_time >= @countSince),
+                   COUNT(*) FILTER (WHERE symbol = @symbol AND exchange = ANY(@venues) AND     is_buyer_maker AND trade_time >= @countSince),
                    COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @symbol AND exchange = 'BINANCE'), 0),
                    COALESCE(SUM(quote_qty) FILTER (WHERE symbol = @perp), 0)
             FROM trades
@@ -141,6 +141,7 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("symbol",     symbol);
         cmd.Parameters.AddWithValue("perp",       symbol + PerpSuffix);
+        cmd.Parameters.AddWithValue("venues",     venues);
         cmd.Parameters.AddWithValue("since",      NpgsqlDbType.TimestampTz, now.AddMinutes(-15));
         cmd.Parameters.AddWithValue("countSince", NpgsqlDbType.TimestampTz, now.AddMinutes(-countWindowMinutes));
 
@@ -153,24 +154,26 @@ public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRep
     /// <summary>Suffix ingestion gives perp trades (BinancePerp:SymbolSuffix).</summary>
     private const string PerpSuffix = "_PERP";
 
-    public async Task<double?> GetTradeCountBaselineAsync(string symbol, CancellationToken ct = default)
+    public async Task<double?> GetTradeCountBaselineAsync(string symbol, string[] venues, CancellationToken ct = default)
     {
-        // Only buckets where every venue reported; a missing venue would drag the baseline low.
+        // Only buckets where every listed venue reported; a missing one would drag the baseline low.
         const string sql = """
             WITH b AS (
                 SELECT bucket_start, SUM(buy_count + sell_count) AS trades, COUNT(*) AS venues
                 FROM flow_bars_15m
-                WHERE symbol = @symbol AND bucket_start >= now() - interval '7 days'
+                WHERE symbol = @symbol AND exchange = ANY(@venues)
+                  AND bucket_start >= now() - interval '7 days'
                 GROUP BY bucket_start
             )
             SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY trades), COUNT(*)
             FROM b
-            WHERE venues = (SELECT MAX(venues) FROM b)
+            WHERE venues = cardinality(@venues)
             """;
 
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("symbol", symbol);
+        cmd.Parameters.AddWithValue("venues", venues);
 
         await using var r = await cmd.ExecuteReaderAsync(ct);
         if (!await r.ReadAsync(ct) || r.IsDBNull(0)) return null;

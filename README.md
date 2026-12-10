@@ -22,7 +22,7 @@ OKX     ┘                                              │  trades → flow_ba
 
 | Service | Runtime | Role |
 |---|---|---|
-| **Ingestion** | .NET 9 worker | 3 spot WebSockets + Binance futures → Channels → Kafka |
+| **Ingestion** | .NET 9 worker | 5 spot WebSockets (Binance, OKX, Bybit, Coinbase, Bitget) + Binance futures → Kafka |
 | **Processor** | .NET 9 worker | Kafka → `COPY` → `trades`, `flow_bars_15m`, `klines_1m`; owns the base schema |
 | **Bot** (`bot`, `bot-customer`) | .NET 9 worker | HV → risk engine → OKX orders (or paper). One container per trading account |
 | **Polymarket** | .NET 9 worker | Separate esports bot; see `src/CryptoDecision.PolymarketService/README.md` |
@@ -47,7 +47,8 @@ trades) and `VOLUME_BREAKOUT` (trend + up-bar volume spike; commit `4ae724b`).
 
 Read live off raw trades every cycle (30 s):
 
-- trades across the three venues in the last `TRADE_COUNT_WINDOW_MINUTES` (5) reach
+- trades across the venues in `HV_TRIGGER_VENUES` (Binance, OKX, Bybit; Coinbase and Bitget
+  are ingested but join only after 7 days of history) in the last `TRADE_COUNT_WINDOW_MINUTES` (5) reach
   `TRADE_COUNT_SURGE_MULTIPLE` (4) × the 7-day normal rate (median 15-minute bucket ÷ 3), and
 - 15-minute volume is at least `HV_MIN_VOLUME_USD` ($3.3M), and
 - the surge is **spot-led**: Binance perp volume over 15 minutes is under

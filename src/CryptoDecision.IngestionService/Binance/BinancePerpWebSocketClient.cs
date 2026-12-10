@@ -68,7 +68,8 @@ public sealed class BinancePerpWebSocketClient(
 public sealed class BinancePerpSettings
 {
     public const string Section = "BinancePerp";
-    public string   BaseUrl      { get; set; } = "wss://fstream.binance.com";
+    // aggTrade lives under /market; the legacy /stream path connects but sends nothing.
+    public string   BaseUrl      { get; set; } = "wss://fstream.binance.com/market";
     public string[] Streams      { get; set; } = [];
     public string   SymbolSuffix { get; set; } = "_PERP";
 }
