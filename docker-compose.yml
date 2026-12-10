@@ -355,6 +355,9 @@ services:
       ClientApi__Port:                 "${CLIENT_API_PORT:-8090}"
       ClientApi__MinAmountUsd:         "${CLIENT_API_MIN_AMOUNT_USD:-10}"
       ClientApi__HistoryInstId:        "${CLIENT_API_HISTORY_INSTID:-SOL-USDT-SWAP}"
+      # The app's Poly tab reads this wallet (public data only), for account 1 alone.
+      # Same variable the polymarket service trades from; empty hides the tab.
+      ClientApi__Polymarket__Wallet:   "${POLY_FUNDER_ADDRESS:-}"
       # No default: ClientLinkStore throws at construction without it rather than
       # accept a customer's OKX secret it cannot encrypt. Generate with
       # `openssl rand -base64 32`.

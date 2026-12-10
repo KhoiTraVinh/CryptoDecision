@@ -135,6 +135,19 @@ if (builder.Configuration.GetValue("ClientApi:Enabled", false))
         c.Timeout     = TimeSpan.FromSeconds(okxOptions.TimeoutSeconds);
     });
     builder.Services.AddSingleton<OkxReadClient>();
+
+    // The operator's Polymarket wallet for the app's Poly tab: public reads only.
+    // Decompression is required — some Polymarket endpoints answer 406 without gzip.
+    var polyRead = new PolymarketReadSettings();
+    builder.Configuration.GetSection(PolymarketReadSettings.Section).Bind(polyRead);
+    builder.Services.AddSingleton(polyRead);
+    builder.Services.AddHttpClient(PolymarketReadClient.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(15))
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+        {
+            AutomaticDecompression = System.Net.DecompressionMethods.All,
+        });
+    builder.Services.AddSingleton<PolymarketReadClient>();
+
     builder.Services.AddSingleton<OkxCredentialVerifier>();
     builder.Services.AddSingleton<ClientLinkStore>();
     builder.Services.AddSingleton<ClientApiQueries>();

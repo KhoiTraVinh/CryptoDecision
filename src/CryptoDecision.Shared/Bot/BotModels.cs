@@ -113,6 +113,13 @@ public sealed record BotOptions
     public int          SameSideLossBlockMinutes { get; set; } = 60;
 
     /// <summary>
+    /// Minutes a strategy refuses any entry, either side, after one of its trades closed at
+    /// its stop (SL or EXCHANGE_SL). Other exits only wait for <see cref="CooldownSeconds"/>.
+    /// 0 disables. Operator's choice on 2026-12-10, replacing a 24 h cooldown after every entry.
+    /// </summary>
+    public int          StopLossBlockMinutes     { get; set; } = 720;
+
+    /// <summary>
     /// Order notional in USD, set from the app. 0 falls back to risk-based sizing. Always
     /// capped by Okx:MaxOrderNotionalUsd.
     /// </summary>

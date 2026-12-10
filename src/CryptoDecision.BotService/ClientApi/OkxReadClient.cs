@@ -96,6 +96,13 @@ public sealed class OkxReadClient(
         _ => $"OKX rejected the request: {msg ?? code ?? "unknown error"}",
     };
 
+    /// <summary>
+    /// Closed positions, or why they could not be read. The error is OKX's reason in
+    /// <see cref="Friendly"/> form, so the customer sees "IP not on the whitelist" rather
+    /// than a generic failure.
+    /// </summary>
+    public sealed record ClosedPositionsResult(IReadOnlyList<ClosedPosition>? Positions, string? Error);
+
     /// <summary>One closed position, as OKX settled it.</summary>
     public sealed record ClosedPosition(
         string Side, string Symbol, DateTime ClosedAt, string CloseReason, decimal PnlUsd);
@@ -107,7 +114,7 @@ public sealed class OkxReadClient(
     /// fees and funding into it (pnl + fee + fundingFee), while the bot excludes funding. The
     /// customer sees what their exchange statement says.
     /// </summary>
-    public async Task<IReadOnlyList<ClosedPosition>?> GetClosedPositionsAsync(
+    public async Task<ClosedPositionsResult> GetClosedPositionsAsync(
         OkxCreds creds, int limit, string? instId, CancellationToken ct)
     {
         // Filtered at OKX rather than after fetching, so the 100-row budget is spent on
@@ -117,7 +124,10 @@ public sealed class OkxReadClient(
 
         var res = await GetAsync(creds, query, ct);
 
-        if (!res.Ok || res.Data.ValueKind != JsonValueKind.Array) return null;
+        if (!res.Ok)
+            return new ClosedPositionsResult(null, res.Error ?? "OKX did not answer.");
+        if (res.Data.ValueKind != JsonValueKind.Array)
+            return new ClosedPositionsResult(null, "OKX returned an unexpected reply.");
 
         var list = new List<ClosedPosition>();
         foreach (var p in res.Data.EnumerateArray())
@@ -140,7 +150,7 @@ public sealed class OkxReadClient(
                 CloseReason(Str("type"), Dec("liqPenalty")),
                 Dec("realizedPnl")));
         }
-        return list;
+        return new ClosedPositionsResult(list, null);
     }
 
     /// <summary>

@@ -613,7 +613,8 @@ public sealed class TradingBotService(
 
     /// <summary>
     /// The limits an actionable signal must still clear, in order: one position per side,
-    /// no same-side re-entry soon after a loss, the news-print concurrency cap, and the
+    /// no entry soon after a stop-out, no same-side re-entry soon after a loss, the
+    /// news-print concurrency cap, and the
     /// news-print target lock. Returns true, after recording why, when one refuses.
     /// </summary>
     private async Task<bool> RefusedByLimitsAsync(
@@ -634,6 +635,31 @@ public sealed class TradingBotService(
             return await RefuseAsync(
                 $"{strat} {side} blocked: {sameSide} {side} already open (max {opts.MaxOpenPerSide}/side)",
                 "per-side refusal", ct);
+        }
+
+        if (opts.StopLossBlockMinutes > 0)
+        {
+            var lastStop = closedTrades
+                .Where(t => string.Equals(t.Strategy, strat, StringComparison.OrdinalIgnoreCase))
+                .Where(t => IsStopExit(t.CloseReason))
+                .Select(t => t.ClosedAt ?? t.OpenedAt)
+                .DefaultIfEmpty(DateTime.MinValue)
+                .Max();
+
+            var sinceStop = DateTime.UtcNow - lastStop;
+
+            if (lastStop > DateTime.MinValue && sinceStop.TotalMinutes < opts.StopLossBlockMinutes)
+            {
+                log.LogInformation(
+                    "[TradingBot] {Strat} signalled {Side} but its last stop-out was {Mins:F0} min " +
+                    "ago, inside the {Block} min block after a stop.",
+                    strat, side, sinceStop.TotalMinutes, opts.StopLossBlockMinutes);
+
+                return await RefuseAsync(
+                    $"{strat} {side} blocked: stopped out {sinceStop.TotalMinutes:F0} min ago " +
+                    $"(block {opts.StopLossBlockMinutes} min after a stop)",
+                    "stop-out block refusal", ct);
+            }
         }
 
         if (opts.SameSideLossBlockMinutes > 0)
@@ -701,6 +727,12 @@ public sealed class TradingBotService(
 
         return false;
     }
+
+    /// <summary>
+    /// A close at the stop: the bot's own SL exit, or the exchange OCO closing at a loss.
+    /// Manual closes (RECONCILE_EXTERNAL) and time exits are not stops.
+    /// </summary>
+    internal static bool IsStopExit(string? closeReason) => closeReason is "SL" or "EXCHANGE_SL";
 
     private static BotTrade? LastNewsPrint(IReadOnlyList<BotTrade> accountTrades) =>
         accountTrades

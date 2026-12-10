@@ -75,12 +75,13 @@ Price is not read for the signal.
     max_open_trades_per_strategy   2
     max_open_per_side              1   never two positions the same way
     max_open_high_volume           1   one news-print position at a time
-    cooldown_seconds           86400   one entry a day; seeded from the last trade at startup
+    cooldown_seconds             900   15 min between entries; seeded from the last trade at startup
+    stop-out block           12 h      no entry, either side, for 12 h after a stop (SL or EXCHANGE_SL)
     max_entries_per_day           20
     same-side loss block      60 min   after a losing trade on that side
     target lock                        after a target exit, the same side waits for the flow to turn
 
-All but the last two are `bot_config` columns, applied live without a restart.
+All but the last three are `bot_config` columns, applied live without a restart.
 
 ### Exits
 
