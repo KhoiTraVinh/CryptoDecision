@@ -79,7 +79,7 @@ public sealed partial class EsportsEntryWorker
 
                 // Marked on the first accepted leg, so a failed second leg never re-places the first.
                 _pairConditions.Add(m.ConditionId);
-                _restingOrders[result.OrderId!] = (m.TokenIds[i], level);
+                _restingOrders[result.OrderId!] = m.TokenIds[i];
                 _committedToday += notional;
                 _ordersSent++;
                 placedLegs++;

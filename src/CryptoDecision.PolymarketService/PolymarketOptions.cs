@@ -110,17 +110,6 @@ public sealed class PolymarketOptions
     /// <summary>Lowest allowed level: below a cent one tick is a large fraction of the value.</summary>
     public decimal MinAskPrice { get; set; } = 0.01m;
 
-    /// <summary>
-    /// Bid that jumps the queue at the entry level, e.g. 0.011 over 0.01; 0 = off. Only placeable
-    /// once the market's tick is 0.001 (price under ~0.04): a resting entry is then moved up to it,
-    /// and an entry placed after that point goes straight to it.
-    /// </summary>
-    public decimal PriorityPrice { get; set; }
-
-    /// <summary>Whether an order at <paramref name="price"/> may be moved up to <see cref="PriorityPrice"/>.</summary>
-    public bool IsPriorityBase(decimal price) =>
-        PriorityPrice > 0m && price < PriorityPrice && EntryPrices.Contains(price);
-
     /// <summary>Arm a side once its ask falls to this (dollars; 1.0 arms immediately).</summary>
     public decimal ArmBelowAsk { get; set; } = 0.09m;
 
@@ -479,19 +468,6 @@ public sealed class PolymarketOptions
             ];
 
         EntryPrices = EntryPrices.Distinct().OrderByDescending(p => p).ToArray();
-
-        if (PriorityPrice < 0m)
-            throw new InvalidOperationException($"Polymarket:PriorityPrice is {PriorityPrice}; must be >= 0 (0 disables it)");
-        if (PriorityPrice > 0m)
-        {
-            // Inside the cent above the entry level, on the 0.001 grid: anything else is a new level, not a queue jump.
-            var level = EntryPrices.Min();
-            if (PriorityPrice <= level || PriorityPrice >= level + 0.01m || PriorityPrice % 0.001m != 0m)
-                throw new InvalidOperationException(
-                    $"Polymarket:PriorityPrice is {PriorityPrice}; it must sit on the 0.001 grid strictly between {level} and {level + 0.01m}");
-            if (EntryPrices.Length > 1)
-                throw new InvalidOperationException("Polymarket:PriorityPrice needs a single entry level");
-        }
         Games = Games.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
         if (StakeUsd <= 0) throw new InvalidOperationException("Polymarket:StakeUsd must be > 0");

@@ -57,13 +57,7 @@ public sealed class ClobClient(
                 foreach (var raw in doc.RootElement.EnumerateArray())
                 {
                     var assetId = raw.TryGetProperty("asset_id", out var a) ? a.GetString() : null;
-                    if (string.IsNullOrEmpty(assetId)) continue;
-
-                    var book = Normalise(assetId, raw);
-                    books[assetId] = book;
-
-                    // The tick shrinks to 0.001 near 0 and 1; the book is the fresh source, the cache follows it.
-                    if (book.TickSize is { } tick) _tickSizes[assetId] = tick;
+                    if (!string.IsNullOrEmpty(assetId)) books[assetId] = Normalise(assetId, raw);
                 }
             }
             catch (Exception ex)
@@ -79,8 +73,7 @@ public sealed class ClobClient(
     {
         // Sorted here: the API's level order is not to be trusted, and BestAsk reads the first.
         var asks = Levels(raw, "asks").OrderBy(l => l.Price).ToList();
-        decimal? tick = TryDecimal(raw, "tick_size", out var t) && t > 0 ? t : null;
-        return new OrderBook(tokenId, asks, tick);
+        return new OrderBook(tokenId, asks);
     }
 
     private static List<BookLevel> Levels(JsonElement raw, string name)
@@ -326,10 +319,6 @@ public sealed class ClobClient(
             ? Math.Min(1m - tick, Math.Ceiling(price / tick) * tick)
             : Math.Max(tick, Math.Floor(price / tick) * tick);
         limit = Math.Round(limit, priceDecimals, MidpointRounding.AwayFromZero);
-
-        // An off-grid price is refused, not rounded: 0.011 on a 0.01 grid would quietly become 0.01.
-        if (limit != price)
-            return new OrderResult(false, 0, 0, null, $"price {price} is off this market's {tick} tick");
 
         // Size is 2dp, rounded down.
         var size = Math.Floor(shares * 100m) / 100m;

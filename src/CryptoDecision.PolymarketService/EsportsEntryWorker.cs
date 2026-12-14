@@ -24,14 +24,8 @@ public sealed partial class EsportsEntryWorker(
     /// <summary>conditionId to the token committed to. Blocks the other side when RestBothSides is off.</summary>
     private readonly Dictionary<string, string> _committedSide = [];
 
-    /// <summary>orderId to the token and price it rests at: finished matches are cancelled, entries moved to the priority price.</summary>
-    private readonly Dictionary<string, (string TokenId, decimal Price)> _restingOrders = [];
-
-    /// <summary>Tokens held at the last complete position read. A held token is never moved to the priority price.</summary>
-    private HashSet<string> _heldTokens = [];
-
-    /// <summary>When a priority bid for a token was last refused; retried after a minute.</summary>
-    private readonly Dictionary<string, DateTimeOffset> _priorityRefusedAt = [];
+    /// <summary>orderId to the token it rests on, so orders on finished matches can be cancelled.</summary>
+    private readonly Dictionary<string, string> _restingOrders = [];
 
     /// <summary>Orders this process placed, kept until accounted for; the only way to tell a fill from a cancel.</summary>
     private readonly Dictionary<string, (string TokenId, decimal Level, string Game)> _ourOrders = [];
@@ -75,10 +69,9 @@ public sealed partial class EsportsEntryWorker(
         _opt.Validate();
 
         log.LogInformation(
-            "Esports entry bot starting. Mode={Mode} Stake={Stake} Levels=[{Levels}] Priority={Priority} MinVolume=${Volume} Games=[{Games}] DailyCap=${Cap} BothSides={Both} TakeProfit={TakeProfit}",
+            "Esports entry bot starting. Mode={Mode} Stake={Stake} Levels=[{Levels}] MinVolume=${Volume} Games=[{Games}] DailyCap=${Cap} BothSides={Both} TakeProfit={TakeProfit}",
             _opt.DryRun ? "DRY RUN (no orders sent)" : "LIVE (real money)",
-            _opt.StakeSummary(), string.Join(", ", _opt.EntryPrices),
-            _opt.PriorityPrice > 0m ? $"{_opt.PriorityPrice} once the tick is 0.001" : "off", _opt.MinVolumeUsd,
+            _opt.StakeSummary(), string.Join(", ", _opt.EntryPrices), _opt.MinVolumeUsd,
             string.Join(", ", _opt.Games), _opt.MaxDailyUsd, _opt.RestBothSides,
             _opt.TakeProfitGames.Count == 0
                 ? "off (hold to resolution)"
@@ -224,15 +217,9 @@ public sealed partial class EsportsEntryWorker(
 
         // Only markets with at least one unplaced level can produce an order.
         var open = _markets.Where(HasWorkLeft).ToList();
-        var moves = PriorityCandidates();
-        if (open.Count == 0 && moves.Count == 0) return;
+        if (open.Count == 0) return;
 
-        var books = await clob.GetBooksAsync(
-            open.SelectMany(m => m.TokenIds).Concat(moves.Select(m => m.TokenId)).Distinct().ToList(), ct);
-
-        // First: a collapse is when the queue at the entry level gets swept.
-        var moved = await MoveToPriorityAsync(moves, books, ct);
-
+        var books = await clob.GetBooksAsync(open.SelectMany(m => m.TokenIds).Distinct().ToList(), ct);
         var placed = 0;
         var armed = 0;
         var nearest = 1m;
@@ -267,23 +254,22 @@ public sealed partial class EsportsEntryWorker(
                     if (ask is null) continue;
                     if (ask.Value <= level) { tooLate++; continue; }
 
-                    if (await TryPlaceAsync(market, tokenId, outcome, level, book, ct)) placed++;
+                    if (await TryPlaceAsync(market, tokenId, outcome, level, ask.Value, ct)) placed++;
                 }
             }
         }
 
         // Cycles that placed an order are always logged; quiet ones once a minute.
-        var quiet = placed == 0 && moved == 0 && DateTimeOffset.UtcNow - _lastCycleLog < TimeSpan.FromSeconds(60);
+        var quiet = placed == 0 && DateTimeOffset.UtcNow - _lastCycleLog < TimeSpan.FromSeconds(60);
         if (quiet) return;
         _lastCycleLog = DateTimeOffset.UtcNow;
 
         log.LogInformation(
             "Cycle: {Markets} in play, {Open} watched, {Armed} inside the band {Arm} -> {Placed} placed " +
-            "({TooLate} already below the level, {Done} done earlier, {Gapped} under the floor), " +
-            "{Moved} moved to priority ({Waiting} entries still waiting for the 0.001 tick). " +
+            "({TooLate} already below the level, {Done} done earlier, {Gapped} under the floor). " +
             "{Resting} resting, ${Committed} today. Lowest ask {Nearest} on {Where}",
             _markets.Count, open.Count, armed, _opt.ArmSummary(), placed, tooLate, alreadyDone, _skippedBelowBand,
-            moved, moves.Count - moved, _restingOrders.Count, _committedToday,
+            _restingOrders.Count, _committedToday,
             nearest < 1m ? nearest.ToString("0.###") : "none",
             nearest < 1m ? nearestOn : "-");
     }
@@ -340,18 +326,11 @@ public sealed partial class EsportsEntryWorker(
     }
 
     private async Task<bool> TryPlaceAsync(
-        EsportsMarket market, string tokenId, string outcome, decimal level, OrderBook book, CancellationToken ct)
+        EsportsMarket market, string tokenId, string outcome, decimal level, decimal ask, CancellationToken ct)
     {
         if (_placed.Contains(Key(tokenId, level))) return false;
 
-        var ask = book.BestAsk!.Value;
-
-        // Already on the fine grid: skip the queue at the level and rest at the priority price directly.
-        var price = _opt.IsPriorityBase(level) && PriorityPlaceable(book) ? _opt.PriorityPrice : level;
-        var tag = price == level ? "" : " (priority)";
-
         // Read per order (the night schedule changes it); whole shares, so the stake is a ceiling.
-        // Sized at the entry level even at the priority price: same shares, the queue jump costs the extra.
         var stake = _opt.StakeFor(DateTimeOffset.UtcNow, market.Game);
 
         var shares = Math.Floor(stake / level);
@@ -362,7 +341,7 @@ public sealed partial class EsportsEntryWorker(
             return false;
         }
 
-        var notional = shares * price;
+        var notional = shares * level;
 
         if (_opt.MaxDailyUsd > 0 && _committedToday + notional > _opt.MaxDailyUsd)
         {
@@ -374,30 +353,30 @@ public sealed partial class EsportsEntryWorker(
         if (_opt.DryRun)
         {
             log.LogInformation(
-                "WOULD REST {Shares} x {Outcome} @ {Level}{Tag} (ask now {Ask}, costs ${Notional}) | {Game} | vol ${Volume} | {Question}",
-                shares, outcome, price, tag, ask, notional, market.Game, market.VolumeUsd.ToString("0"), market.Question);
+                "WOULD REST {Shares} x {Outcome} @ {Level} (ask now {Ask}, costs ${Notional}) | {Game} | vol ${Volume} | {Question}",
+                shares, outcome, level, ask, notional, market.Game, market.VolumeUsd.ToString("0"), market.Question);
 
-            Commit(market, tokenId, level, price, orderId: null);
+            Commit(market, tokenId, level, orderId: null);
             _committedToday += notional;
             return true;
         }
 
-        var result = await clob.PlaceRestingBuyAsync(tokenId, price, shares, market.NegRisk, ct);
+        var result = await clob.PlaceRestingBuyAsync(tokenId, level, shares, market.NegRisk, ct);
 
         if (!result.Ok)
         {
             log.LogWarning("Order rejected for {Outcome} @ {Level} on {Question}: {Error}",
-                outcome, price, market.Question, result.Error);
+                outcome, level, market.Question, result.Error);
             return false;
         }
 
         _committedToday += notional;
         _ordersSent++;
-        Commit(market, tokenId, level, price, result.OrderId);
+        Commit(market, tokenId, level, result.OrderId);
 
         log.LogInformation(
-            "RESTING {Shares} x {Outcome} @ {Level}{Tag} (costs ${Notional}) | ask now {Ask} | {Game} | vol ${Volume} | order {OrderId} | {Question}",
-            shares, outcome, price, tag, notional, ask, market.Game, market.VolumeUsd.ToString("0"), result.OrderId, market.Question);
+            "RESTING {Shares} x {Outcome} @ {Level} (costs ${Notional}) | ask now {Ask} | {Game} | vol ${Volume} | order {OrderId} | {Question}",
+            shares, outcome, level, notional, ask, market.Game, market.VolumeUsd.ToString("0"), result.OrderId, market.Question);
 
         if (result.FilledShares > 0)
             log.LogInformation("  ...and {Filled} shares filled immediately for ${Notional}",
@@ -406,120 +385,18 @@ public sealed partial class EsportsEntryWorker(
         return true;
     }
 
-    /// <summary>
-    /// Records a placement at <paramref name="price"/> for entry <paramref name="level"/>, and pins
-    /// the market to this side (read only when RestBothSides is off).
-    /// </summary>
-    private void Commit(EsportsMarket market, string tokenId, decimal level, decimal price, string? orderId)
+    /// <summary>Records a placement and pins the market to this side (read only when RestBothSides is off).</summary>
+    private void Commit(EsportsMarket market, string tokenId, decimal level, string? orderId)
     {
         _placed.Add(Key(tokenId, level));
-        if (price != level) _placed.Add(Key(tokenId, price));
         _committedSide[market.ConditionId] = tokenId;
         if (!string.IsNullOrEmpty(orderId))
         {
-            _restingOrders[orderId] = (tokenId, price);
+            _restingOrders[orderId] = tokenId;
 
             // Game captured now: the market may have left the scan when the order goes missing.
-            // Level, not price: a re-arm re-opens the entry level, which then moves up again.
             _ourOrders[orderId] = (tokenId, level, market.Game);
         }
-    }
-
-    /// <summary>The fine grid is in force and the ask is above the priority price, so the bid rests instead of crossing.</summary>
-    private bool PriorityPlaceable(OrderBook book) =>
-        _opt.PriorityPrice > 0m
-        && book.TickSize is { } tick && tick > 0m && _opt.PriorityPrice % tick == 0m
-        && book.BestAsk is { } ask && ask > _opt.PriorityPrice;
-
-    /// <summary>Tokens with an entry-level bid resting that has not been moved to the priority price, and is not held.</summary>
-    private List<(EsportsMarket Market, string TokenId, decimal Level, List<string> OrderIds)> PriorityCandidates()
-    {
-        if (_opt.PriorityPrice <= 0m) return [];
-
-        var now = DateTimeOffset.UtcNow;
-        var result = new List<(EsportsMarket, string, decimal, List<string>)>();
-
-        foreach (var group in _restingOrders.Where(kv => _opt.IsPriorityBase(kv.Value.Price)).GroupBy(kv => kv.Value.TokenId))
-        {
-            var token = group.Key;
-            if (_placed.Contains(Key(token, _opt.PriorityPrice))) continue;
-
-            // A partial fill shows as a position: leave its remainder where it is.
-            if (_heldTokens.Contains(token)) continue;
-            if (_priorityRefusedAt.TryGetValue(token, out var at) && now - at < TimeSpan.FromMinutes(1)) continue;
-
-            var market = _markets.FirstOrDefault(m => m.TokenIds.Contains(token));
-            if (market is null) continue;
-
-            result.Add((market, token, group.First().Value.Price, group.Select(kv => kv.Key).ToList()));
-        }
-
-        return result;
-    }
-
-    /// <summary>
-    /// Moves resting entry bids up to the priority price once the tick allows it: the new bid is
-    /// placed first and the old one cancelled after, so a sweep in between never finds nothing resting.
-    /// </summary>
-    private async Task<int> MoveToPriorityAsync(
-        IReadOnlyList<(EsportsMarket Market, string TokenId, decimal Level, List<string> OrderIds)> moves,
-        IReadOnlyDictionary<string, OrderBook> books, CancellationToken ct)
-    {
-        var moved = 0;
-        var price = _opt.PriorityPrice;
-
-        foreach (var (market, token, level, oldIds) in moves)
-        {
-            if (!books.TryGetValue(token, out var book) || !PriorityPlaceable(book)) continue;
-
-            var index = market.TokenIds.ToList().IndexOf(token);
-            var outcome = index >= 0 && index < market.Outcomes.Count ? market.Outcomes[index] : token[..8];
-
-            // The same shares the entry level bought, not the stake re-divided: 100 at 0.01 stays 100 at 0.011.
-            var stake = _opt.StakeFor(DateTimeOffset.UtcNow, market.Game);
-            var shares = Math.Floor(stake / level);
-            if (shares < MinOrderShares) continue;
-            var notional = shares * price;
-
-            var result = await clob.PlaceRestingBuyAsync(token, price, shares, market.NegRisk, ct);
-            if (!result.Ok)
-            {
-                _priorityRefusedAt[token] = DateTimeOffset.UtcNow;
-                log.LogWarning("Priority bid rejected for {Outcome} @ {Price} on {Question}: {Error}; the {Level} bid stays",
-                    outcome, price, market.Question, result.Error, level);
-                continue;
-            }
-
-            _ordersSent++;
-            moved++;
-            Commit(market, token, level, price, result.OrderId);
-
-            // Dropped before the cancel's outcome is known: an untracked old order can never be re-armed into a duplicate.
-            foreach (var id in oldIds)
-            {
-                _restingOrders.Remove(id);
-                _ourOrders.Remove(id);
-                _missingOnce.Remove(id);
-            }
-
-            var cancelled = await clob.CancelOrdersAsync(oldIds, ct);
-            if (cancelled == oldIds.Count)
-            {
-                log.LogInformation(
-                    "PRIORITY {Shares} x {Outcome} @ {Price} (moved up from {Level}, costs ${Notional}) | ask now {Ask} | {Game} | order {OrderId} | {Question}",
-                    shares, outcome, price, level, notional, book.BestAsk, market.Game, result.OrderId, market.Question);
-            }
-            else
-            {
-                // Both rest until the next sync shows the truth; count the extra stake against the cap.
-                _committedToday += notional;
-                log.LogWarning(
-                    "PRIORITY {Shares} x {Outcome} @ {Price} placed, but cancelling the {Level} bid failed: both are resting on {Question}",
-                    shares, outcome, price, level, market.Question);
-            }
-        }
-
-        return moved;
     }
 
     /// <summary>
@@ -547,13 +424,9 @@ public sealed partial class EsportsEntryWorker(
                 // Take-profits are kept apart so entry management (re-arm, cancels) never touches them.
                 if (o.Side == "SELL") { sells.Add(o); continue; }
                 if (o.Side != "BUY") continue;
-                _restingOrders[o.Id] = (o.TokenId, o.Price);
+                _restingOrders[o.Id] = o.TokenId;
                 if (IsPairOrder(o)) _pairOrderTokens.Add(o.TokenId);
                 _placed.Add(Key(o.TokenId, o.Price));
-
-                // A priority bid stands in for the entry level; without this a restart would rest a second one there.
-                if (_opt.PriorityPrice > 0m && o.Price == _opt.PriorityPrice)
-                    foreach (var level in _opt.EntryPrices) _placed.Add(Key(o.TokenId, level));
 
                 _missingOnce.Remove(o.Id);
             }
@@ -587,8 +460,6 @@ public sealed partial class EsportsEntryWorker(
                 // A position does not say which level bought it, so block them all.
                 foreach (var level in _opt.EntryPrices) _placed.Add(Key(p.TokenId, level));
             }
-
-            _heldTokens = held;
         }
         catch (Exception ex)
         {
@@ -761,12 +632,7 @@ public sealed partial class EsportsEntryWorker(
             _missingOnce.Remove(orderId);
 
             if (!_opt.ReArmGames.Contains(o.Game)) continue;
-            if (_placed.Remove(Key(o.TokenId, o.Level)))
-            {
-                rearmed++;
-                // A cancelled priority bid re-opens its entry level, and that may move up again.
-                if (_opt.PriorityPrice > 0m) _placed.Remove(Key(o.TokenId, _opt.PriorityPrice));
-            }
+            if (_placed.Remove(Key(o.TokenId, o.Level))) rearmed++;
         }
 
         if (rearmed > 0)
@@ -783,7 +649,7 @@ public sealed partial class EsportsEntryWorker(
         if (_restingOrders.Count == 0 || _opt.DryRun) return;
 
         var live = _markets.SelectMany(m => m.TokenIds).ToHashSet();
-        var stale = _restingOrders.Where(kv => !live.Contains(kv.Value.TokenId)).Select(kv => kv.Key).ToList();
+        var stale = _restingOrders.Where(kv => !live.Contains(kv.Value)).Select(kv => kv.Key).ToList();
         if (stale.Count == 0) return;
 
         var cancelled = await clob.CancelOrdersAsync(stale, ct);
