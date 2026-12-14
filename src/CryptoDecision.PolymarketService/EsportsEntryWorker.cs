@@ -351,13 +351,14 @@ public sealed partial class EsportsEntryWorker(
         var tag = price == level ? "" : " (priority)";
 
         // Read per order (the night schedule changes it); whole shares, so the stake is a ceiling.
+        // Sized at the entry level even at the priority price: same shares, the queue jump costs the extra.
         var stake = _opt.StakeFor(DateTimeOffset.UtcNow, market.Game);
 
-        var shares = Math.Floor(stake / price);
+        var shares = Math.Floor(stake / level);
         if (shares < MinOrderShares)
         {
             log.LogWarning("Stake ${Stake} at {Level} is only {Shares} whole shares, under Polymarket's {Min}-share minimum; skipping",
-                stake, price, shares, MinOrderShares);
+                stake, level, shares, MinOrderShares);
             return false;
         }
 
@@ -474,8 +475,9 @@ public sealed partial class EsportsEntryWorker(
             var index = market.TokenIds.ToList().IndexOf(token);
             var outcome = index >= 0 && index < market.Outcomes.Count ? market.Outcomes[index] : token[..8];
 
+            // The same shares the entry level bought, not the stake re-divided: 100 at 0.01 stays 100 at 0.011.
             var stake = _opt.StakeFor(DateTimeOffset.UtcNow, market.Game);
-            var shares = Math.Floor(stake / price);
+            var shares = Math.Floor(stake / level);
             if (shares < MinOrderShares) continue;
             var notional = shares * price;
 
