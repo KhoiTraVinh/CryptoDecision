@@ -463,8 +463,8 @@ public sealed class ClientApiHttpServer(
     /* ── /api/poly ──────────────────────────────────────────────────────── */
 
     /// <summary>
-    /// The operator's Polymarket wallet: cash, positions, seven local days and recent activity.
-    /// Other accounts get 404, which the app reads as "no Polymarket tab".
+    /// The operator's Polymarket wallet: cash, open positions, and realised PnL over the last
+    /// <see cref="PolyWindowDays"/> local days. Other accounts get 404, which the app reads as "no Polymarket tab".
     /// </summary>
     private async Task GetPolyAsync(HttpListenerContext http, CancellationToken ct)
     {
@@ -480,51 +480,41 @@ public sealed class ClientApiHttpServer(
 
         var offset = TimeSpan.FromHours(polySettings.UtcOffsetHours);
         var today  = (DateTime.UtcNow + offset).Date;
-        var since  = today.AddDays(-6) - offset;   // start of the 7th local day back, in UTC
+        var since  = today.AddDays(1 - PolyWindowDays) - offset;   // start of the oldest local day, in UTC
 
+        // All four in parallel; the closed read pages sequentially (~3 pages a month) and sets the pace.
         var cashTask      = poly.GetCashAsync(ct);
         var positionsTask = poly.GetPositionsAsync(ct);
-        var activityTask  = poly.GetActivityAsync(since, maxPages: 4, ct);
-        await Task.WhenAll(cashTask, positionsTask, activityTask);
+        var closedTask    = poly.GetClosedSinceAsync(since, maxPages: 10, ct);
+        var activityTask  = poly.GetActivityAsync(DateTime.UtcNow, maxPages: 1, ct);   // only for the last buy
+        await Task.WhenAll(cashTask, positionsTask, closedTask, activityTask);
 
         var positions = positionsTask.Result;
-        var activity  = activityTask.Result;
-        if (positions is null && activity is null)
+        var (closed, complete) = closedTask.Result;
+        if (positions is null && closed is null)
         {
             // 424, not 5xx (see GetHistoryAsync).
             await WriteAsync(http, 424, new { error = "Could not reach Polymarket. Try again in a minute." });
             return;
         }
 
-        static string Kind(PolyActivity a) => a.Type switch
-        {
-            "TRADE"  => a.Side is { Length: > 0 } s ? s : "TRADE",
-            "REDEEM" => a.UsdcSize > 0m ? "WIN" : "LOSS",
-            _        => a.Type,
-        };
+        var rows = closed ?? [];
 
-        var rows = activity ?? [];
-        var days = Enumerable.Range(0, 7)
-            .Select(i => today.AddDays(-i))
-            .Select(day =>
+        // Days with something closed, newest first; a closed position counts on the day of its last event.
+        var days = rows
+            .GroupBy(c => (c.At + offset).Date)
+            .OrderByDescending(g => g.Key)
+            .Select(g => new
             {
-                var inDay = rows.Where(a => (a.At + offset).Date == day).ToList();
-                var spent    = inDay.Where(a => Kind(a) == "BUY").Sum(a => a.UsdcSize);
-                var returned = inDay.Where(a => Kind(a) is "SELL" or "WIN").Sum(a => a.UsdcSize);
-                return new
-                {
-                    date        = day.ToString("yyyy-MM-dd"),
-                    spentUsd    = spent,
-                    returnedUsd = returned,
-                    netUsd      = returned - spent,
-                    buys        = inDay.Count(a => Kind(a) == "BUY"),
-                    wins        = inDay.Count(a => Kind(a) == "WIN"),
-                };
+                date    = g.Key.ToString("yyyy-MM-dd"),
+                closed  = g.Count(),
+                wins    = g.Count(c => c.PnlUsd > 0m),
+                netUsd  = g.Sum(c => c.PnlUsd),
             })
             .ToList();
 
-        // Set when the page cap stopped the read short of seven days.
-        DateTime? completeFrom = rows.Count > 0 && rows[^1].At > since ? rows[^1].At : null;
+        var realised = rows.Sum(c => c.PnlUsd);
+        var openPnl  = positions?.Sum(p => p.PnlUsd);
 
         await WriteAsync(http, 200, new
         {
@@ -537,16 +527,21 @@ public sealed class ClientApiHttpServer(
                 title = p.Title, outcome = p.Outcome, size = p.Size, avgPrice = p.AvgPrice,
                 curPrice = p.CurPrice, valueUsd = p.ValueUsd, pnlUsd = p.PnlUsd,
             }),
-            lastBuyAt         = rows.FirstOrDefault(a => Kind(a) == "BUY")?.At,
+            lastBuyAt         = activityTask.Result?.FirstOrDefault(a => a.Type == "TRADE" && a.Side == "BUY")?.At,
+            windowDays        = PolyWindowDays,
+            realisedUsd       = closed is null ? (decimal?)null : realised,
+            openPnlUsd        = openPnl,
+            netUsd            = closed is null || openPnl is null ? (decimal?)null : realised + openPnl,
+            closedCount       = closed?.Count,
+            winCount          = closed?.Count(c => c.PnlUsd > 0m),
             days,
-            completeFrom,
-            recent            = rows.Take(40).Select(a => new
-            {
-                at = a.At, kind = Kind(a), title = a.Title, outcome = a.Outcome,
-                price = a.Price, size = a.Size, usdc = a.UsdcSize,
-            }),
+            // Set when the page cap stopped the read short of the window.
+            completeFrom      = !complete && rows.Count > 0 ? rows[^1].At : (DateTime?)null,
         });
     }
+
+    /// <summary>Local days covered by the Poly tab's PnL.</summary>
+    private const int PolyWindowDays = 30;
 
     /* ── Helpers ────────────────────────────────────────────────────────── */
 

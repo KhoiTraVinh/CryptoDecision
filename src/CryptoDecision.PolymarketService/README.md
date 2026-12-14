@@ -242,6 +242,7 @@ in đều, dù có vào lệnh hay không.
 | `POLY_REST_BOTH_SIDES` | `true` | Nguồn lợi nhuận. Xem mục dưới |
 | `POLY_ARM_BELOW_ASK` | `0.09` | Ngưỡng **dự phòng** cho môn không khai báo riêng. Giá tính theo **đồng**, nên `1.0` = 100 xu = vào ngay, **không phải** 1 xu. Mức lệnh nằm chờ là `POLY_ENTRY_PRICES` |
 | `POLY_ARM_BY_GAME` | `Counter-Strike=0.03,Valorant=0.03,LoL=0.09,Dota 2=0.09` | Ngưỡng arm **theo từng môn**. CS2 và Valorant kết thúc map ngay khi đủ 13 round nên giá rơi một nhịp; LoL và Dota rỉ máu vài phút nên ngưỡng cao vẫn với tới được |
+| `POLY_PRIORITY_PRICE` | `0` (tắt) | Chen hàng, vd `0.011`. Lệnh 0.01 vẫn đặt như cũ; khi market chuyển sang bước giá 0.001 (giá dưới ~0.04) bot đặt lệnh 0.011 trước rồi huỷ lệnh 0.01, nên đứng trước **mọi** bid 0.01. Lệnh đặt sau lúc đó vào thẳng 0.011. Thắng ăn ~91x thay vì 100x. Chỉ dùng khi `POLY_ENTRY_PRICES` có một mức |
 
 ### Vì sao không có chốt lời (TP)
 

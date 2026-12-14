@@ -14,8 +14,8 @@ public sealed record EsportsMarket(
 
 public sealed record BookLevel(decimal Price, decimal Size);
 
-/// <summary>Asks sorted cheapest first.</summary>
-public sealed record OrderBook(string TokenId, IReadOnlyList<BookLevel> Asks)
+/// <summary>Asks sorted cheapest first. <paramref name="TickSize"/> is null when the book did not report it.</summary>
+public sealed record OrderBook(string TokenId, IReadOnlyList<BookLevel> Asks, decimal? TickSize = null)
 {
     public decimal? BestAsk => Asks.Count > 0 ? Asks[0].Price : null;
 }

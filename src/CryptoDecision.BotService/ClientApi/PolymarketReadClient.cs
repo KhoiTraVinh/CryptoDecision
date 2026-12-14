@@ -32,7 +32,13 @@ public sealed record PolyPosition(
     string Title, string Outcome, decimal Size, decimal AvgPrice, decimal CurPrice,
     decimal ValueUsd, decimal PnlUsd);
 
-/// <summary>One activity row. On a REDEEM, <c>UsdcSize</c> is the payout (0 for the losing side).</summary>
+/// <summary>A closed position: <c>At</c> is its last event (fill, sale or redeem), <c>PnlUsd</c> Polymarket's realised figure.</summary>
+public sealed record PolyClosed(DateTime At, string Title, string Outcome, decimal PnlUsd);
+
+/// <summary>
+/// One activity row. <c>UsdcSize</c> on a REDEEM reads 0 for every wallet since ~2026-11-16, so
+/// payouts are never summed from here; realised PnL comes from closed positions instead.
+/// </summary>
 public sealed record PolyActivity(
     DateTime At, string Type, string Side, string Title, string Outcome,
     decimal Price, decimal Size, decimal UsdcSize);
@@ -99,6 +105,47 @@ public sealed class PolymarketReadClient(
                 .OrderByDescending(p => p.ValueUsd)
                 .ToList();
         }
+    }
+
+    /// <summary>
+    /// Closed positions whose last event is at or after <paramref name="since"/>, newest first.
+    /// <c>sort_by=TIMESTAMP</c> orders by last event, descending, which lets the read stop early.
+    /// Null when the first page cannot be read; <paramref name="complete"/> is false when the page cap cut it short.
+    /// </summary>
+    public async Task<(IReadOnlyList<PolyClosed>? Rows, bool Complete)> GetClosedSinceAsync(
+        DateTime since, int maxPages, CancellationToken ct)
+    {
+        var rows = new List<PolyClosed>();
+        string? cursor = null;
+
+        for (var page = 0; page < maxPages; page++)
+        {
+            var path = $"/v2/positions?user={settings.Wallet}&status=closed&sort_by=TIMESTAMP&limit=500"
+                     + (cursor is null ? "" : $"&cursor={Uri.EscapeDataString(cursor)}");
+            var doc = await GetJsonAsync(path, ct);
+            if (doc is null) return page == 0 ? (null, false) : (rows, false);
+
+            using (doc)
+            {
+                if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                    return page == 0 ? (null, false) : (rows, false);
+
+                foreach (var p in data.EnumerateArray())
+                {
+                    var at = p.TryGetProperty("last_event_at", out var ts) && ts.TryGetInt64(out var s)
+                        ? DateTimeOffset.FromUnixTimeSeconds(s).UtcDateTime : default;
+                    if (at < since) return (rows, true);
+                    rows.Add(new PolyClosed(at, Str(p, "title"), Str(p, "outcome"), Dec(p, "realized_pnl")));
+                }
+
+                var more = doc.RootElement.TryGetProperty("pagination", out var pg)
+                           && pg.TryGetProperty("has_more", out var hm) && hm.ValueKind == JsonValueKind.True;
+                cursor = more && pg.TryGetProperty("next_cursor", out var nc) && nc.ValueKind == JsonValueKind.String
+                    ? nc.GetString() : null;
+                if (cursor is null) return (rows, true);
+            }
+        }
+        return (rows, false);
     }
 
     /// <summary>

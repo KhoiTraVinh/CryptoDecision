@@ -367,6 +367,8 @@ services:
       Polymarket__DryRun:          "${POLY_DRY_RUN:-true}"
 
       Polymarket__EntryPricesCsv:  "${POLY_ENTRY_PRICES:-}"
+      # Queue jump, e.g. 0.011 over the 0.01 level; placed once the market's tick is 0.001. 0 = off.
+      Polymarket__PriorityPrice:   "${POLY_PRIORITY_PRICE:-0}"
       Polymarket__StakeUsd:        "${POLY_STAKE_USD:-0.20}"
 
       # Stake rieng cho tung game, vd "Dota 2=5,LoL=5". Game khong co ten dung StakeUsd.
