@@ -92,7 +92,7 @@ All but the last three are `bot_config` columns, applied live without a restart.
 
     SL    2.00%   MinStopPct; the noise floor (1.5 x ATR never exceeds it on SOL)
     TP    4.00%   stop x TargetRiskMultiple (TARGET_RISK_MULTIPLE in .env, 2.0)
-    hold   90 min high_volume_max_hold_minutes and high_volume_reversal_max_hold_minutes (since 12-15)
+    hold  120 min high_volume_max_hold_minutes and high_volume_reversal_max_hold_minutes (since 12-15)
 
 The stop and target rest on OKX as an OCO from the moment of entry, so they fire while the
 bot is down. The bot also checks them each cycle and closes on the hold limit. There is no
