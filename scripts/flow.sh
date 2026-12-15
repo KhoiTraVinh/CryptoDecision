@@ -28,8 +28,7 @@ setting() {
 COUNTX=$(setting FlowStrategy__Signal__TradeCountSurgeMultiple TradeCountSurgeMultiple)
 WINDOW=$(setting FlowStrategy__Signal__CountWindowMinutes CountWindowMinutes)
 MINVOL=$(setting FlowStrategy__Signal__MinVolumeUsd MinVolumeUsd)
-MAXPS=$(setting FlowStrategy__Signal__MaxPerpSpotRatio MaxPerpSpotRatio)
-COUNTX=${COUNTX:-0}; WINDOW=${WINDOW:-5}; MINVOL=${MINVOL:-0}; MAXPS=${MAXPS:-0}
+COUNTX=${COUNTX:-0}; WINDOW=${WINDOW:-5}; MINVOL=${MINVOL:-0}
 # Trigger venues as a SQL list, e.g. 'BINANCE','OKX','BYBIT'.
 TV=$(docker exec "$BOT" printenv FlowStrategy__Signal__TriggerVenuesCsv 2>/dev/null || true)
 TV=${TV:-BINANCE,OKX,BYBIT}
@@ -92,7 +91,7 @@ SQL
 echo
 
 # -- 3. What the trigger reads, live ------------------------------------------
-bold "3. LIVE TRIGGER: last ${WINDOW} min trades >= ${COUNTX}x normal AND 15 min volume >= \$$(m "$MINVOL")M AND perp/spot < ${MAXPS}"
+bold "3. LIVE TRIGGER: last ${WINDOW} min trades >= ${COUNTX}x normal AND 15 min volume >= \$$(m "$MINVOL")M (perp/spot shown for reference)"
 $PSQLT <<SQL
 WITH b AS (
   SELECT bucket_start, sum(buy_count + sell_count) AS trades, count(*) AS venues
@@ -111,7 +110,6 @@ SELECT n AS trades,
        '\$' || to_char(vol/1e6,'FM990.00') || 'M' AS volume_15m,
        coalesce(to_char(ps,'FM990.0'), 'no perp data') AS perp_spot,
        CASE WHEN $COUNTX > 0 AND n >= $COUNTX * base.med AND vol >= $MINVOL
-                 AND ($MAXPS = 0 OR coalesce(ps, 999) < $MAXPS)
             THEN '>>> ' || CASE WHEN 2*nb >= n THEN 'LONG' ELSE 'SHORT' END
             ELSE 'no' END AS fires
 FROM t, base;
