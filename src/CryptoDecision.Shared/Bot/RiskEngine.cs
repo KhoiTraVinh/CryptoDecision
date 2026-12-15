@@ -218,38 +218,46 @@ public static class RiskEngine
             }
         }
 
-        var drawdown = MaxDrawdownPct(closedTradesNewestFirst, opts.CapitalUsd);
+        var drawdown = CurrentDrawdownPct(closedTradesNewestFirst, opts.CapitalUsd, opts.DrawdownSince);
         if (drawdown >= maxDrawdownPct)
         {
             return new CircuitBreak(
                 "MAX_DRAWDOWN",
-                $"Realised drawdown {drawdown:P1} reached the {maxDrawdownPct:P1} limit.");
+                $"Realised equity is {drawdown:P1} below its peak" +
+                (opts.DrawdownSince is { } since ? $" since {since:yyyy-MM-dd HH:mm} UTC" : "") +
+                $", at or past the {maxDrawdownPct:P1} limit.");
         }
 
         return null;
     }
 
-    /// <summary>Largest peak-to-trough decline of realised equity, as a fraction of peak.</summary>
-    public static decimal MaxDrawdownPct(
-        IReadOnlyList<BotTrade> closedTradesNewestFirst, decimal startingCapital)
+    /// <summary>
+    /// How far realised equity sits below its peak NOW, as a fraction of that peak. Only trades
+    /// closed at or after <paramref name="since"/> move the peak; earlier ones set the starting
+    /// equity. Not the worst drop ever: that never shrinks, and a breaker on it re-trips
+    /// forever, because a disabled bot cannot trade its way back above an old peak.
+    /// </summary>
+    public static decimal CurrentDrawdownPct(
+        IReadOnlyList<BotTrade> closedTradesNewestFirst, decimal startingCapital, DateTime? since = null)
     {
         if (startingCapital <= 0m || closedTradesNewestFirst.Count == 0) return 0m;
 
-        var equity   = startingCapital;
-        var peak     = startingCapital;
-        var maxDrop  = 0m;
+        var equity = startingCapital;
+        var peak   = decimal.MinValue;
 
+        // Oldest first: before the window only equity moves, inside it the peak follows.
         for (var i = closedTradesNewestFirst.Count - 1; i >= 0; i--)
         {
-            equity += closedTradesNewestFirst[i].PnlUsd ?? 0m;
-            if (equity > peak) peak = equity;
-            if (peak <= 0m) continue;
+            var t = closedTradesNewestFirst[i];
+            var inWindow = since is null || (t.ClosedAt ?? t.OpenedAt) >= since.Value;
 
-            var drop = (peak - equity) / peak;
-            if (drop > maxDrop) maxDrop = drop;
+            if (inWindow && peak == decimal.MinValue) peak = equity;   // window opens at this equity
+            equity += t.PnlUsd ?? 0m;
+            if (inWindow && equity > peak) peak = equity;
         }
 
-        return maxDrop;
+        if (peak == decimal.MinValue || peak <= 0m) return 0m;   // nothing closed in the window
+        return Math.Max(0m, (peak - equity) / peak);
     }
 }
 

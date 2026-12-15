@@ -377,7 +377,8 @@ public sealed class TradingBotService(
 
             try
             {
-                await configRepo.StopBotAsync(ct);
+                // A drawdown trip also restarts its window, so re-arming is not tripped by the same loss.
+                await configRepo.StopBotAsync(resetDrawdown: breach.Code == "MAX_DRAWDOWN", ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

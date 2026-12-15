@@ -134,6 +134,12 @@ public sealed record BotOptions
     /// <summary>Losing trades in a row, on one strategy, before the bot disables itself.</summary>
     public int MaxConsecutiveLosses { get; set; } = 15;
 
+    /// <summary>
+    /// Start of the MAX_DRAWDOWN window (UTC); trades closed before it do not count. Stamped
+    /// when that breaker trips, so a re-enable starts fresh. Null = every trade.
+    /// </summary>
+    public DateTime? DrawdownSince { get; set; }
+
     /// <summary>Seconds between evaluation cycles — the granularity of every bot-side exit.</summary>
     public int     EvalIntervalSeconds { get; set; } = 30;
 

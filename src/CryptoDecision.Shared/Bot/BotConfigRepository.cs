@@ -28,7 +28,8 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
                    COALESCE(max_open_per_side, 0) AS max_open_per_side,
                    COALESCE(max_open_high_volume, 1) AS max_open_high_volume,
                    COALESCE(max_consecutive_losses, 5) AS max_consecutive_losses,
-                   COALESCE(fixed_notional_usd, 0) AS fixed_notional_usd
+                   COALESCE(fixed_notional_usd, 0) AS fixed_notional_usd,
+                   drawdown_since
             FROM bot_config WHERE id = @accountId
             """;
 
@@ -62,6 +63,9 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
             MaxOpenHighVolume        = r.GetInt32(r.GetOrdinal("max_open_high_volume")),
             MaxConsecutiveLosses     = r.GetInt32(r.GetOrdinal("max_consecutive_losses")),
             FixedNotionalUsd         = r.GetDecimal(r.GetOrdinal("fixed_notional_usd")),
+            DrawdownSince            = r.IsDBNull(r.GetOrdinal("drawdown_since"))
+                ? null
+                : r.GetFieldValue<DateTime>(r.GetOrdinal("drawdown_since")),
         };
     }
 
@@ -184,13 +188,23 @@ public sealed class BotConfigRepository(NpgsqlDataSource dataSource, BotAccount 
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>Disables this account's bot in the database (used by the circuit breakers).</summary>
-    public async Task StopBotAsync(CancellationToken ct = default)
+    /// <summary>
+    /// Disables this account's bot in the database (used by the circuit breakers).
+    /// <paramref name="resetDrawdown"/> also restarts the MAX_DRAWDOWN window now, so a
+    /// manual re-enable is not tripped again by the same loss.
+    /// </summary>
+    public async Task StopBotAsync(bool resetDrawdown = false, CancellationToken ct = default)
     {
-        const string sql = "UPDATE bot_config SET enabled = FALSE, updated_at = NOW() WHERE id = @accountId";
+        const string sql = """
+            UPDATE bot_config
+               SET enabled = FALSE, updated_at = NOW(),
+                   drawdown_since = CASE WHEN @reset THEN NOW() ELSE drawdown_since END
+             WHERE id = @accountId
+            """;
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("accountId", account.Id);
+        cmd.Parameters.AddWithValue("reset", resetDrawdown);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 }
