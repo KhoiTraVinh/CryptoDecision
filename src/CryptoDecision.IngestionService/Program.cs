@@ -90,7 +90,7 @@ try
     builder.Services.AddHostedService<BybitIngestionWorker>();
     builder.Services.AddHostedService<BybitKafkaBatchPublisherWorker>();
 
-    // Binance futures, logged as perp/spot with each entry: stored as SOLUSDT_PERP, never summed into spot.
+    // Binance futures, for the spot-led filter: stored as SOLUSDT_PERP, never summed into spot.
     builder.Services.AddHostedService<BinancePerpIngestionWorker>();
     builder.Services.AddHostedService<BinancePerpKafkaBatchPublisherWorker>();
 

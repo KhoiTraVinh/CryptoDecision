@@ -3,12 +3,17 @@ namespace CryptoDecision.Shared.Signals;
 /// <summary>
 /// HV trigger: trades in the last <see cref="CountWindowMinutes"/> reach
 /// <see cref="TradeCountSurgeMultiple"/> x normal while 15-minute volume is at least
-/// <see cref="MinVolumeUsd"/>. The spot-led filter (Binance perp/spot under 5x) was removed
-/// 2026-12-15 by the operator's choice; the ratio is still logged with each entry.
+/// <see cref="MinVolumeUsd"/>, and the surge is spot-led (<see cref="MaxPerpSpotRatio"/>).
 /// </summary>
 /// <param name="TradeCountSurgeMultiple">Multiple of the 7-day median trade rate. 0 = off.</param>
 /// <param name="CountWindowMinutes">Window the trade count is taken over.</param>
 /// <param name="MinVolumeUsd">15-minute volume, all venues, the surge must come with.</param>
+/// <param name="MaxPerpSpotRatio">
+/// Enter only when Binance perp volume over 15 minutes is under this multiple of Binance spot
+/// volume: a perp-led surge is leverage, a spot-led one is real buying or selling. On two years
+/// of SOL it kept 245 of 545 entries and turned +$18 into +$63; it did not hold on BTC or ETH.
+/// 0 = off.
+/// </param>
 /// <param name="TriggerVenuesCsv">
 /// Spot venues the trade count and volume are summed over. A venue added to ingestion stays
 /// out until it has 7 days of history: the baseline is a 7-day median, so adding it early
@@ -18,6 +23,7 @@ public sealed record FlowSignalOptions(
     double  TradeCountSurgeMultiple = 4.0,
     int     CountWindowMinutes      = 5,
     decimal MinVolumeUsd            = 3_300_000m,
+    double  MaxPerpSpotRatio        = 5.0,
     string  TriggerVenuesCsv        = "BINANCE,OKX,BYBIT")
 {
     public string[] TriggerVenues => TriggerVenuesCsv

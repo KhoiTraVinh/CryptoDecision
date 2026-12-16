@@ -50,17 +50,22 @@ Read live off raw trades every cycle (30 s):
 - trades across the venues in `HV_TRIGGER_VENUES` (Binance, OKX, Bybit; Coinbase and Bitget
   are ingested but join only after 7 days of history) in the last `TRADE_COUNT_WINDOW_MINUTES` (5) reach
   `TRADE_COUNT_SURGE_MULTIPLE` (4) × the 7-day normal rate (median 15-minute bucket ÷ 3), and
-- 15-minute volume is at least `HV_MIN_VOLUME_USD` ($3.3M).
+- 15-minute volume is at least `HV_MIN_VOLUME_USD` ($3.3M), and
+- the surge is **spot-led**: Binance perp volume over 15 minutes is under
+  `HV_MAX_PERP_SPOT_RATIO` (5) × Binance spot volume. Perp trades are ingested as
+  `SOLUSDT_PERP` (exchange `BINANCE_PERP`) and read only for this ratio.
 
-Binance perp trades are ingested as `SOLUSDT_PERP` (exchange `BINANCE_PERP`); the perp/spot
-ratio is logged with each entry but no longer gates it. The spot-led filter (perp/spot under
-5x) ran 12-10 to 12-15 and was removed by the operator: on its last day it skipped 6 of 7 surges.
+The spot-led filter was off for a day (12-15 to 12-16) and came back: the 4 entries it would
+have refused (perp/spot 6.5-10.7x) all timed out in sideways markets, −$2.25 together, while
+the one it allowed (3.2x) made +$0.36. The 6 surges it refused the day before would mostly
+have lost as well.
 
 HV then enters **with the side that made more trades** in the window, recorded as
 `TRADE_COUNT`. On 7 weeks of our own data the surge fired a median 6 minutes before each of
 the 9 moves of 4% in 60 minutes (5% of the move done); the former $16M volume trigger fired
-37 minutes in. On two years of Binance SOL the trigger alone made +$18 over 545 entries ($90 a
-trade; −$9 on the held-out last third): roughly break-even.
+37 minutes in. On two years of Binance SOL the spot-led filter kept 245 of 545 entries and
+took the result from +$18 to +$63 ($90 a trade; +$17 on the held-out last third). It did not
+hold on BTC or ETH, so treat it as SOL-specific.
 
 An entry opposite to the previous HV trade is the flow turning over: recorded as
 `HIGH_VOLUME_REVERSAL`, with its own hold limit. `HIGH_VOLUME` marks older volume-trigger
@@ -70,6 +75,8 @@ trades. Refusals carry named codes:
 |---|---|
 | `BELOW_TRIGGER` | trade rate or volume under the trigger |
 | `COUNT_PERFECTLY_BALANCED` | trigger reached with buys exactly equal to sells |
+| `PERP_LED` | trigger reached, but perp volume dominates: a leverage-led surge |
+| `NO_PERP_DATA` | no Binance perp or spot volume in 15 min; check the BinancePerp feed |
 | `NO_COUNT_BASELINE` | under two days of `flow_bars_15m` history |
 | `NO_FLOW_BARS` / `FLOW_BARS_STALE` | aggregation has not run, or has stopped |
 
@@ -92,7 +99,7 @@ All but the last three are `bot_config` columns, applied live without a restart.
 
     SL    2.00%   MinStopPct; the noise floor (1.5 x ATR never exceeds it on SOL)
     TP    4.00%   stop x TargetRiskMultiple (TARGET_RISK_MULTIPLE in .env, 2.0)
-    hold  120 min high_volume_max_hold_minutes and high_volume_reversal_max_hold_minutes (since 12-15)
+    hold  180 min high_volume_max_hold_minutes and high_volume_reversal_max_hold_minutes (since 12-16)
 
 The stop and target rest on OKX as an OCO from the moment of entry, so they fire while the
 bot is down. The bot also checks them each cycle and closes on the hold limit. There is no
