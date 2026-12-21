@@ -219,6 +219,89 @@ public sealed class GammaClient(
         return page.GetArrayLength();
     }
 
+    /// <summary>
+    /// Open BO3/BO5 series for <paramref name="games"/> that started in the last <paramref name="maxHours"/>
+    /// hours: the series (moneyline) market and its game-winner (child_moneyline) markets.
+    /// Throws on a failed page, so a read error never looks like "no series".
+    /// </summary>
+    public async Task<IReadOnlyList<EsportsSeries>> FetchSeriesAsync(
+        IReadOnlySet<string> games, double maxHours, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var found = new List<EsportsSeries>();
+
+        for (var offset = 0; offset < 2000; offset += 100)
+        {
+            var url = $"{_opt.GammaUrl}/events?tag_id={_opt.EsportsTagId}&related_tags=true&closed=false" +
+                      $"&limit=100&offset={offset}&order=startDate&ascending=false";
+
+            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+                throw new InvalidOperationException("Gamma /events did not return an array");
+
+            foreach (var ev in doc.RootElement.EnumerateArray())
+                if (MapSeries(ev, games, now, maxHours) is { } s) found.Add(s);
+
+            if (doc.RootElement.GetArrayLength() < 100) break;
+        }
+
+        return found;
+    }
+
+    private static EsportsSeries? MapSeries(JsonElement ev, IReadOnlySet<string> games, DateTimeOffset now, double maxHours)
+    {
+        if (!ev.TryGetProperty("markets", out var markets) || markets.ValueKind != JsonValueKind.Array) return null;
+
+        var title = Str(ev, "title") ?? "";
+        var game = ResolveGame(title, EventTags(ev));
+        if (!games.Contains(game)) return null;
+
+        JsonElement? series = null;
+        var kids = new List<JsonElement>();
+        foreach (var m in markets.EnumerateArray())
+        {
+            var kind = Str(m, "sportsMarketType");
+            if (kind == "moneyline") { if (series is not null) return null; series = m; }
+            else if (kind == "child_moneyline") kids.Add(m);
+        }
+        if (series is not { } s || kids.Count == 0) return null;
+
+        var start = StartTime(s) ?? StartTime(ev);
+        if (start is null || start > now || now - start > TimeSpan.FromHours(maxHours)) return null;
+
+        var teams = JsonArrayOfStrings(s, "outcomes");
+        var conditionId = Str(s, "conditionId");
+        if (teams.Count != 2 || string.IsNullOrEmpty(conditionId)) return null;
+
+        var gamesOut = new List<SeriesGame>();
+        foreach (var m in kids)
+        {
+            var outs = JsonArrayOfStrings(m, "outcomes");
+            var tokens = JsonArrayOfStrings(m, "clobTokenIds");
+            var cid = Str(m, "conditionId");
+            if (string.IsNullOrEmpty(cid) || outs.Count != 2 || tokens.Count != 2) continue;
+
+            var open = Bool(m, "closed") != true && Bool(m, "active") != false
+                       && Bool(m, "enableOrderBook") != false && Bool(m, "acceptingOrders") != false;
+            gamesOut.Add(new SeriesGame(cid, Str(m, "question") ?? "", outs, tokens,
+                Bool(m, "negRisk") ?? false, open));
+        }
+
+        return new EsportsSeries(Str(ev, "id") ?? conditionId, title, game, start.Value, conditionId, teams, gamesOut);
+    }
+
+    /// <summary>gameStartTime ("2026-12-19 17:15:00+00"), else startTime.</summary>
+    private static DateTimeOffset? StartTime(JsonElement p)
+    {
+        var s = Str(p, "gameStartTime") ?? Str(p, "startTime");
+        if (string.IsNullOrEmpty(s)) return null;
+        if (s.Length > 3 && (s[^3] == '+' || s[^3] == '-')) s += ":00";   // "+00" -> "+00:00"
+        return DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out var d) ? d : null;
+    }
+
     // Gamma returns some fields as JSON-encoded strings; read both shapes.
 
     private static IReadOnlyList<string> JsonArrayOfStrings(JsonElement parent, string name)

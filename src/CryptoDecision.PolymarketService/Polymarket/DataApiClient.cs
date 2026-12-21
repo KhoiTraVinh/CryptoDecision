@@ -60,6 +60,118 @@ public sealed class DataApiClient(
     }
 
     /// <summary>
+    /// <paramref name="team"/>'s price in a market just before <paramref name="before"/>: the
+    /// size-weighted price of the last 10 trades before it (a trade on the other team at p counts
+    /// as 1-p). Null when fewer than 3 trades preceded it or the tape cannot be read.
+    /// </summary>
+    public async Task<decimal?> GetPriceBeforeAsync(string conditionId, string team, DateTimeOffset before, CancellationToken ct)
+    {
+        var pre = new List<(long Ts, decimal Price, decimal Size)>();
+        string? cursor = null;
+        try
+        {
+            for (var page = 0; page < 6; page++)
+            {
+                var url = $"{_opt.DataApiUrl}/v2/trades?condition_id={Uri.EscapeDataString(conditionId)}&limit=1000" +
+                          (cursor is null ? "" : $"&cursor={Uri.EscapeDataString(cursor)}");
+                using var response = await http.GetAsync(url, ct);
+                response.EnsureSuccessStatusCode();
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                    return null;
+
+                foreach (var t in data.EnumerateArray())
+                {
+                    if (!t.TryGetProperty("timestamp", out var tsEl) || !tsEl.TryGetInt64(out var ts)) continue;
+                    if (ts >= before.ToUnixTimeSeconds()) continue;
+                    var price = Dec(t, "price");
+                    pre.Add((ts, Str(t, "outcome") == team ? price : 1m - price, Dec(t, "size")));
+                }
+
+                cursor = doc.RootElement.TryGetProperty("pagination", out var pg)
+                         && pg.TryGetProperty("has_more", out var more) && more.ValueKind == JsonValueKind.True
+                         && pg.TryGetProperty("next_cursor", out var nc) && nc.ValueKind == JsonValueKind.String
+                    ? nc.GetString() : null;
+                if (cursor is null) break;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex, "Trade read for series {Condition} failed", conditionId[..Math.Min(12, conditionId.Length)]);
+            return null;
+        }
+
+        var last = pre.OrderBy(t => t.Ts).TakeLast(10).ToList();
+        var size = last.Sum(t => t.Size);
+        return last.Count < 3 || size <= 0m ? null : last.Sum(t => t.Price * t.Size) / size;
+    }
+
+    /// <summary>
+    /// Shares BOUGHT per token at prices in [<paramref name="minPrice"/>, <paramref name="maxPrice"/>]
+    /// over the latest activity page; null when unreadable, so the caller never buys twice.
+    /// </summary>
+    public async Task<Dictionary<string, decimal>?> GetBoughtByTokenAsync(
+        string address, decimal minPrice, decimal maxPrice, CancellationToken ct)
+    {
+        try
+        {
+            var url = $"{_opt.DataApiUrl}/v2/activity?user={Uri.EscapeDataString(address)}&limit=500";
+            using var response = await http.GetAsync(url, ct);
+            response.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                return null;
+
+            var bought = new Dictionary<string, decimal>();
+            foreach (var a in data.EnumerateArray())
+            {
+                if (Str(a, "type") != "TRADE" || Str(a, "side") != "BUY" || Str(a, "token_id") is not { Length: > 0 } token) continue;
+                var price = Dec(a, "price");
+                if (price < minPrice || price > maxPrice) continue;
+                bought[token] = bought.GetValueOrDefault(token) + Dec(a, "size");
+            }
+            return bought;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex, "Activity read failed; the ladder places nothing this sync");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Shares SOLD per token and price (rounded to the cent) over the latest activity page; null
+    /// when unreadable, so the caller never sells a level twice.
+    /// </summary>
+    public async Task<Dictionary<string, Dictionary<decimal, decimal>>?> GetSoldByTokenPriceAsync(string address, CancellationToken ct)
+    {
+        try
+        {
+            var url = $"{_opt.DataApiUrl}/v2/activity?user={Uri.EscapeDataString(address)}&limit=500";
+            using var response = await http.GetAsync(url, ct);
+            response.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                return null;
+
+            var sold = new Dictionary<string, Dictionary<decimal, decimal>>();
+            foreach (var a in data.EnumerateArray())
+            {
+                if (Str(a, "type") != "TRADE" || Str(a, "side") != "SELL" || Str(a, "token_id") is not { Length: > 0 } token) continue;
+                var byPrice = sold.TryGetValue(token, out var d) ? d : sold[token] = [];
+                var price = Math.Round(Dec(a, "price"), 2);
+                byPrice[price] = byPrice.GetValueOrDefault(price) + Dec(a, "size");
+            }
+            return sold;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex, "Activity read failed; no ladder take-profit this sync");
+            return null;
+        }
+    }
+
+    /// <summary>
     /// What <paramref name="address"/> holds. Throws on failure rather than returning empty:
     /// "API down" must not look like "owns nothing", or a blip causes duplicate entries.
     /// </summary>

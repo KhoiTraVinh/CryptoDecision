@@ -405,6 +405,15 @@ services:
       Polymarket__PairGamesCsv:    "${POLY_PAIR_GAMES:-}"
       Polymarket__PairLevelsCsv:   "${POLY_PAIR_LEVELS:-0.49,0.48,0.47,0.45}"
       Polymarket__PairShares:      "${POLY_PAIR_SHARES:-5}"
+      # Favourite ladder: per BO3/BO5, the team the series market priced >= MIN_SERIES before the
+      # start; rest buys on it at each rung in every game market. Empty games = off. Own dry-run
+      # switch (default true), independent of POLY_DRY_RUN.
+      Polymarket__LadderGamesCsv:       "${POLY_LADDER_GAMES:-}"
+      Polymarket__LadderDryRun:         "${POLY_LADDER_DRY_RUN:-true}"
+      Polymarket__LadderMinSeriesPrice: "${POLY_LADDER_MIN_SERIES:-0.75}"
+      Polymarket__LadderRungsCsv:       "${POLY_LADDER_RUNGS:-0.25:5,0.20:5,0.15:6,0.10:10,0.05:20}"
+      Polymarket__LadderTakeProfitCsv:  "${POLY_LADDER_TP:-0.80:0.2,0.85:0.2,0.90:0.2,0.95:0.2}"
+      Polymarket__LadderMaxDailyUsd:    "${POLY_LADDER_MAX_DAILY_USD:-60}"
       Polymarket__ScanIntervalSeconds: "${POLY_SCAN_SECONDS:-5}"
       # Chu ky dong bo voi san (lenh mo, vi the, dat lai lenh, CHOT LOI). Mac dinh 300s.
       # Chot loi chi chay trong luc dong bo, nen day la do tre toi da de dat lenh ban.

@@ -12,6 +12,25 @@ public sealed record EsportsMarket(
     bool NegRisk,
     decimal VolumeUsd);
 
+/// <summary>A BO3/BO5 series: its moneyline (series winner) market and its game-winner markets.</summary>
+public sealed record EsportsSeries(
+    string EventId,
+    string Title,
+    string Game,
+    DateTimeOffset Start,
+    string SeriesConditionId,
+    IReadOnlyList<string> Teams,
+    IReadOnlyList<SeriesGame> Games);
+
+/// <summary>One game-winner market of a series (Game 1, Game 2, ...).</summary>
+public sealed record SeriesGame(
+    string ConditionId,
+    string Question,
+    IReadOnlyList<string> Outcomes,
+    IReadOnlyList<string> TokenIds,
+    bool NegRisk,
+    bool Open);
+
 public sealed record BookLevel(decimal Price, decimal Size);
 
 /// <summary>Asks sorted cheapest first.</summary>

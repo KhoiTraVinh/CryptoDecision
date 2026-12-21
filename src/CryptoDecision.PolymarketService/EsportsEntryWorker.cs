@@ -424,6 +424,9 @@ public sealed partial class EsportsEntryWorker(
                 // Take-profits are kept apart so entry management (re-arm, cancels) never touches them.
                 if (o.Side == "SELL") { sells.Add(o); continue; }
                 if (o.Side != "BUY") continue;
+
+                // The favourite ladder's bids: not ours to track, re-arm or cancel.
+                if (_opt.IsLadderOrderPrice(o.Price)) continue;
                 _restingOrders[o.Id] = o.TokenId;
                 if (IsPairOrder(o)) _pairOrderTokens.Add(o.TokenId);
                 _placed.Add(Key(o.TokenId, o.Price));
@@ -497,6 +500,9 @@ public sealed partial class EsportsEntryWorker(
         foreach (var p in positions)
         {
             if (_takeProfitAt.TryGetValue(p.TokenId, out var at) && now - at < TimeSpan.FromMinutes(2)) continue;
+
+            // Bought above the 1c levels (favourite ladder): it runs its own take-profit.
+            if (p.AvgPrice > _opt.EntryPrices.Max() + 0.005m) continue;
 
             // A market no longer in the scan is over; nothing to sell into.
             var market = _markets.FirstOrDefault(m => m.TokenIds.Contains(p.TokenId));

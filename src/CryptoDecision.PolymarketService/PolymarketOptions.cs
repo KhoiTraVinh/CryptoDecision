@@ -29,6 +29,40 @@ public sealed class PolymarketOptions
     /// <summary>USD per entry, a ceiling: whole shares only (20 at 1c, 6 at 3c).</summary>
     public decimal StakeUsd { get; set; } = 0.20m;
 
+    // Favourite ladder (FavouriteLadderWorker), independent of the 1c entries above
+
+    /// <summary>Games the favourite ladder runs on, e.g. "Dota 2,LoL"; empty = off.</summary>
+    public string LadderGamesCsv { get; set; } = "";
+    public HashSet<string> LadderGames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The ladder's own arm switch; true logs the orders it would rest and sends nothing.</summary>
+    public bool LadderDryRun { get; set; } = true;
+
+    /// <summary>Series (BO3/BO5) price just before the start that makes a team the favourite.</summary>
+    public decimal LadderMinSeriesPrice { get; set; } = 0.75m;
+
+    /// <summary>"price:shares" rungs on the favourite in each game market, highest first.</summary>
+    public string LadderRungsCsv { get; set; } = "0.25:5,0.20:5,0.15:6,0.10:10,0.05:20";
+    public List<(decimal Price, decimal Shares)> LadderRungs { get; } = [];
+
+    /// <summary>
+    /// "price:fraction" take-profits, each a fraction of the shares the ladder BOUGHT on that token;
+    /// what is left is held to resolution. Empty = hold everything. Each level sells once (at least
+    /// 5 shares, the exchange minimum, while that many are left).
+    /// </summary>
+    public string LadderTakeProfitCsv { get; set; } = "0.80:0.2,0.85:0.2,0.90:0.2,0.95:0.2";
+    public List<(decimal Price, decimal Fraction)> LadderTakeProfit { get; } = [];
+
+    /// <summary>Most the ladder commits per UTC day (counted in memory; a restart resets it). 0 = no cap.</summary>
+    public decimal LadderMaxDailyUsd { get; set; } = 60m;
+
+    /// <summary>Series that started longer ago than this are left alone.</summary>
+    public double LadderMaxSeriesHours { get; set; } = 10;
+
+    /// <summary>A resting buy at a ladder rung; the 1c entry logic leaves these alone.</summary>
+    public bool IsLadderOrderPrice(decimal price) =>
+        LadderGames.Count > 0 && LadderRungs.Any(r => Math.Abs(r.Price - price) < 0.0005m);
+
     /// <summary>Per-game <see cref="StakeUsd"/>, as <c>"Dota 2=5,LoL=5"</c>.</summary>
     public string StakeByGameCsv { get; set; } = "";
 
@@ -385,6 +419,47 @@ public sealed class PolymarketOptions
             if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
                 throw new InvalidOperationException(
                     $"Polymarket:ReArmGamesCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
+
+        if (LadderGames.Count == 0 && !string.IsNullOrWhiteSpace(LadderGamesCsv))
+            foreach (var name in LadderGamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                LadderGames.Add(name);
+
+        if (LadderRungs.Count == 0 && !string.IsNullOrWhiteSpace(LadderRungsCsv))
+            foreach (var part in LadderRungsCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var bits = part.Split(':', StringSplitOptions.TrimEntries);
+                if (bits.Length != 2
+                    || !decimal.TryParse(bits[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var price)
+                    || !decimal.TryParse(bits[1], NumberStyles.Any, CultureInfo.InvariantCulture, out var shares))
+                    throw new InvalidOperationException($"Polymarket:LadderRungsCsv has \"{part}\"; expected price:shares, e.g. 0.20:5");
+                if (price is <= 0.01m or >= 0.5m)
+                    throw new InvalidOperationException($"Polymarket:LadderRungsCsv price {price} must be above 0.01 and under 0.50");
+                if (shares < 5m)
+                    throw new InvalidOperationException($"Polymarket:LadderRungsCsv has {shares} shares at {price}, under Polymarket's 5-share minimum");
+                LadderRungs.Add((price, Math.Floor(shares)));
+            }
+        LadderRungs.Sort((a, b) => b.Price.CompareTo(a.Price));
+
+        LadderTakeProfit.Clear();
+        foreach (var part in LadderTakeProfitCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var bits = part.Split(':', StringSplitOptions.TrimEntries);
+            if (bits.Length != 2
+                || !decimal.TryParse(bits[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var tpPrice)
+                || !decimal.TryParse(bits[1], NumberStyles.Any, CultureInfo.InvariantCulture, out var tpFrac)
+                || tpPrice is <= 0.3m or >= 1m || tpFrac is <= 0m or > 1m)
+                throw new InvalidOperationException(
+                    $"Polymarket:LadderTakeProfitCsv has \"{part}\"; expected price:fraction, e.g. 0.80:0.2");
+            LadderTakeProfit.Add((tpPrice, tpFrac));
+        }
+        LadderTakeProfit.Sort((a, b) => a.Price.CompareTo(b.Price));
+        if (LadderTakeProfit.Sum(t => t.Fraction) > 1m)
+            throw new InvalidOperationException("Polymarket:LadderTakeProfitCsv fractions add up to more than 1");
+
+        if (LadderGames.Count > 0 && LadderRungs.Count == 0)
+            throw new InvalidOperationException("Polymarket:LadderGamesCsv is set but LadderRungsCsv is empty");
+        if (LadderMinSeriesPrice is < 0.5m or >= 1m)
+            throw new InvalidOperationException($"Polymarket:LadderMinSeriesPrice is {LadderMinSeriesPrice}; must be in [0.5, 1)");
 
         if (PairGames.Count == 0 && !string.IsNullOrWhiteSpace(PairGamesCsv))
             foreach (var name in PairGamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))

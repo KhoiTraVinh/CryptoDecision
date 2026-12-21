@@ -38,6 +38,7 @@ try
     Compressed(builder.Services.AddHttpClient<ChainClient>(c => c.Timeout = TimeSpan.FromSeconds(15)));
 
     builder.Services.AddHostedService<EsportsEntryWorker>();
+    builder.Services.AddHostedService<FavouriteLadderWorker>();
 
     await builder.Build().RunAsync();
     return 0;
