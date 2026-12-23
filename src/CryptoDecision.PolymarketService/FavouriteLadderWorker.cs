@@ -33,8 +33,22 @@ public sealed class FavouriteLadderWorker(
     private DateTimeOffset _summaryAt = DateTimeOffset.MinValue;
     private bool _connected;
     private DateOnly _day = DateOnly.FromDateTime(DateTime.UtcNow);
-    private decimal _committedToday;
     private int _placedToday;
+
+    /// <summary>USD resting in ladder bids, from the last sync plus what was placed since.</summary>
+    private decimal _openCost;
+
+    /// <summary>When each "token|rung" was placed: a fresh order gets time to show in the open-order list.</summary>
+    private readonly Dictionary<string, DateTimeOffset> _placedAt = [];
+
+    /// <summary>Rungs missing from the book (and not bought) at one sync; gone at the next, they are re-placed.</summary>
+    private readonly HashSet<string> _missingOnce = [];
+
+    /// <summary>
+    /// Polymarket cancels resting orders on a sports market when its game starts (12-22: every
+    /// ladder placed minutes before the start vanished unfilled), so rungs go in only after it.
+    /// </summary>
+    private static readonly TimeSpan AfterStart = TimeSpan.FromMinutes(2);
 
     /// <summary>From the last successful sync: open orders, ladder-priced buys and all sells per token.</summary>
     private IReadOnlyList<OpenOrder> _orders = [];
@@ -56,12 +70,12 @@ public sealed class FavouriteLadderWorker(
 
         log.LogInformation(
             "Favourite ladder starting. Mode={Mode} Games=[{Games}] Favourite=series >= {Min:P0} before the start " +
-            "Rungs=[{Rungs}] (max ${Max:0.00} a game) TakeProfit=[{TakeProfit}] DailyCap=${Cap}",
+            "Rungs=[{Rungs}] (max ${Max:0.00} a game, placed once the game has started) TakeProfit=[{TakeProfit}] MaxResting=${Cap}",
             Live ? "LIVE (real money)" : "DRY RUN (logs only)", string.Join(", ", _opt.LadderGames), _opt.LadderMinSeriesPrice,
             string.Join(", ", _opt.LadderRungs.Select(r => $"{r.Shares}@{r.Price}")),
             _opt.LadderRungs.Sum(r => r.Price * r.Shares),
             _opt.LadderTakeProfit.Count == 0 ? "hold to resolution" : string.Join(", ", _opt.LadderTakeProfit.Select(t => $"{t.Fraction:P0} at {t.Price}")) + ", rest held",
-            _opt.LadderMaxDailyUsd);
+            _opt.LadderMaxOpenUsd);
 
         while (!ct.IsCancellationRequested)
         {
@@ -88,7 +102,7 @@ public sealed class FavouriteLadderWorker(
     {
         var now = DateTimeOffset.UtcNow;
         var today = DateOnly.FromDateTime(now.UtcDateTime);
-        if (today != _day) { _day = today; _committedToday = 0m; _placedToday = 0; }
+        if (today != _day) { _day = today; _placedToday = 0; }
 
         if (Live && !_connected)
         {
@@ -119,7 +133,8 @@ public sealed class FavouriteLadderWorker(
             if (fav is not { } f) continue;
             favourites++;
 
-            foreach (var g in s.Games.Where(g => g.Open))
+            // Only games under way: an order resting at the start is cancelled by the exchange.
+            foreach (var g in s.Games.Where(g => g.Open && now >= g.Start + AfterStart))
             {
                 var i = g.Outcomes.ToList().FindIndex(o => string.Equals(o, f.Team, StringComparison.OrdinalIgnoreCase));
                 if (i < 0) continue;
@@ -139,9 +154,9 @@ public sealed class FavouriteLadderWorker(
                     if (_done.Contains(Key(token, price))) continue;
 
                     var cost = price * shares;
-                    if (_opt.LadderMaxDailyUsd > 0 && _committedToday + cost > _opt.LadderMaxDailyUsd)
+                    if (Live && _opt.LadderMaxOpenUsd > 0 && _openCost + cost > _opt.LadderMaxOpenUsd)
                     {
-                        log.LogWarning("Ladder daily cap ${Cap} reached (${Committed}); {Question} waits", _opt.LadderMaxDailyUsd, _committedToday, g.Question);
+                        log.LogWarning("Ladder resting cap ${Cap} reached (${Open:0.00} resting); {Question} waits", _opt.LadderMaxOpenUsd, _openCost, g.Question);
                         return;
                     }
 
@@ -166,7 +181,8 @@ public sealed class FavouriteLadderWorker(
                     }
 
                     _done.Add(Key(token, price));
-                    _committedToday += cost;
+                    _placedAt[Key(token, price)] = DateTimeOffset.UtcNow;
+                    _openCost += cost;
                     _placedToday++;
                 }
             }
@@ -176,8 +192,8 @@ public sealed class FavouriteLadderWorker(
         {
             _summaryAt = now;
             log.LogInformation(
-                "Ladder: {Series} series in play, {Favourites} with a favourite >= {Min:P0}, {Placed} rungs {Verb} today (${Committed:0.00})",
-                _series.Count, favourites, _opt.LadderMinSeriesPrice, _placedToday, Live ? "placed" : "logged", _committedToday);
+                "Ladder: {Series} series in play, {Favourites} with a favourite >= {Min:P0}, {Placed} rungs {Verb} today, ${Open:0.00} resting",
+                _series.Count, favourites, _opt.LadderMinSeriesPrice, _placedToday, Live ? "placed" : "logged", _openCost);
         }
     }
 
@@ -208,8 +224,11 @@ public sealed class FavouriteLadderWorker(
     }
 
     /// <summary>
-    /// Marks rungs already resting (open orders at rung prices) or bought (activity, filled top
-    /// rung first, the order a falling price fills them in). False when either read failed.
+    /// Rebuilds the rungs from the exchange: resting (open orders at rung prices) or bought
+    /// (activity, filled top rung first, the order a falling price fills them in). A rung we placed
+    /// that is neither, on two syncs running and over ten minutes after placing, vanished without a
+    /// fill (cancelled by the exchange) and is re-placed. False when any read failed: then nothing
+    /// is placed or released, so a failed read can never cause a duplicate.
     /// </summary>
     private async Task<bool> SyncAsync(CancellationToken ct)
     {
@@ -217,7 +236,7 @@ public sealed class FavouriteLadderWorker(
         if (string.IsNullOrWhiteSpace(address)) return false;
 
         IReadOnlyList<OpenOrder> orders;
-        try { orders = await clob.GetOpenOrdersAsync(ct); }
+        try { orders = await clob.GetOpenOrdersAsync(strict: true, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             log.LogWarning(ex, "Ladder open-order read failed; placing nothing until it works");
@@ -234,19 +253,47 @@ public sealed class FavouriteLadderWorker(
 
         _orders = orders; _bought = bought; _sold = sold;
 
+        var resting = new HashSet<string>();
+        var openCost = 0m;
         foreach (var o in orders.Where(o => o.Side == "BUY" && _opt.IsLadderOrderPrice(o.Price)))
-            _done.Add(Key(o.TokenId, _opt.LadderRungs.First(r => Math.Abs(r.Price - o.Price) < 0.0005m).Price));
+        {
+            var rung = _opt.LadderRungs.First(r => Math.Abs(r.Price - o.Price) < 0.0005m).Price;
+            resting.Add(Key(o.TokenId, rung));
+            openCost += Math.Max(0m, o.OriginalSize - o.SizeMatched) * o.Price;
+        }
 
+        var filled = new HashSet<string>();
         foreach (var (token, shares) in bought)
         {
             var cum = 0m;
             foreach (var (price, n) in _opt.LadderRungs)
             {
                 cum += n;
-                if (cum <= shares + 0.5m) _done.Add(Key(token, price));
+                if (cum <= shares + 0.5m) filled.Add(Key(token, price));
             }
         }
 
+        var vanished = 0;
+        var now = DateTimeOffset.UtcNow;
+        foreach (var key in _done.ToList())
+        {
+            if (resting.Contains(key) || filled.Contains(key)) { _missingOnce.Remove(key); continue; }
+            if (_placedAt.TryGetValue(key, out var at) && now - at < TimeSpan.FromMinutes(10)) continue;
+            if (_missingOnce.Add(key)) continue;
+
+            _missingOnce.Remove(key);
+            _done.Remove(key);
+            _placedAt.Remove(key);
+            vanished++;
+        }
+
+        _done.UnionWith(resting);
+        _done.UnionWith(filled);
+        _openCost = openCost;
+
+        log.LogInformation(
+            "Ladder sync: {Resting} rungs resting (${Open:0.00}), {Filled} rungs filled, {Pending} missing once, {Vanished} vanished unfilled and will be re-placed if their game is still open",
+            resting.Count, openCost, filled.Count, _missingOnce.Count, vanished);
         return true;
     }
 

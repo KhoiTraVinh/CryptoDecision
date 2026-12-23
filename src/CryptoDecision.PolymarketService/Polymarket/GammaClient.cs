@@ -287,7 +287,7 @@ public sealed class GammaClient(
             var open = Bool(m, "closed") != true && Bool(m, "active") != false
                        && Bool(m, "enableOrderBook") != false && Bool(m, "acceptingOrders") != false;
             gamesOut.Add(new SeriesGame(cid, Str(m, "question") ?? "", outs, tokens,
-                Bool(m, "negRisk") ?? false, open));
+                Bool(m, "negRisk") ?? false, open, StartTime(m) ?? start.Value));
         }
 
         return new EsportsSeries(Str(ev, "id") ?? conditionId, title, game, start.Value, conditionId, teams, gamesOut);

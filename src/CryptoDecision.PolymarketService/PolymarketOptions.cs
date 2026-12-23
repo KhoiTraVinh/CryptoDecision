@@ -53,8 +53,11 @@ public sealed class PolymarketOptions
     public string LadderTakeProfitCsv { get; set; } = "0.80:0.2,0.85:0.2,0.90:0.2,0.95:0.2";
     public List<(decimal Price, decimal Fraction)> LadderTakeProfit { get; } = [];
 
-    /// <summary>Most the ladder commits per UTC day (counted in memory; a restart resets it). 0 = no cap.</summary>
-    public decimal LadderMaxDailyUsd { get; set; } = 60m;
+    /// <summary>
+    /// Most the ladder keeps resting at once, in USD, counted from the open orders the exchange
+    /// reports (not a daily sum: rungs that never fill are cancelled when their game ends). 0 = no cap.
+    /// </summary>
+    public decimal LadderMaxOpenUsd { get; set; } = 60m;
 
     /// <summary>Series that started longer ago than this are left alone.</summary>
     public double LadderMaxSeriesHours { get; set; } = 10;

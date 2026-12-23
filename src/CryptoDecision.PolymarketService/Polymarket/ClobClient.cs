@@ -416,9 +416,17 @@ public sealed class ClobClient(
     }
 
     /// <summary>All resting orders for this wallet, read fresh: the exchange is the restart-safe record.</summary>
-    public async Task<IReadOnlyList<OpenOrder>> GetOpenOrdersAsync(CancellationToken ct)
+    public async Task<IReadOnlyList<OpenOrder>> GetOpenOrdersAsync(CancellationToken ct) =>
+        await GetOpenOrdersAsync(strict: false, ct);
+
+    /// <summary>
+    /// As <see cref="GetOpenOrdersAsync(CancellationToken)"/>; <paramref name="strict"/> throws on a
+    /// non-2xx or unreadable page instead of returning what was read so far, so "read failed"
+    /// can never look like "nothing resting".
+    /// </summary>
+    public async Task<IReadOnlyList<OpenOrder>> GetOpenOrdersAsync(bool strict, CancellationToken ct)
     {
-        if (_signer is null || _creds is null) return [];
+        if (_signer is null || _creds is null) return strict ? throw new InvalidOperationException("CLOB not connected") : [];
 
         var orders = new List<OpenOrder>();
         var cursor = "MA==";   // INITIAL_CURSOR; "LTE=" is the end marker
@@ -432,6 +440,7 @@ public sealed class ClobClient(
             if (!response.IsSuccessStatusCode)
             {
                 log.LogWarning("Open order read returned {Status}: {Body}", (int)response.StatusCode, Trim(text));
+                if (strict) throw new HttpRequestException($"Open order read returned {(int)response.StatusCode}");
                 break;
             }
 
@@ -442,7 +451,7 @@ public sealed class ClobClient(
             var items = root.ValueKind == JsonValueKind.Array ? root
                       : root.TryGetProperty("data", out var d) ? d
                       : default;
-            if (items.ValueKind != JsonValueKind.Array) break;
+            if (items.ValueKind != JsonValueKind.Array) { if (strict) throw new InvalidOperationException("Open order read: no order array"); break; }
 
             foreach (var o in items.EnumerateArray())
             {

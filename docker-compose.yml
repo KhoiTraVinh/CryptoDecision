@@ -413,7 +413,7 @@ services:
       Polymarket__LadderMinSeriesPrice: "${POLY_LADDER_MIN_SERIES:-0.75}"
       Polymarket__LadderRungsCsv:       "${POLY_LADDER_RUNGS:-0.25:5,0.20:5,0.15:6,0.10:10,0.05:20}"
       Polymarket__LadderTakeProfitCsv:  "${POLY_LADDER_TP:-0.80:0.2,0.85:0.2,0.90:0.2,0.95:0.2}"
-      Polymarket__LadderMaxDailyUsd:    "${POLY_LADDER_MAX_DAILY_USD:-60}"
+      Polymarket__LadderMaxOpenUsd:     "${POLY_LADDER_MAX_OPEN_USD:-60}"
       Polymarket__ScanIntervalSeconds: "${POLY_SCAN_SECONDS:-5}"
       # Chu ky dong bo voi san (lenh mo, vi the, dat lai lenh, CHOT LOI). Mac dinh 300s.
       # Chot loi chi chay trong luc dong bo, nen day la do tre toi da de dat lenh ban.

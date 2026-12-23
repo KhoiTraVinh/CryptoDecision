@@ -29,7 +29,8 @@ public sealed record SeriesGame(
     IReadOnlyList<string> Outcomes,
     IReadOnlyList<string> TokenIds,
     bool NegRisk,
-    bool Open);
+    bool Open,
+    DateTimeOffset Start);
 
 public sealed record BookLevel(decimal Price, decimal Size);
 

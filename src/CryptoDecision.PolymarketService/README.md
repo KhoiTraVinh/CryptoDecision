@@ -133,7 +133,7 @@ bằng `POLY_ENTRY_PRICES=0.03,0.01` nếu muốn tự đo; mọi lệnh đều 
 Chạy song song với lệnh 1¢, chỉ Dota 2 và LoL (`POLY_LADDER_GAMES`, rỗng = tắt). Với mỗi trận
 BO3/BO5, đội mạnh là đội có giá market series **≥ 75%** ngay trước giờ bắt đầu (VWAP 10 lệnh khớp
 cuối), giữ cố định cả trận. Trên từng market Game 1..5, đặt lệnh mua đội mạnh ở 25/20/15/10/5¢
-(5/5/6/10/20 cổ phần, tối đa $5.15 một game); bán 20% số đã mua ở mỗi mức 80/85/90/95¢, 20% còn
+(5/5/6/10/20 cổ phần, tối đa $5.15 một game), **chỉ đặt sau khi game đã bắt đầu** (Polymarket hủy lệnh chờ của market thể thao lúc game bắt đầu; 12-22 mọi thang đặt trước giờ đều biến mất không khớp); bán 20% số đã mua ở mỗi mức 80/85/90/95¢, 20% còn
 lại giữ đến khi market kết thúc. BO1 không có market series nên bị bỏ qua.
 
 Đo 12-21 trên 60 ngày Dota 2 (lệnh khớp thật, nấc chỉ tính khi giá xuyên qua 1¢): 138 game,
