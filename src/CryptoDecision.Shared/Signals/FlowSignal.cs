@@ -56,6 +56,7 @@ public static class EntryPaths
 /// <param name="Venues">Venues with data, persisted with the verdict.</param>
 /// <param name="EntryPath">Which trigger fired (<see cref="EntryPaths"/>); written to bot_trades.</param>
 /// <param name="TriggerValue">How strongly it fired, in the trigger's own units.</param>
+/// <param name="PerpSpotRatio">Binance perp over spot volume at the trigger; null when unknown.</param>
 public sealed record FlowVerdict(
     bool    Actionable,
     string? Side,
@@ -64,14 +65,23 @@ public sealed record FlowVerdict(
     string  AbstainCode,
     string  Reason,
     string  EntryPath    = "",
-    double  TriggerValue = 0.0)
+    double  TriggerValue = 0.0,
+    double? PerpSpotRatio = null)
 {
+    /// <summary>The trigger fired and picked a side, but a filter refused it. Recorded, never traded.</summary>
+    public bool IsFilteredSignal => !Actionable && Side is not null;
+
     public static FlowVerdict Abstain(string code, string reason, double ofi = 0.0, int venues = 0) =>
         new(false, null, ofi, venues, code, reason);
 
     public static FlowVerdict Enter(
-        string side, double ofi, int venues, string entryPath, double trigger, string reason) =>
-        new(true, side, ofi, venues, "", reason, entryPath, trigger);
+        string side, double ofi, int venues, string entryPath, double trigger, double? perpSpotRatio, string reason) =>
+        new(true, side, ofi, venues, "", reason, entryPath, trigger, perpSpotRatio);
+
+    public static FlowVerdict Filtered(
+        string code, string side, double ofi, int venues, string entryPath, double trigger,
+        double? perpSpotRatio, string reason) =>
+        new(false, side, ofi, venues, code, reason, entryPath, trigger, perpSpotRatio);
 }
 
 /// <summary>Exit-geometry defaults; appsettings and env vars may override them.</summary>

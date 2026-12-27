@@ -313,9 +313,10 @@ else
 fi
 printf '\n  per-container memory:\n'
 docker stats --no-stream --format '        {{.Name}}  {{.MemUsage}}  {{.MemPerc}}' 2>/dev/null | sort
-rows=$($PSQL -c "SELECT COUNT(*) FROM trades;" 2>/dev/null)
+# Planner estimate: counting 60 days of trades would read the whole table.
+rows=$($PSQL -c "SELECT COALESCE(SUM(GREATEST(c.reltuples, 0)), 0)::BIGINT FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = 'trades'::regclass;" 2>/dev/null)
 size=$($PSQL -c "SELECT pg_size_pretty(pg_database_size(current_database()));" 2>/dev/null)
-printf '        postgres: %s rows in trades, database %s -- 7-day retention should hold this steady\n' "${rows:-?}" "${size:-?}"
+printf '        postgres: about %s rows in trades, database %s -- 60-day retention settles near 20 GB\n' "${rows:-?}" "${size:-?}"
 
 # --------------------------------------------------------------- verdict
 printf '\n'

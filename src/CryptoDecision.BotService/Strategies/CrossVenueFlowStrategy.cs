@@ -67,24 +67,18 @@ public sealed class CrossVenueFlowStrategy(
             if (!verdict.Actionable)
             {
                 LogAbstention(opts.Symbol, verdict.AbstainCode, verdict.Reason);
-                return new EntryDecision(false, Rationale: $"{verdict.AbstainCode}: {verdict.Reason}", Flow: verdict);
+
+                // The would-be stop and target, so a filtered signal can be labelled like a real one.
+                var wouldBe = verdict.IsFilteredSignal
+                    ? await ResolveGeometryAsync(opts.Symbol, verdict.Side!, ctx.CurrentPrice, ct)
+                    : null;
+
+                return new EntryDecision(false, Rationale: $"{verdict.AbstainCode}: {verdict.Reason}",
+                    Geometry: wouldBe, Flow: verdict);
             }
 
-            var candles    = await flowRepo.GetRecentCandlesAsync(opts.Symbol, tuning.AtrLookbackMinutes, ct);
-            var volatility = Volatility.Measure(candles, tuning.AtrBarMinutes);
-
-            if (!volatility.IsUsable)
-                return Refuse("NO_VOLATILITY_READ", $"Only {candles.Count} candle(s); cannot size the stop.");
-
-            var geometry = VolatilityStops.Resolve(
-                entryPrice:         ctx.CurrentPrice,
-                side:               verdict.Side!,
-                volatility:         volatility,
-                roundTripFeeRate:   tuning.RoundTripFeeRate,
-                stopAtrMultiple:    tuning.StopAtrMultiple,
-                targetRiskMultiple: tuning.TargetRiskMultiple,
-                maxStopPct:         tuning.MaxStopPct,
-                minStopPct:         tuning.MinStopPct);
+            if (await ResolveGeometryAsync(opts.Symbol, verdict.Side!, ctx.CurrentPrice, ct) is not { } geometry)
+                return Refuse("NO_VOLATILITY_READ", "Too few recent candles; cannot size the stop.");
 
             if (geometry.RewardRisk < tuning.MinRewardRisk)
                 return Refuse("REWARD_RISK_TOO_LOW",
@@ -92,7 +86,7 @@ public sealed class CrossVenueFlowStrategy(
                     $"after fees, under {tuning.MinRewardRisk:F2}:1.");
 
             log.LogInformation("[XFlow] {Symbol} {Side} — stop {Stop:P2} target {Target:P2} ({Rr:F2}:1, ATR {Atr:F2}%)",
-                opts.Symbol, verdict.Side, geometry.StopPct, geometry.TargetPct, geometry.RewardRisk, volatility.AtrPct);
+                opts.Symbol, verdict.Side, geometry.StopPct, geometry.TargetPct, geometry.RewardRisk, geometry.AtrPctUsed);
 
             return new EntryDecision(true, verdict.Side!, verdict.Reason, Geometry: geometry, Flow: verdict);
         }
@@ -102,6 +96,26 @@ public sealed class CrossVenueFlowStrategy(
             return new EntryDecision(false, Rationale: $"EVALUATION_FAILED: {ex.Message}",
                 Flow: FlowVerdict.Abstain("EVALUATION_FAILED", ex.Message));
         }
+    }
+
+    /// <summary>Stop and target from recent volatility; null when there are too few candles.</summary>
+    private async Task<StopGeometry?> ResolveGeometryAsync(
+        string symbol, string side, decimal price, CancellationToken ct)
+    {
+        var candles    = await flowRepo.GetRecentCandlesAsync(symbol, tuning.AtrLookbackMinutes, ct);
+        var volatility = Volatility.Measure(candles, tuning.AtrBarMinutes);
+
+        return volatility.IsUsable
+            ? VolatilityStops.Resolve(
+                entryPrice:         price,
+                side:               side,
+                volatility:         volatility,
+                roundTripFeeRate:   tuning.RoundTripFeeRate,
+                stopAtrMultiple:    tuning.StopAtrMultiple,
+                targetRiskMultiple: tuning.TargetRiskMultiple,
+                maxStopPct:         tuning.MaxStopPct,
+                minStopPct:         tuning.MinStopPct)
+            : null;
     }
 
     /// <summary>Exit at the stop or target stored on the trade; both also rest on the exchange.</summary>
@@ -158,25 +172,25 @@ public sealed class CrossVenueFlowStrategy(
                 $"Trades at {multiple:F1}x normal with buys and sells equal.", ofi, venueCount);
 
         // Spot-led only: a surge carried by perp volume is leverage and did not follow through.
+        var side  = ofi > 0 ? "LONG" : "SHORT";
         var ratio = live.PerpSpotRatio;
         if (s.MaxPerpSpotRatio > 0)
         {
             if (ratio is null)
-                return FlowVerdict.Abstain("NO_PERP_DATA",
+                return FlowVerdict.Filtered("NO_PERP_DATA", side, ofi, venueCount, EntryPaths.TradeCount, multiple, ratio,
                     $"Trades at {multiple:F1}x normal, but there is no Binance perp or spot volume in the last " +
-                    "15 min, so the spot-led check cannot run. Is the BinancePerp feed up?", ofi, venueCount);
+                    "15 min, so the spot-led check cannot run. Is the BinancePerp feed up?");
 
             if (ratio >= s.MaxPerpSpotRatio)
-                return FlowVerdict.Abstain("PERP_LED",
+                return FlowVerdict.Filtered("PERP_LED", side, ofi, venueCount, EntryPaths.TradeCount, multiple, ratio,
                     $"Trades at {multiple:F1}x normal, but Binance perp traded {ratio:F1}x spot in 15 min " +
-                    $"(limit {s.MaxPerpSpotRatio:F1}x): a leverage-led surge, skipped.", ofi, venueCount);
+                    $"(limit {s.MaxPerpSpotRatio:F1}x): a leverage-led surge, skipped.");
         }
 
-        var side = ofi > 0 ? "LONG" : "SHORT";
         log.LogWarning("[XFlow] Trade surge: {Multiple:F1}x normal in {Window} min, {Volume} in 15 min, perp/spot {Ratio:F1}. Entering {Side}.",
             multiple, s.CountWindowMinutes, volume, ratio, side);
 
-        return FlowVerdict.Enter(side, ofi, venueCount, EntryPaths.TradeCount, multiple,
+        return FlowVerdict.Enter(side, ofi, venueCount, EntryPaths.TradeCount, multiple, ratio,
             $"Trades in the last {s.CountWindowMinutes} min are {multiple:F1}x normal (trigger " +
             $"{s.TradeCountSurgeMultiple:F1}x) with {volume} traded in 15 min, spot-led (Binance perp/spot " +
             $"{ratio:F1}x). Entering with the side with more trades: {live.BuyCount:N0} buys vs {live.SellCount:N0} sells.");

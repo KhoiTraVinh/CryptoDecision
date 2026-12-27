@@ -1,8 +1,9 @@
 using Npgsql;
+using NpgsqlTypes;
 
 namespace CryptoDecision.Shared.Signals;
 
-/// <summary>One actionable signal, as it was when the strategy proposed it.</summary>
+/// <summary>One signal, actionable or refused by a filter, as it was when the trigger fired.</summary>
 public sealed record SignalRecord(
     string       Symbol,
     string       Side,
@@ -35,8 +36,8 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
         Buckets.FloorUtc(utc);
 
     /// <summary>
-    /// Records an actionable signal, or returns the id already recorded for this bucket
-    /// (the first proposal in a bucket wins).
+    /// Records a signal, or returns the id already recorded for this bucket. The first proposal
+    /// in a bucket wins, except that an actionable one replaces one a filter refused.
     /// </summary>
     public async Task<long?> RecordSignalAsync(SignalRecord r, CancellationToken ct = default)
     {
@@ -44,12 +45,27 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
             INSERT INTO signal_outcomes (
                 symbol, side, strategy, bucket_start, signal_at,
                 aggregate_ofi, participating_venues, atr_pct, signal_price,
-                stop_pct, target_pct, reward_risk, trigger_value)
+                stop_pct, target_pct, reward_risk, trigger_value,
+                perp_spot_ratio, refused_by)
             VALUES (
                 @symbol, @side, @strategy, @bucket, @signalAt,
                 @ofi, @part, @atr, @price,
-                @stopPct, @targetPct, @rr, @trigger)
-            ON CONFLICT (symbol, side, bucket_start, strategy) DO NOTHING
+                @stopPct, @targetPct, @rr, @trigger,
+                @perpSpot, @refusedBy)
+            ON CONFLICT (symbol, side, bucket_start, strategy) DO UPDATE SET
+                signal_at            = EXCLUDED.signal_at,
+                aggregate_ofi        = EXCLUDED.aggregate_ofi,
+                participating_venues = EXCLUDED.participating_venues,
+                atr_pct              = EXCLUDED.atr_pct,
+                signal_price         = EXCLUDED.signal_price,
+                stop_pct             = EXCLUDED.stop_pct,
+                target_pct           = EXCLUDED.target_pct,
+                reward_risk          = EXCLUDED.reward_risk,
+                trigger_value        = EXCLUDED.trigger_value,
+                perp_spot_ratio      = EXCLUDED.perp_spot_ratio,
+                refused_by           = NULL,
+                outcome              = NULL
+            WHERE signal_outcomes.refused_by IS NOT NULL AND EXCLUDED.refused_by IS NULL
             RETURNING id
             """;
 
@@ -74,6 +90,10 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
             // 0 means "not recorded": no trigger fires at zero strength.
             cmd.Parameters.AddWithValue("trigger",
                 flow.TriggerValue != 0.0 ? (decimal)flow.TriggerValue : DBNull.Value);
+            cmd.Parameters.AddWithValue("perpSpot",
+                flow.PerpSpotRatio is { } ratio ? (decimal)ratio : DBNull.Value);
+            cmd.Parameters.AddWithValue("refusedBy", NpgsqlDbType.Text,
+                flow.IsFilteredSignal ? flow.AbstainCode : DBNull.Value);
 
             if (await cmd.ExecuteScalarAsync(ct) is long inserted) return inserted;
         }
@@ -218,7 +238,7 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
         return await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>How much labelled evidence exists for a symbol.</summary>
+    /// <summary>How much labelled evidence exists for a symbol, counting only signals the rule allowed.</summary>
     public async Task<OutcomeCoverage> GetCoverageAsync(
         string symbol, CancellationToken ct = default)
     {
@@ -227,7 +247,7 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
                    COUNT(*) FILTER (WHERE outcome IS NULL OR outcome = 'PENDING'),
                    MIN(signal_at) FILTER (WHERE outcome IN ('WIN', 'LOSS', 'TIMEOUT')),
                    MAX(signal_at) FILTER (WHERE outcome IN ('WIN', 'LOSS', 'TIMEOUT'))
-            FROM signal_outcomes WHERE symbol = @symbol
+            FROM signal_outcomes WHERE symbol = @symbol AND refused_by IS NULL
             """;
 
         await using var conn = await dataSource.OpenConnectionAsync(ct);

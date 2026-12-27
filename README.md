@@ -27,7 +27,7 @@ OKX     ┘                                              │  trades → flow_ba
 | **Bot** (`bot`, `bot-customer`) | .NET 9 worker | HV → risk engine → OKX orders (or paper). One container per trading account |
 | **Polymarket** | .NET 9 worker | Separate esports bot; see `src/CryptoDecision.PolymarketService/README.md` |
 | **Kafka** | KRaft | Trade + kline transport |
-| **PostgreSQL** | 16 | `trades` partitioned daily, 7-day retention |
+| **PostgreSQL** | 16 | `trades` partitioned daily, 60-day retention |
 | **cloudflared** | quick tunnel | Public HTTPS for the phone app's client API |
 
 Orders go to OKX only, and the price feed is OKX too: a stop derived from another venue's
@@ -152,13 +152,13 @@ the checksum mismatch fails the deploy. `MIGRATE_BASELINE=1` records without exe
 
 | Table | Contents |
 |---|---|
-| `trades` | Raw taker trades, RANGE-partitioned by day, 7-day retention |
-| `flow_bars_15m` | Per-venue 15-minute taker buckets: the strategy's input |
+| `trades` | Raw taker trades, RANGE-partitioned by day, 60-day retention |
+| `flow_bars_15m` | Per-venue 15-minute taker buckets: the strategy's input. Binance perp sits under `SOLUSDT_PERP`, for research |
 | `klines_1m` | 1-minute OHLCV; feeds the ATR reading |
 | `bot_config` | One row per account: commands, limits, heartbeat, last refusal |
 | `bot_trades` | Every trade with stop/target, entry path, rationale and realised P&L |
 | `strategy_verdicts` | The current verdict per strategy |
-| `signal_outcomes` | Every actionable signal, taken or refused, and what the market did next |
+| `signal_outcomes` | Every signal and what the market did next. `refused_by` names the filter that stopped it (`PERP_LED`, `NO_PERP_DATA`); NULL = the rule allowed it |
 | `client_link` | Linked OKX keys per account, encrypted |
 
 ## Arming

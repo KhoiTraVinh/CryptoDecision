@@ -66,6 +66,6 @@ public sealed class PartitionSettings
     /// <summary>How often partitions are created ahead and expired ones dropped.</summary>
     public TimeSpan MaintenanceInterval { get; set; } = TimeSpan.FromMinutes(60);
 
-    /// <summary>Days of raw trades to keep; 0 disables. A week allows recomputing flow_bars_15m.</summary>
-    public int RawTradeRetentionDays { get; set; } = 7;
+    /// <summary>Days of raw trades to keep for research, about 0.3 GB each; 0 keeps everything.</summary>
+    public int RawTradeRetentionDays { get; set; } = 60;
 }

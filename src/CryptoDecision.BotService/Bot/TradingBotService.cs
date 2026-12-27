@@ -516,7 +516,13 @@ public sealed class TradingBotService(
                 ct),
             "verdict");
 
-        if (!decision.Pass) return;
+        if (!decision.Pass)
+        {
+            // Kept for research only: the outcomes show whether the filter was right to refuse.
+            if (decision.Flow is { IsFilteredSignal: true })
+                await SafeSignalAsync(opts, strat, decision, price);
+            return;
+        }
 
         // Recorded before any limit is checked, so refused signals are counted too.
         var signalId = await SafeSignalAsync(opts, strat, decision, price);
@@ -748,7 +754,7 @@ public sealed class TradingBotService(
     private async Task<long?> SafeSignalAsync(
         BotOptions opts, string strategyName, EntryDecision decision, decimal price)
     {
-        if (decision.Flow is not { } flow || decision.Geometry is not { } geometry)
+        if (decision.Flow is not { Side: { } side } flow || decision.Geometry is not { } geometry)
             return null;
 
         try
@@ -757,7 +763,7 @@ public sealed class TradingBotService(
 
             return await signals.RecordSignalAsync(new SignalRecord(
                 Symbol:      opts.Symbol,
-                Side:        decision.Side,
+                Side:        side,
                 Strategy:    strategyName,
                 BucketStart: SignalOutcomeRepository.BucketOf(now),
                 SignalAt:    now,

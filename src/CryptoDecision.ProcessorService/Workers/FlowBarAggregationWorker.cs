@@ -127,7 +127,10 @@ public sealed class FlowBarSettings
 {
     public const string Section = "FlowBars";
 
-    /// <summary>Symbols to aggregate. Empty by default because the binder appends to defaults.</summary>
+    /// <summary>
+    /// Symbols to aggregate. Perp trades have their own symbol (SOLUSDT_PERP), so their buckets
+    /// never mix with spot. Empty by default because the binder appends to defaults.
+    /// </summary>
     public string[] Symbols { get; set; } = [];
 
     /// <summary>Throws when no symbols are configured, which would otherwise look like a quiet market.</summary>
@@ -146,6 +149,9 @@ public sealed class FlowBarSettings
     /// <summary>How far back each pass recomputes; covers consumer lag and short outages.</summary>
     public TimeSpan RecomputeWindow { get; set; } = TimeSpan.FromHours(2);
 
-    /// <summary>Days of history built on startup; 0 disables. Must exceed the strategy's lookback.</summary>
-    public int BackfillDays { get; set; } = 30;
+    /// <summary>
+    /// Days rebuilt from raw trades on every startup; 0 disables. Must exceed the strategy's
+    /// 7-day baseline; older buckets are already stored.
+    /// </summary>
+    public int BackfillDays { get; set; } = 8;
 }
