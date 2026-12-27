@@ -123,7 +123,12 @@ public sealed class DatabaseInitializer(
             """, ct);
     }
 
-    /// <summary>Creates bot_trades and every column the bot reads; the bot's startup read of it is fatal.</summary>
+    /// <summary>
+    /// Creates bot_trades, which sql/006 alters before sql/008 would create it. On an empty
+    /// database this runs before every migration, so what it creates must suit all of them.
+    /// strategy_verdicts (sql/034) and account_id (sql/057) are left to the migrations; the
+    /// bots, their only users, wait for db-migrate.
+    /// </summary>
     private static async Task EnsureBotTradesAsync(NpgsqlConnection conn, CancellationToken ct)
     {
         await Exec(conn, """
@@ -141,7 +146,12 @@ public sealed class DatabaseInitializer(
                 opened_at    TIMESTAMPTZ    NOT NULL DEFAULT NOW(),
                 closed_at    TIMESTAMPTZ,
                 close_reason TEXT,
-                strategy     TEXT           NOT NULL DEFAULT 'UNKNOWN'
+                strategy     TEXT           NOT NULL DEFAULT 'UNKNOWN',
+                -- No migration creates these two: sql/050 reads then drops entry_confidence,
+                -- sql/059 drops entry_composite. Keep them here, never in the ALTER below,
+                -- which would bring them back on a migrated database at the next startup.
+                entry_composite  NUMERIC(8, 3),
+                entry_confidence NUMERIC(6, 4)
             );
             """, ct);
 
@@ -155,28 +165,12 @@ public sealed class DatabaseInitializer(
                 ADD COLUMN IF NOT EXISTS exit_algo_id   TEXT,
                 ADD COLUMN IF NOT EXISTS leverage       NUMERIC(6, 2),
                 ADD COLUMN IF NOT EXISTS margin_mode    TEXT,
-                -- Every bot read filters on it (mirrors sql/057).
-                ADD COLUMN IF NOT EXISTS account_id     INT NOT NULL DEFAULT 1,
                 ADD COLUMN IF NOT EXISTS entry_rationale  TEXT,
                 ADD COLUMN IF NOT EXISTS entry_path       TEXT;
             """, ct);
 
-        // Verdict writes swallow errors, so a missing table would fail silently (mirrors sql/034).
-        await Exec(conn, """
-            CREATE TABLE IF NOT EXISTS strategy_verdicts (
-                strategy     TEXT         PRIMARY KEY,
-                symbol       TEXT         NOT NULL,
-                code         VARCHAR(48)  NOT NULL,
-                detail       TEXT,
-                venues       SMALLINT,
-                updated_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
-            );
-            """, ct);
-
         await Exec(conn, """
             CREATE INDEX IF NOT EXISTS idx_bot_trades_symbol ON bot_trades(symbol);
-            CREATE INDEX IF NOT EXISTS bot_trades_account_opened_idx
-                ON bot_trades(account_id, opened_at DESC);
             """, ct);
         await Exec(conn, """
             CREATE INDEX IF NOT EXISTS idx_bot_trades_status ON bot_trades(status);
