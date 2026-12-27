@@ -57,8 +57,15 @@ public sealed class LinkedOkxCredentialSource(
         return _cached;
     }
 
+    /// <summary>
+    /// Answers from the cache and, once that is stale, reloads it in the background. The trading
+    /// loop asks this before it ever signs a request, so without the reload a process that started
+    /// with no key linked would refuse forever: only signing refreshed the cache.
+    /// </summary>
     public string? DescribeRefusal()
     {
+        if (DateTime.UtcNow - _loadedAt >= Ttl) _ = RefreshAsync();
+
         // Only seen if asked before PrimeAsync completes; costs one skipped cycle.
         if (!_primed)
             return "the linked OKX key has not been loaded yet.";
@@ -66,6 +73,16 @@ public sealed class LinkedOkxCredentialSource(
         return _cached is null
             ? "no OKX key is linked through the app yet (client_link is empty)."
             : null;
+    }
+
+    private async Task RefreshAsync()
+    {
+        try { await GetAsync(CancellationToken.None); }
+        catch (Exception ex)
+        {
+            // The last known answer stands; the next cycle asks again.
+            log.LogWarning(ex, "[ClientApi] Could not reload the linked OKX key");
+        }
     }
 
     public string Describe() =>

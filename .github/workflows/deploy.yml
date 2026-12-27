@@ -194,7 +194,9 @@ jobs:
 
           COMPOSE="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
 
-          $COMPOSE pull --quiet
+          # Not cloudflared: a newer `latest` would recreate it, and a quick tunnel gets a new
+          # hostname on every start, which cuts off every installed app until it is re-entered.
+          $COMPOSE pull --quiet $($COMPOSE config --services | grep -vx cloudflared)
 
           # Force-recreated: `up -d` never re-runs an exited one-shot with unchanged config, so
           # a failed migration would stay failed and leave bot stuck in Created. Idempotent.
