@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using CryptoDecision.ProcessorService.Models;
-using CryptoDecision.ProcessorService.Telemetry;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -13,7 +12,6 @@ namespace CryptoDecision.ProcessorService.Persistence;
 public sealed class TradeRepository(
     NpgsqlDataSource dataSource,
     DatabaseInitializer dbInit,
-    ProcessorMetrics metrics,
     ILogger<TradeRepository> logger)
 {
     public async Task BulkInsertTradesAsync(
@@ -94,12 +92,8 @@ public sealed class TradeRepository(
         sw.Stop();
 
         var skipped = trades.Count - (int)inserted;
-        var exchangeTag = new KeyValuePair<string, object?>("exchange", exchange);
-        metrics.TradesPersisted.Add(inserted, exchangeTag);
-        metrics.BulkInsertDurationMs.Record(sw.Elapsed.TotalMilliseconds, exchangeTag);
         if (skipped > 0)
         {
-            metrics.DuplicatesSkipped.Add(skipped, exchangeTag);
             logger.LogInformation(
                 "Dedup: {Inserted} inserted, {Skipped} duplicates skipped for {Exchange} in {Ms:F0}ms",
                 inserted, skipped, exchange, sw.Elapsed.TotalMilliseconds);

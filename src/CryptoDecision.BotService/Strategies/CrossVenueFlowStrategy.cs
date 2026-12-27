@@ -31,7 +31,7 @@ public sealed class CrossVenueFlowStrategy(
                "the stop, or the hold limit.";
     }
 
-    public StrategyRiskProfile? DescribeRisk(BotOptions opts)
+    public StrategyRiskProfile? DescribeRisk()
     {
         // Narrowest stop this configuration can place; the live geometry may be wider.
         var feeFloor = tuning.RoundTripFeeRate * VolatilityStops.MinStopAsFeeMultiple;
@@ -41,7 +41,7 @@ public sealed class CrossVenueFlowStrategy(
         if (stopPct <= 0m) return null;
 
         return new StrategyRiskProfile(
-            Name, stopPct, stopPct * (decimal)tuning.TargetRiskMultiple,
+            stopPct, stopPct * (decimal)tuning.TargetRiskMultiple,
             $"Stop floored at {stopPct:P2}, target {tuning.TargetRiskMultiple:F2}x the stop.");
     }
 
@@ -51,19 +51,18 @@ public sealed class CrossVenueFlowStrategy(
 
         try
         {
-            // Newest closed bucket per venue: only freshness and venue count are read.
-            var set = await flowRepo.GetRecentAsync(opts.Symbol, 1, ct);
+            var coverage = await flowRepo.GetCoverageAsync(opts.Symbol, ct);
 
-            if (set.VenueCount == 0)
+            if (coverage.VenueCount == 0)
                 return Refuse("NO_FLOW_BARS", "flow_bars_15m has no closed buckets for this symbol.");
 
-            var age = set.Age(DateTime.UtcNow);
+            var age = coverage.Age(DateTime.UtcNow);
             if (age > tuning.MaxBarAge)
                 return Refuse("FLOW_BARS_STALE",
                     $"Newest bucket is {age.TotalMinutes:F0} min old (limit {tuning.MaxBarAge.TotalMinutes:F0}); " +
                     "ingestion or aggregation has stopped.");
 
-            var verdict = await ScoreAsync(opts.Symbol, set, ct);
+            var verdict = await ScoreAsync(opts.Symbol, coverage.VenueCount, ct);
 
             if (!verdict.Actionable)
             {
@@ -106,7 +105,7 @@ public sealed class CrossVenueFlowStrategy(
     }
 
     /// <summary>Exit at the stop or target stored on the trade; both also rest on the exchange.</summary>
-    public Task<ExitDecision> EvaluateExitAsync(BotTrade trade, decimal currentPrice, BotOptions opts, CancellationToken ct)
+    public ExitDecision EvaluateExit(BotTrade trade, decimal currentPrice, BotOptions opts)
     {
         var isLong = trade.Side != "SHORT";
         decimal stop, target;
@@ -126,22 +125,22 @@ public sealed class CrossVenueFlowStrategy(
 
         // Stop first when one reading clears both.
         if (isLong ? currentPrice <= stop : currentPrice >= stop)
-            return Task.FromResult(new ExitDecision(true, "SL", currentPrice));
+            return new ExitDecision(true, "SL");
         if (isLong ? currentPrice >= target : currentPrice <= target)
-            return Task.FromResult(new ExitDecision(true, "TP", currentPrice));
-        return Task.FromResult(new ExitDecision(false, null, currentPrice));
+            return new ExitDecision(true, "TP");
+        return new ExitDecision(false, null);
     }
 
     /// <summary>Read live off raw trades every cycle: a closed bucket arrives after the move has started.</summary>
-    private async Task<FlowVerdict> ScoreAsync(string symbol, FlowBarSet set, CancellationToken ct)
+    private async Task<FlowVerdict> ScoreAsync(string symbol, int venueCount, CancellationToken ct)
     {
         var s = tuning.Signal;
         if (s.TradeCountSurgeMultiple <= 0)
-            return FlowVerdict.Abstain("TRIGGER_OFF", "TradeCountSurgeMultiple is 0.", 0.0, set.VenueCount);
+            return FlowVerdict.Abstain("TRIGGER_OFF", "TradeCountSurgeMultiple is 0.", 0.0, venueCount);
 
         if (await TradeCountBaselineAsync(symbol, ct) is not { } baseline)
             return FlowVerdict.Abstain("NO_COUNT_BASELINE",
-                "Not enough flow_bars_15m history for a 7-day trade-rate baseline.", 0.0, set.VenueCount);
+                "Not enough flow_bars_15m history for a 7-day trade-rate baseline.", 0.0, venueCount);
 
         var live     = await flowRepo.GetLiveFlowAsync(symbol, s.CountWindowMinutes, s.TriggerVenues, ct);
         var multiple = live.TotalCount / (baseline * s.CountWindowMinutes / 15.0);
@@ -152,11 +151,11 @@ public sealed class CrossVenueFlowStrategy(
             return FlowVerdict.Abstain("BELOW_TRIGGER",
                 $"Trades in the last {s.CountWindowMinutes} min are {multiple:F1}x normal (trigger " +
                 $"{s.TradeCountSurgeMultiple:F1}x); 15 min volume {volume} (floor ${s.MinVolumeUsd / 1_000_000m:F1}M).",
-                ofi, set.VenueCount);
+                ofi, venueCount);
 
         if (live.BuyCount == live.SellCount)
             return FlowVerdict.Abstain("COUNT_PERFECTLY_BALANCED",
-                $"Trades at {multiple:F1}x normal with buys and sells equal.", ofi, set.VenueCount);
+                $"Trades at {multiple:F1}x normal with buys and sells equal.", ofi, venueCount);
 
         // Spot-led only: a surge carried by perp volume is leverage and did not follow through.
         var ratio = live.PerpSpotRatio;
@@ -165,19 +164,19 @@ public sealed class CrossVenueFlowStrategy(
             if (ratio is null)
                 return FlowVerdict.Abstain("NO_PERP_DATA",
                     $"Trades at {multiple:F1}x normal, but there is no Binance perp or spot volume in the last " +
-                    "15 min, so the spot-led check cannot run. Is the BinancePerp feed up?", ofi, set.VenueCount);
+                    "15 min, so the spot-led check cannot run. Is the BinancePerp feed up?", ofi, venueCount);
 
             if (ratio >= s.MaxPerpSpotRatio)
                 return FlowVerdict.Abstain("PERP_LED",
                     $"Trades at {multiple:F1}x normal, but Binance perp traded {ratio:F1}x spot in 15 min " +
-                    $"(limit {s.MaxPerpSpotRatio:F1}x): a leverage-led surge, skipped.", ofi, set.VenueCount);
+                    $"(limit {s.MaxPerpSpotRatio:F1}x): a leverage-led surge, skipped.", ofi, venueCount);
         }
 
         var side = ofi > 0 ? "LONG" : "SHORT";
         log.LogWarning("[XFlow] Trade surge: {Multiple:F1}x normal in {Window} min, {Volume} in 15 min, perp/spot {Ratio:F1}. Entering {Side}.",
             multiple, s.CountWindowMinutes, volume, ratio, side);
 
-        return FlowVerdict.Enter(side, ofi, set.VenueCount, EntryPaths.TradeCount, multiple,
+        return FlowVerdict.Enter(side, ofi, venueCount, EntryPaths.TradeCount, multiple,
             $"Trades in the last {s.CountWindowMinutes} min are {multiple:F1}x normal (trigger " +
             $"{s.TradeCountSurgeMultiple:F1}x) with {volume} traded in 15 min, spot-led (Binance perp/spot " +
             $"{ratio:F1}x). Entering with the side with more trades: {live.BuyCount:N0} buys vs {live.SellCount:N0} sells.");

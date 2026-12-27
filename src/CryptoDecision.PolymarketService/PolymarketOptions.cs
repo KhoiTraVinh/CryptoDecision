@@ -7,6 +7,9 @@ public sealed class PolymarketOptions
 {
     public const string Section = "Polymarket";
 
+    /// <summary>Polymarket's minimum order size, in shares.</summary>
+    public const decimal MinOrderShares = 5m;
+
     // Wallet
 
     /// <summary>Self-custody wallet key (the CLOB needs EIP-712 signatures). Never commit it.</summary>
@@ -286,234 +289,60 @@ public sealed class PolymarketOptions
     /// <summary>Read-only Polygon RPC endpoints, tried in order; free endpoints refuse traffic unpredictably.</summary>
     public string[] PolygonRpcUrls { get; set; } = [];
 
+    /// <summary>Applies defaults, parses the CSV settings and throws on a bad value. Call once, after binding.</summary>
     public void Validate()
     {
         // Binding appends to arrays, so they start empty and get defaults here.
         if (!string.IsNullOrWhiteSpace(EntryPricesCsv))
-            EntryPrices = EntryPricesCsv
-                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(s => decimal.TryParse(s, NumberStyles.Any,
-                            CultureInfo.InvariantCulture, out var d)
-                        ? d
-                        : throw new InvalidOperationException($"Polymarket:EntryPricesCsv has \"{s}\", which is not a number"))
-                .ToArray();
+            EntryPrices = Items(EntryPricesCsv).Select(s => Number(nameof(EntryPricesCsv), s, s)).ToArray();
 
         if (EntryPrices.Length == 0) EntryPrices = [0.01m];
 
         // GamesCsv (from .env) wins over the appsettings array.
-        if (!string.IsNullOrWhiteSpace(GamesCsv))
-            Games = GamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (!string.IsNullOrWhiteSpace(GamesCsv)) Games = Items(GamesCsv);
 
         if (Games.Length == 0) Games = ["Counter-Strike", "LoL", "Dota 2", "Valorant"];
 
-        if (ArmBelowAskByGame.Count == 0)
-        {
-            var csv = string.IsNullOrWhiteSpace(ArmBelowAskByGameCsv)
-                ? "Counter-Strike=0.03,Valorant=0.03,LoL=0.09,Dota 2=0.09"
-                : ArmBelowAskByGameCsv;
+        EntryPrices = EntryPrices.Distinct().OrderByDescending(p => p).ToArray();
+        Games = Games.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
-            foreach (var pair in csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                var eq = pair.LastIndexOf('=');
-                if (eq <= 0)
-                    throw new InvalidOperationException($"Polymarket:ArmBelowAskByGameCsv has \"{pair}\", expected Game=price");
+        if (PolygonRpcUrls.Length == 0)
+            PolygonRpcUrls =
+            [
+                "https://polygon-bor-rpc.publicnode.com",
+                "https://polygon.drpc.org",
+                "https://polygon-rpc.com",
+            ];
 
-                var name = pair[..eq].Trim();
-                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), NumberStyles.Any,
-                        CultureInfo.InvariantCulture, out var price))
-                    throw new InvalidOperationException($"Polymarket:ArmBelowAskByGameCsv has \"{pair}\", which is not a number");
+        foreach (var p in EntryPrices)
+            if (p < MinAskPrice || p >= 1m)
+                throw new InvalidOperationException($"Polymarket:EntryPrices has {p}; must be in [{MinAskPrice}, 1)");
 
-                if (price <= 0m || price > 1m)
-                    throw new InvalidOperationException($"Polymarket:ArmBelowAskByGameCsv has {name}={price}; must be in (0, 1]");
+        ParseArming();
+        ParseStakes();
+        ParseTakeProfit();
+        ParseLadder();
+        ParsePairs();
 
-                ArmBelowAskByGame[name] = price;
-            }
-        }
+        ReArmGames.UnionWith(Items(ReArmGamesCsv));
+        RequireKnownGames(nameof(ReArmGamesCsv), ReArmGames);
 
-        if (ArmAboveAskByGame.Count == 0 && !string.IsNullOrWhiteSpace(ArmAboveAskByGameCsv))
-        {
-            foreach (var pair in ArmAboveAskByGameCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                var eq = pair.LastIndexOf('=');
-                if (eq <= 0)
-                    throw new InvalidOperationException($"Polymarket:ArmAboveAskByGameCsv has \"{pair}\", expected Game=price");
+        if (!DryRun && string.IsNullOrWhiteSpace(PrivateKey))
+            throw new InvalidOperationException("Polymarket:DryRun is false but no PrivateKey was supplied");
+        if (SignatureType is not (0 or 1 or 2 or 3))
+            throw new InvalidOperationException($"Polymarket:SignatureType {SignatureType} is not 0, 1, 2 or 3");
+    }
 
-                var name = pair[..eq].Trim();
-                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), NumberStyles.Any,
-                        CultureInfo.InvariantCulture, out var price))
-                    throw new InvalidOperationException($"Polymarket:ArmAboveAskByGameCsv has \"{pair}\", which is not a number");
+    private void ParseArming()
+    {
+        var ceilings = string.IsNullOrWhiteSpace(ArmBelowAskByGameCsv)
+            ? "Counter-Strike=0.03,Valorant=0.03,LoL=0.09,Dota 2=0.09"
+            : ArmBelowAskByGameCsv;
 
-                if (price < 0m || price >= 1m)
-                    throw new InvalidOperationException($"Polymarket:ArmAboveAskByGameCsv has {name}={price}; must be in [0, 1)");
-
-                ArmAboveAskByGame[name] = price;
-            }
-        }
-
-        if (StakeByGame.Count == 0 && !string.IsNullOrWhiteSpace(StakeByGameCsv))
-        {
-            foreach (var pair in StakeByGameCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                var eq = pair.LastIndexOf('=');
-                if (eq <= 0)
-                    throw new InvalidOperationException($"Polymarket:StakeByGameCsv has \"{pair}\", expected Game=usd");
-
-                var name = pair[..eq].Trim();
-                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), NumberStyles.Any,
-                        CultureInfo.InvariantCulture, out var usd))
-                    throw new InvalidOperationException($"Polymarket:StakeByGameCsv has \"{pair}\", which is not a number");
-
-                if (usd <= 0m)
-                    throw new InvalidOperationException(
-                        $"Polymarket:StakeByGameCsv has {name}={usd}; must be > 0 (omit the game to use StakeUsd)");
-
-                StakeByGame[name] = usd;
-            }
-        }
-
-        foreach (var game in StakeByGame.Keys)
-            if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    $"Polymarket:StakeByGameCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
-
-        if (TakeProfitGames.Count == 0 && !string.IsNullOrWhiteSpace(TakeProfitGamesCsv))
-            foreach (var name in TakeProfitGamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                TakeProfitGames.Add(name);
-
-        foreach (var game in TakeProfitGames)
-            if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    $"Polymarket:TakeProfitGamesCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
-
-        if (TakeProfitLadder.Count == 0 && !string.IsNullOrWhiteSpace(TakeProfitLadderCsv))
-        {
-            foreach (var pair in TakeProfitLadderCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                var parts = pair.Split(':', StringSplitOptions.TrimEntries);
-                if (parts.Length != 2
-                    || !decimal.TryParse(parts[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var price)
-                    || !decimal.TryParse(parts[1], NumberStyles.Any, CultureInfo.InvariantCulture, out var fraction))
-                    throw new InvalidOperationException($"Polymarket:TakeProfitLadderCsv has \"{pair}\", expected price:fraction");
-
-                if (price is <= 0m or >= 1m)
-                    throw new InvalidOperationException($"Polymarket:TakeProfitLadderCsv has price {price}; must be in (0, 1)");
-                if (fraction is <= 0m or > 1m)
-                    throw new InvalidOperationException($"Polymarket:TakeProfitLadderCsv has fraction {fraction}; must be in (0, 1]");
-
-                TakeProfitLadder.Add((price, fraction));
-            }
-
-            TakeProfitLadder.Sort((a, b) => a.Price.CompareTo(b.Price));
-        }
-
-        if (TakeProfitLadder.Sum(r => r.Fraction) > 1m)
-            throw new InvalidOperationException(
-                $"Polymarket:TakeProfitLadderCsv fractions sum to {TakeProfitLadder.Sum(r => r.Fraction)}; must be at most 1");
-
-        // Games without a ladder would silently sell nothing.
-        if (TakeProfitGames.Count > 0 && TakeProfitLadder.Count == 0)
-            throw new InvalidOperationException("Polymarket:TakeProfitGamesCsv is set but TakeProfitLadderCsv is empty");
-
-        if (ReArmGames.Count == 0 && !string.IsNullOrWhiteSpace(ReArmGamesCsv))
-            foreach (var name in ReArmGamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                ReArmGames.Add(name);
-
-        foreach (var game in ReArmGames)
-            if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    $"Polymarket:ReArmGamesCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
-
-        if (LadderGames.Count == 0 && !string.IsNullOrWhiteSpace(LadderGamesCsv))
-            foreach (var name in LadderGamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                LadderGames.Add(name);
-
-        if (LadderRungs.Count == 0 && !string.IsNullOrWhiteSpace(LadderRungsCsv))
-            foreach (var part in LadderRungsCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                var bits = part.Split(':', StringSplitOptions.TrimEntries);
-                if (bits.Length != 2
-                    || !decimal.TryParse(bits[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var price)
-                    || !decimal.TryParse(bits[1], NumberStyles.Any, CultureInfo.InvariantCulture, out var shares))
-                    throw new InvalidOperationException($"Polymarket:LadderRungsCsv has \"{part}\"; expected price:shares, e.g. 0.20:5");
-                if (price is <= 0.01m or >= 0.5m)
-                    throw new InvalidOperationException($"Polymarket:LadderRungsCsv price {price} must be above 0.01 and under 0.50");
-                if (shares < 5m)
-                    throw new InvalidOperationException($"Polymarket:LadderRungsCsv has {shares} shares at {price}, under Polymarket's 5-share minimum");
-                LadderRungs.Add((price, Math.Floor(shares)));
-            }
-        LadderRungs.Sort((a, b) => b.Price.CompareTo(a.Price));
-
-        LadderTakeProfit.Clear();
-        foreach (var part in LadderTakeProfitCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var bits = part.Split(':', StringSplitOptions.TrimEntries);
-            if (bits.Length != 2
-                || !decimal.TryParse(bits[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var tpPrice)
-                || !decimal.TryParse(bits[1], NumberStyles.Any, CultureInfo.InvariantCulture, out var tpFrac)
-                || tpPrice is <= 0.3m or >= 1m || tpFrac is <= 0m or > 1m)
-                throw new InvalidOperationException(
-                    $"Polymarket:LadderTakeProfitCsv has \"{part}\"; expected price:fraction, e.g. 0.80:0.2");
-            LadderTakeProfit.Add((tpPrice, tpFrac));
-        }
-        LadderTakeProfit.Sort((a, b) => a.Price.CompareTo(b.Price));
-        if (LadderTakeProfit.Sum(t => t.Fraction) > 1m)
-            throw new InvalidOperationException("Polymarket:LadderTakeProfitCsv fractions add up to more than 1");
-
-        if (LadderGames.Count > 0 && LadderRungs.Count == 0)
-            throw new InvalidOperationException("Polymarket:LadderGamesCsv is set but LadderRungsCsv is empty");
-        if (LadderMinSeriesPrice is < 0.5m or >= 1m)
-            throw new InvalidOperationException($"Polymarket:LadderMinSeriesPrice is {LadderMinSeriesPrice}; must be in [0.5, 1)");
-
-        if (PairGames.Count == 0 && !string.IsNullOrWhiteSpace(PairGamesCsv))
-            foreach (var name in PairGamesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                PairGames.Add(name);
-
-        foreach (var game in PairGames)
-            if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    $"Polymarket:PairGamesCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
-
-        if (PairLevels.Count == 0 && !string.IsNullOrWhiteSpace(PairLevelsCsv))
-            foreach (var s in PairLevelsCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                if (!decimal.TryParse(s, NumberStyles.Any,
-                        CultureInfo.InvariantCulture, out var level) || level is < 0.20m or >= 0.50m)
-                    throw new InvalidOperationException($"Polymarket:PairLevelsCsv has \"{s}\"; each level must be in [0.20, 0.50)");
-                PairLevels.Add(level);
-            }
-
-        if (PairGames.Count > 0 && PairLevels.Count == 0)
-            throw new InvalidOperationException("Polymarket:PairGamesCsv is set but PairLevelsCsv is empty");
-
-        if (PairGames.Count > 0 && PairShares < 5m)
-            throw new InvalidOperationException($"Polymarket:PairShares is {PairShares}; Polymarket's minimum is 5");
-
-        if (NightStakeByGame.Count == 0 && !string.IsNullOrWhiteSpace(NightStakeByGameCsv))
-        {
-            foreach (var pair in NightStakeByGameCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                var eq = pair.LastIndexOf('=');
-                if (eq <= 0)
-                    throw new InvalidOperationException($"Polymarket:NightStakeByGameCsv has \"{pair}\", expected Game=usd");
-
-                var name = pair[..eq].Trim();
-                if (!decimal.TryParse(pair[(eq + 1)..].Trim(), NumberStyles.Any,
-                        CultureInfo.InvariantCulture, out var usd))
-                    throw new InvalidOperationException($"Polymarket:NightStakeByGameCsv has \"{pair}\", which is not a number");
-
-                if (usd <= 0m)
-                    throw new InvalidOperationException(
-                        $"Polymarket:NightStakeByGameCsv has {name}={usd}; must be > 0 (omit the game to use NightStakeUsd)");
-
-                NightStakeByGame[name] = usd;
-            }
-        }
-
-        // A game name the scanner never produces is a typo that would silently do nothing.
-        foreach (var game in NightStakeByGame.Keys)
-            if (Games.Length > 0 && !Games.Contains(game, StringComparer.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    $"Polymarket:NightStakeByGameCsv names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
+        ParseByGame(ArmBelowAskByGame, nameof(ArmBelowAskByGameCsv), ceilings, "price",
+            v => v is > 0m and <= 1m, "must be in (0, 1]");
+        ParseByGame(ArmAboveAskByGame, nameof(ArmAboveAskByGameCsv), ArmAboveAskByGameCsv, "price",
+            v => v is >= 0m and < 1m, "must be in [0, 1)");
 
         // An empty band would silently arm nothing for every market of that game.
         foreach (var game in ArmAboveAskByGame.Keys.Union(ArmBelowAskByGame.Keys, StringComparer.OrdinalIgnoreCase))
@@ -529,24 +358,24 @@ public sealed class PolymarketOptions
                 $"Polymarket: arming band is {ArmAboveAsk}-{ArmBelowAsk}; the floor must be below the ceiling");
 
         // The order rests above the entry level, so a floor at or below it admits only asks
-        // that TryPlaceAsync would reject.
-        var highestLevel = EntryPrices.Length > 0 ? EntryPrices.Max() : 0m;
-        foreach (var game in ArmAboveAskByGame.Keys)
-            if (ArmAboveAskByGame[game] > 0m && ArmAboveAskByGame[game] <= highestLevel)
+        // that the scan would reject.
+        var highestLevel = EntryPrices.Max();
+        foreach (var (game, floor) in ArmAboveAskByGame)
+            if (floor > 0m && floor <= highestLevel)
                 throw new InvalidOperationException(
-                    $"Polymarket: arming floor for {game} is {ArmAboveAskByGame[game]}, at or below the entry level {highestLevel}; " +
+                    $"Polymarket: arming floor for {game} is {floor}, at or below the entry level {highestLevel}; " +
                     "nothing in that range can rest on the book");
+    }
 
-        if (PolygonRpcUrls.Length == 0)
-            PolygonRpcUrls =
-            [
-                "https://polygon-bor-rpc.publicnode.com",
-                "https://polygon.drpc.org",
-                "https://polygon-rpc.com",
-            ];
+    private void ParseStakes()
+    {
+        ParseByGame(StakeByGame, nameof(StakeByGameCsv), StakeByGameCsv, "usd",
+            v => v > 0m, "must be > 0 (omit the game to use StakeUsd)");
+        ParseByGame(NightStakeByGame, nameof(NightStakeByGameCsv), NightStakeByGameCsv, "usd",
+            v => v > 0m, "must be > 0 (omit the game to use NightStakeUsd)");
 
-        EntryPrices = EntryPrices.Distinct().OrderByDescending(p => p).ToArray();
-        Games = Games.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        RequireKnownGames(nameof(StakeByGameCsv), StakeByGame.Keys);
+        RequireKnownGames(nameof(NightStakeByGameCsv), NightStakeByGame.Keys);
 
         if (StakeUsd <= 0) throw new InvalidOperationException("Polymarket:StakeUsd must be > 0");
 
@@ -560,29 +389,147 @@ public sealed class PolymarketOptions
             throw new InvalidOperationException($"Polymarket:LocalUtcOffsetHours is {LocalUtcOffsetHours}; must be -12..14");
 
         // A stake below the 5-share exchange minimum would silently place nothing.
-        if (EntryPrices.Length > 0)
+        var cheapest = EntryPrices.Min();
+
+        if (NightStakeUsd > 0 && Math.Floor(NightStakeUsd / cheapest) < MinOrderShares)
+            throw new InvalidOperationException(
+                $"Polymarket:NightStakeUsd ${NightStakeUsd} buys only {Math.Floor(NightStakeUsd / cheapest)} whole shares " +
+                $"at {cheapest}, under Polymarket's 5-share minimum");
+
+        foreach (var (setting, stakes) in new[] { (nameof(StakeByGameCsv), StakeByGame), (nameof(NightStakeByGameCsv), NightStakeByGame) })
+            foreach (var (game, usd) in stakes)
+                if (Math.Floor(usd / cheapest) < MinOrderShares)
+                    throw new InvalidOperationException(
+                        $"Polymarket:{setting} has {game}=${usd}, which buys only " +
+                        $"{Math.Floor(usd / cheapest)} whole shares at {cheapest}, under Polymarket's 5-share minimum");
+    }
+
+    private void ParseTakeProfit()
+    {
+        TakeProfitGames.UnionWith(Items(TakeProfitGamesCsv));
+        RequireKnownGames(nameof(TakeProfitGamesCsv), TakeProfitGames);
+
+        foreach (var (price, fraction) in Pairs(nameof(TakeProfitLadderCsv), TakeProfitLadderCsv, "price:fraction"))
         {
-            var cheapest = EntryPrices.Min();
+            if (price is <= 0m or >= 1m)
+                throw new InvalidOperationException($"Polymarket:TakeProfitLadderCsv has price {price}; must be in (0, 1)");
+            if (fraction is <= 0m or > 1m)
+                throw new InvalidOperationException($"Polymarket:TakeProfitLadderCsv has fraction {fraction}; must be in (0, 1]");
 
-            if (NightStakeUsd > 0 && Math.Floor(NightStakeUsd / cheapest) < 5m)
-                throw new InvalidOperationException(
-                    $"Polymarket:NightStakeUsd ${NightStakeUsd} buys only {Math.Floor(NightStakeUsd / cheapest)} whole shares " +
-                    $"at {cheapest}, under Polymarket's 5-share minimum");
-
-            foreach (var (csv, map) in new[] { ("StakeByGameCsv", StakeByGame), ("NightStakeByGameCsv", NightStakeByGame) })
-                foreach (var (game, usd) in map)
-                    if (Math.Floor(usd / cheapest) < 5m)
-                        throw new InvalidOperationException(
-                            $"Polymarket:{csv} has {game}=${usd}, which buys only " +
-                            $"{Math.Floor(usd / cheapest)} whole shares at {cheapest}, under Polymarket's 5-share minimum");
+            TakeProfitLadder.Add((price, fraction));
         }
-        foreach (var p in EntryPrices)
-            if (p < MinAskPrice || p >= 1m)
-                throw new InvalidOperationException($"Polymarket:EntryPrices has {p}; must be in [{MinAskPrice}, 1)");
+        TakeProfitLadder.Sort((a, b) => a.Price.CompareTo(b.Price));
 
-        if (!DryRun && string.IsNullOrWhiteSpace(PrivateKey))
-            throw new InvalidOperationException("Polymarket:DryRun is false but no PrivateKey was supplied");
-        if (SignatureType is not (0 or 1 or 2 or 3))
-            throw new InvalidOperationException($"Polymarket:SignatureType {SignatureType} is not 0, 1, 2 or 3");
+        if (TakeProfitLadder.Sum(r => r.Fraction) > 1m)
+            throw new InvalidOperationException(
+                $"Polymarket:TakeProfitLadderCsv fractions sum to {TakeProfitLadder.Sum(r => r.Fraction)}; must be at most 1");
+
+        // Games without a ladder would silently sell nothing.
+        if (TakeProfitGames.Count > 0 && TakeProfitLadder.Count == 0)
+            throw new InvalidOperationException("Polymarket:TakeProfitGamesCsv is set but TakeProfitLadderCsv is empty");
+    }
+
+    private void ParseLadder()
+    {
+        LadderGames.UnionWith(Items(LadderGamesCsv));
+
+        foreach (var (price, shares) in Pairs(nameof(LadderRungsCsv), LadderRungsCsv, "price:shares"))
+        {
+            if (price is <= 0.01m or >= 0.5m)
+                throw new InvalidOperationException($"Polymarket:LadderRungsCsv price {price} must be above 0.01 and under 0.50");
+            if (shares < MinOrderShares)
+                throw new InvalidOperationException($"Polymarket:LadderRungsCsv has {shares} shares at {price}, under Polymarket's 5-share minimum");
+
+            LadderRungs.Add((price, Math.Floor(shares)));
+        }
+        LadderRungs.Sort((a, b) => b.Price.CompareTo(a.Price));
+
+        foreach (var (price, fraction) in Pairs(nameof(LadderTakeProfitCsv), LadderTakeProfitCsv, "price:fraction"))
+        {
+            if (price is <= 0.3m or >= 1m || fraction is <= 0m or > 1m)
+                throw new InvalidOperationException(
+                    $"Polymarket:LadderTakeProfitCsv has {price}:{fraction}; the price must be in (0.3, 1) and the fraction in (0, 1]");
+
+            LadderTakeProfit.Add((price, fraction));
+        }
+        LadderTakeProfit.Sort((a, b) => a.Price.CompareTo(b.Price));
+
+        if (LadderTakeProfit.Sum(t => t.Fraction) > 1m)
+            throw new InvalidOperationException("Polymarket:LadderTakeProfitCsv fractions add up to more than 1");
+        if (LadderGames.Count > 0 && LadderRungs.Count == 0)
+            throw new InvalidOperationException("Polymarket:LadderGamesCsv is set but LadderRungsCsv is empty");
+        if (LadderMinSeriesPrice is < 0.5m or >= 1m)
+            throw new InvalidOperationException($"Polymarket:LadderMinSeriesPrice is {LadderMinSeriesPrice}; must be in [0.5, 1)");
+    }
+
+    private void ParsePairs()
+    {
+        PairGames.UnionWith(Items(PairGamesCsv));
+        RequireKnownGames(nameof(PairGamesCsv), PairGames);
+
+        foreach (var item in Items(PairLevelsCsv))
+        {
+            var level = Number(nameof(PairLevelsCsv), item, item);
+            if (level is < 0.20m or >= 0.50m)
+                throw new InvalidOperationException($"Polymarket:PairLevelsCsv has {level}; each level must be in [0.20, 0.50)");
+            PairLevels.Add(level);
+        }
+
+        if (PairGames.Count > 0 && PairLevels.Count == 0)
+            throw new InvalidOperationException("Polymarket:PairGamesCsv is set but PairLevelsCsv is empty");
+        if (PairGames.Count > 0 && PairShares < MinOrderShares)
+            throw new InvalidOperationException($"Polymarket:PairShares is {PairShares}; Polymarket's minimum is 5");
+    }
+
+    // CSV parsing
+
+    private static string[] Items(string csv) =>
+        csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    /// <summary>Parses <paramref name="text"/>, naming the setting and the CSV item it came from on failure.</summary>
+    private static decimal Number(string setting, string item, string text) =>
+        decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var value)
+            ? value
+            : throw new InvalidOperationException($"Polymarket:{setting} has \"{item}\", which is not a number");
+
+    /// <summary>Reads <c>"Game=number,..."</c> into <paramref name="target"/>.</summary>
+    private static void ParseByGame(
+        Dictionary<string, decimal> target, string setting, string csv, string unit, Predicate<decimal> valid, string rule)
+    {
+        foreach (var item in Items(csv))
+        {
+            var eq = item.LastIndexOf('=');
+            if (eq <= 0)
+                throw new InvalidOperationException($"Polymarket:{setting} has \"{item}\", expected Game={unit}");
+
+            var game  = item[..eq].Trim();
+            var value = Number(setting, item, item[(eq + 1)..]);
+            if (!valid(value))
+                throw new InvalidOperationException($"Polymarket:{setting} has {game}={value}; {rule}");
+
+            target[game] = value;
+        }
+    }
+
+    /// <summary>Reads <c>"number:number,..."</c>.</summary>
+    private static IEnumerable<(decimal First, decimal Second)> Pairs(string setting, string csv, string shape)
+    {
+        foreach (var item in Items(csv))
+        {
+            var parts = item.Split(':');
+            if (parts.Length != 2)
+                throw new InvalidOperationException($"Polymarket:{setting} has \"{item}\", expected {shape}");
+
+            yield return (Number(setting, item, parts[0]), Number(setting, item, parts[1]));
+        }
+    }
+
+    /// <summary>A game name the scanner never produces is a typo that would silently do nothing.</summary>
+    private void RequireKnownGames(string setting, IEnumerable<string> games)
+    {
+        foreach (var game in games)
+            if (!Games.Contains(game, StringComparer.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    $"Polymarket:{setting} names \"{game}\", which is not in Games ({string.Join(", ", Games)})");
     }
 }

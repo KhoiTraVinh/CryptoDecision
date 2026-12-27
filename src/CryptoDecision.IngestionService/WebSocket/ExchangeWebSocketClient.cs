@@ -10,7 +10,7 @@ public abstract class ExchangeWebSocketClient(ILogger logger, FeedLiveness liven
     /// Silence after which the socket is aborted: a half-open socket never throws, so the
     /// reconnect loop would never re-enter. Well past every heartbeat (20-25s).
     /// </summary>
-    protected virtual TimeSpan IdleTimeout => TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(90);
 
     /// <summary>A trade or kline reached a channel; only subclasses can tell data from control frames.</summary>
     protected void MarkDataReceived() => liveness.RecordData(ExchangeName);
@@ -154,9 +154,7 @@ public abstract class ExchangeWebSocketClient(ILogger logger, FeedLiveness liven
     /// </summary>
     private async Task WatchdogAsync(ClientWebSocket ws, CancellationToken ct)
     {
-        var tick = TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerSecond, IdleTimeout.Ticks / 6));
-
-        using var timer = new PeriodicTimer(tick);
+        using var timer = new PeriodicTimer(IdleTimeout / 6);
 
         while (await timer.WaitForNextTickAsync(ct))
         {

@@ -142,29 +142,12 @@ public sealed class ClientApiHttpServer(
 
     private async Task LinkAsync(HttpListenerContext http, CancellationToken ct)
     {
-        LinkRequest? body;
-        try
-        {
-            using var reader = new StreamReader(http.Request.InputStream, Encoding.UTF8);
-            var raw = await reader.ReadToEndAsync(ct);
+        var body = await ReadBodyAsync<LinkRequest>(http, maxLength: 4096, ct);
+        if (body is null) return;
 
-            // Bounded: this endpoint is public and unauthenticated.
-            if (raw.Length > 4096)
-            {
-                await WriteAsync(http, 400, new { error = "Request too large." });
-                return;
-            }
-            body = JsonSerializer.Deserialize<LinkRequest>(raw, Json);
-        }
-        catch (JsonException)
-        {
-            await WriteAsync(http, 400, new { error = "Malformed request." });
-            return;
-        }
-
-        var apiKey = body?.ApiKey?.Trim();
-        var secret = body?.SecretKey?.Trim();
-        var pass   = body?.Passphrase?.Trim();
+        var apiKey = body.ApiKey?.Trim();
+        var secret = body.SecretKey?.Trim();
+        var pass   = body.Passphrase?.Trim();
 
         if (string.IsNullOrEmpty(apiKey) || string.IsNullOrEmpty(secret) || string.IsNullOrEmpty(pass))
         {
@@ -172,8 +155,10 @@ public sealed class ClientApiHttpServer(
             return;
         }
 
+        var creds = new OkxCredentials(apiKey, secret, pass);
+
         // Verify before storing, so failures show while the customer can still fix them.
-        var check = await verifier.CheckAsync(apiKey, secret, pass, ct);
+        var check = await verifier.CheckAsync(creds, ct);
         if (!check.Ok)
         {
             log.LogInformation("[ClientApi] Link refused: {Error}", check.Error);
@@ -199,7 +184,7 @@ public sealed class ClientApiHttpServer(
         }
 
         var token = await store.LinkAsync(
-            accountId.Value, apiKey, secret, pass, check.Permissions!, check.Uid, ct);
+            accountId.Value, creds, check.Permissions!, check.Uid, ct);
 
         // Effective now here; other containers follow on their 15-second TTL.
         if (accountId.Value == self.Id)
@@ -262,15 +247,12 @@ public sealed class ClientApiHttpServer(
     }
 
     /// <summary>The widest-stop risk profile across active strategies, for the app's max loss/gain.</summary>
-    private async Task<StrategyRiskProfile?> LiveRiskAsync(int accountId, CancellationToken ct)
+    private StrategyRiskProfile? WidestRisk(BotOptions opts)
     {
-        var opts = await configRepo.GetConfigAsync(accountId, ct);
-        if (opts is null) return null;
-
         StrategyRiskProfile? worst = null;
         foreach (var strat in opts.ActiveStrategies)
         {
-            var profile = evaluator.DescribeRisk(strat, opts);
+            var profile = evaluator.DescribeRisk(strat);
             if (profile is null) continue;
             if (worst is null || profile.StopPct > worst.StopPct) worst = profile;
         }
@@ -283,11 +265,12 @@ public sealed class ClientApiHttpServer(
         if (link is null) return;
 
         var (min, max) = SizeBounds();
-        var risk = await LiveRiskAsync(link.AccountId, ct);
+        var opts = await configRepo.GetConfigAsync(link.AccountId, ct);
+        var risk = opts is null ? null : WidestRisk(opts);
 
         await WriteAsync(http, 200, new
         {
-            amountPerTradeUsd = (await configRepo.GetConfigAsync(link.AccountId, ct))?.FixedNotionalUsd is > 0m and var a ? a : (decimal?)null,
+            amountPerTradeUsd = opts?.FixedNotionalUsd is > 0m and var a ? a : (decimal?)null,
             minAmountUsd      = min,
             maxAmountUsd      = max,
             stopPct           = risk?.StopPct,
@@ -302,25 +285,10 @@ public sealed class ClientApiHttpServer(
         var link = await AuthAsync(http, ct);
         if (link is null) return;
 
-        SettingsRequest? body;
-        try
-        {
-            using var reader = new StreamReader(http.Request.InputStream, Encoding.UTF8);
-            var raw = await reader.ReadToEndAsync(ct);
-            if (raw.Length > 1024)
-            {
-                await WriteAsync(http, 400, new { error = "Request too large." });
-                return;
-            }
-            body = JsonSerializer.Deserialize<SettingsRequest>(raw, Json);
-        }
-        catch (JsonException)
-        {
-            await WriteAsync(http, 400, new { error = "Malformed request." });
-            return;
-        }
+        var body = await ReadBodyAsync<SettingsRequest>(http, maxLength: 1024, ct);
+        if (body is null) return;
 
-        var amount = body?.AmountPerTradeUsd;
+        var amount = body.AmountPerTradeUsd;
         if (amount is null or <= 0m)
         {
             await WriteAsync(http, 400, new { error = "Send an amount greater than zero." });
@@ -360,11 +328,8 @@ public sealed class ClientApiHttpServer(
         var today = await queries.GetTodayAsync(link.AccountId, ct);
 
         // Balance uses the account's own key; the rest comes from the bot's book.
-        decimal? available = null;
-        var creds = await store.GetCredentialsAsync(link.AccountId, ct);
-        if (creds is { } c)
-            available = await okx.GetAvailableUsdAsync(
-                new OkxCreds(c.ApiKey, c.Secret, c.Passphrase), ct);
+        var creds     = await store.GetCredentialsAsync(link.AccountId, ct);
+        var available = creds is null ? null : await okx.GetAvailableUsdAsync(creds, ct);
 
         var opts    = await configRepo.GetConfigAsync(link.AccountId, ct);
         var waiting = opts is null
@@ -420,7 +385,7 @@ public sealed class ClientApiHttpServer(
         if (link is null) return;
 
         var creds = await store.GetCredentialsAsync(link.AccountId, ct);
-        if (creds is not { } c)
+        if (creds is null)
         {
             await WriteAsync(http, 401, new { error = "This device is no longer linked." });
             return;
@@ -429,8 +394,7 @@ public sealed class ClientApiHttpServer(
         // Only the traded instrument.
         var instId = config.GetValue("ClientApi:HistoryInstId", "SOL-USDT-SWAP");
 
-        var result = await okx.GetClosedPositionsAsync(
-            new OkxCreds(c.ApiKey, c.Secret, c.Passphrase), 100, instId, ct);
+        var result = await okx.GetClosedPositionsAsync(creds, 100, instId, ct);
 
         if (result.Positions is not { } closed)
         {
@@ -486,8 +450,8 @@ public sealed class ClientApiHttpServer(
         var cashTask      = poly.GetCashAsync(ct);
         var positionsTask = poly.GetPositionsAsync(ct);
         var closedTask    = poly.GetClosedSinceAsync(since, maxPages: 10, ct);
-        var activityTask  = poly.GetActivityAsync(DateTime.UtcNow, maxPages: 1, ct);   // only for the last buy
-        await Task.WhenAll(cashTask, positionsTask, closedTask, activityTask);
+        var lastBuyTask   = poly.GetLastBuyAsync(ct);
+        await Task.WhenAll(cashTask, positionsTask, closedTask, lastBuyTask);
 
         var positions = positionsTask.Result;
         var (closed, complete) = closedTask.Result;
@@ -527,7 +491,7 @@ public sealed class ClientApiHttpServer(
                 title = p.Title, outcome = p.Outcome, size = p.Size, avgPrice = p.AvgPrice,
                 curPrice = p.CurPrice, valueUsd = p.ValueUsd, pnlUsd = p.PnlUsd,
             }),
-            lastBuyAt         = activityTask.Result?.FirstOrDefault(a => a.Type == "TRADE" && a.Side == "BUY")?.At,
+            lastBuyAt         = lastBuyTask.Result,
             windowDays        = PolyWindowDays,
             realisedUsd       = closed is null ? (decimal?)null : realised,
             openPnlUsd        = openPnl,
@@ -562,6 +526,30 @@ public sealed class ClientApiHttpServer(
             return null;
         }
         return link;
+    }
+
+    /// <summary>
+    /// The JSON body, or null after writing a 400. Bounded because the endpoint is public and
+    /// /api/link takes no token.
+    /// </summary>
+    private static async Task<T?> ReadBodyAsync<T>(HttpListenerContext http, int maxLength, CancellationToken ct)
+        where T : class
+    {
+        using var reader = new StreamReader(http.Request.InputStream, Encoding.UTF8);
+        var raw = await reader.ReadToEndAsync(ct);
+
+        if (raw.Length > maxLength)
+        {
+            await WriteAsync(http, 400, new { error = "Request too large." });
+            return null;
+        }
+
+        T? body = null;
+        try { body = JsonSerializer.Deserialize<T>(raw, Json); }
+        catch (JsonException) { /* answered below */ }
+
+        if (body is null) await WriteAsync(http, 400, new { error = "Malformed request." });
+        return body;
     }
 
     private static async Task WriteAsync(HttpListenerContext http, int status, object payload)

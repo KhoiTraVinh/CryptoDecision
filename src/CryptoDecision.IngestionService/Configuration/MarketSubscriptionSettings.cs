@@ -17,8 +17,8 @@ public sealed class MarketSubscriptionSettings
     /// <summary>OKX instrument ids (dashed form).</summary>
     public IEnumerable<string> OkxInstIds => Normalised;
 
-    /// <summary>Bybit symbols (dash removed).</summary>
-    public IEnumerable<string> BybitSymbols =>
+    /// <summary>Bybit and Bitget symbols (dash removed).</summary>
+    public IEnumerable<string> CompactSymbols =>
         Normalised.Select(p => p.Replace("-", "", StringComparison.Ordinal));
 
     /// <summary>Throws when nothing is configured; an empty list would ingest nothing and look healthy.</summary>

@@ -1,7 +1,6 @@
 using CryptoDecision.IngestionService.Coinbase;
 using CryptoDecision.IngestionService.Channels;
 using CryptoDecision.IngestionService.Kafka;
-using CryptoDecision.IngestionService.Telemetry;
 using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.IngestionService.Workers;
@@ -25,10 +24,9 @@ public sealed class CoinbaseIngestionWorker(
 public sealed class CoinbaseKafkaBatchPublisherWorker(
     CoinbaseTradeChannel channel,
     KafkaProducerService producer,
-    IngestionMetrics metrics,
     IOptions<BatchSettings> batchSettings,
     ILogger<CoinbaseKafkaBatchPublisherWorker> logger)
-    : KafkaTradePublisherBase(channel.Reader, producer, metrics, batchSettings, logger)
+    : KafkaTradePublisherBase(channel.Reader, producer, batchSettings, logger)
 {
     protected override string ExchangeName => "COINBASE";
 

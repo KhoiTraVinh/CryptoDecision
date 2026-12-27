@@ -19,35 +19,51 @@ public sealed class DataApiClient(
     /// <summary>Guard against a cursor that never terminates (10 pages = 5,000 positions).</summary>
     private const int MaxPages = 10;
 
+    /// <summary>One fill of ours: maker or taker, buy or sell.</summary>
+    private sealed record Trade(string Token, string? Side, decimal Price, decimal Size);
+
+    /// <summary>
+    /// Our trades from the latest activity page; null when the reply has no rows array, and throws
+    /// on a failed read. Activity, not the trade tape: the tape omits maker fills, and a
+    /// take-profit is always the maker.
+    /// </summary>
+    private async Task<List<Trade>?> ReadTradesAsync(string address, CancellationToken ct)
+    {
+        var url = $"{_opt.DataApiUrl}/v2/activity?user={Uri.EscapeDataString(address)}&limit=500";
+        using var response = await http.GetAsync(url, ct);
+        response.EnsureSuccessStatusCode();
+
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            return null;
+
+        var trades = new List<Trade>();
+        foreach (var a in data.EnumerateArray())
+            if (Str(a, "type") == "TRADE" && Str(a, "token_id") is { Length: > 0 } token)
+                trades.Add(new Trade(token, Str(a, "side"), Dec(a, "price"), Dec(a, "size")));
+
+        return trades;
+    }
+
     /// <summary>
     /// Shares SOLD per token, and shares BOUGHT at or above <paramref name="pairFloor"/> (pair
     /// legs), from the latest activity page. Null when unreadable, so the caller never sells twice.
-    /// Activity, not the trade tape: the tape omits maker fills, and a take-profit is always the maker.
     /// </summary>
     public async Task<(Dictionary<string, decimal> Sold, Dictionary<string, decimal> PairBought)?> GetTradeTotalsAsync(
         string address, decimal pairFloor, CancellationToken ct)
     {
         try
         {
-            var url = $"{_opt.DataApiUrl}/v2/activity?user={Uri.EscapeDataString(address)}&limit=500";
-            using var response = await http.GetAsync(url, ct);
-            response.EnsureSuccessStatusCode();
-
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
-                return null;
+            if (await ReadTradesAsync(address, ct) is not { } trades) return null;
 
             var sold = new Dictionary<string, decimal>();
             var pairBought = new Dictionary<string, decimal>();
-            foreach (var a in data.EnumerateArray())
+            foreach (var t in trades)
             {
-                if (Str(a, "type") != "TRADE" || Str(a, "token_id") is not { Length: > 0 } token) continue;
-
-                var side = Str(a, "side");
-                if (side == "SELL")
-                    sold[token] = sold.GetValueOrDefault(token) + Dec(a, "size");
-                else if (side == "BUY" && Dec(a, "price") >= pairFloor)
-                    pairBought[token] = pairBought.GetValueOrDefault(token) + Dec(a, "size");
+                if (t.Side == "SELL")
+                    sold[t.Token] = sold.GetValueOrDefault(t.Token) + t.Size;
+                else if (t.Side == "BUY" && t.Price >= pairFloor)
+                    pairBought[t.Token] = pairBought.GetValueOrDefault(t.Token) + t.Size;
             }
 
             return (sold, pairBought);
@@ -115,21 +131,12 @@ public sealed class DataApiClient(
     {
         try
         {
-            var url = $"{_opt.DataApiUrl}/v2/activity?user={Uri.EscapeDataString(address)}&limit=500";
-            using var response = await http.GetAsync(url, ct);
-            response.EnsureSuccessStatusCode();
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
-                return null;
+            if (await ReadTradesAsync(address, ct) is not { } trades) return null;
 
             var bought = new Dictionary<string, decimal>();
-            foreach (var a in data.EnumerateArray())
-            {
-                if (Str(a, "type") != "TRADE" || Str(a, "side") != "BUY" || Str(a, "token_id") is not { Length: > 0 } token) continue;
-                var price = Dec(a, "price");
-                if (price < minPrice || price > maxPrice) continue;
-                bought[token] = bought.GetValueOrDefault(token) + Dec(a, "size");
-            }
+            foreach (var t in trades)
+                if (t.Side == "BUY" && t.Price >= minPrice && t.Price <= maxPrice)
+                    bought[t.Token] = bought.GetValueOrDefault(t.Token) + t.Size;
             return bought;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -147,20 +154,14 @@ public sealed class DataApiClient(
     {
         try
         {
-            var url = $"{_opt.DataApiUrl}/v2/activity?user={Uri.EscapeDataString(address)}&limit=500";
-            using var response = await http.GetAsync(url, ct);
-            response.EnsureSuccessStatusCode();
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
-                return null;
+            if (await ReadTradesAsync(address, ct) is not { } trades) return null;
 
             var sold = new Dictionary<string, Dictionary<decimal, decimal>>();
-            foreach (var a in data.EnumerateArray())
+            foreach (var t in trades.Where(t => t.Side == "SELL"))
             {
-                if (Str(a, "type") != "TRADE" || Str(a, "side") != "SELL" || Str(a, "token_id") is not { Length: > 0 } token) continue;
-                var byPrice = sold.TryGetValue(token, out var d) ? d : sold[token] = [];
-                var price = Math.Round(Dec(a, "price"), 2);
-                byPrice[price] = byPrice.GetValueOrDefault(price) + Dec(a, "size");
+                var byPrice = sold.TryGetValue(t.Token, out var d) ? d : sold[t.Token] = [];
+                var price = Math.Round(t.Price, 2);
+                byPrice[price] = byPrice.GetValueOrDefault(price) + t.Size;
             }
             return sold;
         }

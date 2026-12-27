@@ -26,15 +26,6 @@ public sealed class RoutingOrderEngine(
         };
     }
 
-    public bool SupportsShort(BotOptions opts)
-    {
-        if (opts.PaperMode)
-            return paper.SupportsShort(opts);
-
-        return ResolveVenue(opts.Exchange) == OkxOrderEngine.ExchangeName
-            && okx.SupportsShort(opts);
-    }
-
     /// <summary>Routed by the trade, like <see cref="CloseTradeAsync"/>.</summary>
     public Task<BotTrade?> ReconcileAsync(BotTrade trade, CancellationToken ct)
     {
@@ -48,16 +39,13 @@ public sealed class RoutingOrderEngine(
 
     public Task<BotTrade> OpenPositionAsync(
         string symbol, string strategy, string side, decimal price, decimal capitalUsd,
-        CancellationToken ct,
-        StopGeometry? geometry = null,
-        string? entryPath = null)
+        StopGeometry? geometry, string? entryPath, CancellationToken ct)
     {
         var opts = state.Options;
 
         if (opts.PaperMode)
             return paper.OpenPositionAsync(
-                symbol, strategy, side, price, capitalUsd, ct,
-                geometry, entryPath);
+                symbol, strategy, side, price, capitalUsd, geometry, entryPath, ct);
 
         var venue = ResolveVenue(opts.Exchange);
 
@@ -71,8 +59,7 @@ public sealed class RoutingOrderEngine(
             venue, symbol, strategy, side);
 
         return okx.OpenPositionAsync(
-            symbol, strategy, side, price, capitalUsd, ct,
-            geometry, entryPath);
+            symbol, strategy, side, price, capitalUsd, geometry, entryPath, ct);
     }
 
     public Task<BotTrade> CloseTradeAsync(

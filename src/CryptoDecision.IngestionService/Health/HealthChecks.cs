@@ -10,7 +10,7 @@ namespace CryptoDecision.IngestionService.Health;
 /// <summary>Unhealthy when a feed stops delivering data, which channel depth cannot see.</summary>
 public sealed class FeedLivenessHealthCheck(FeedLiveness liveness) : IHealthCheck
 {
-    // SOL-USDT prints continuously on all three venues, so 5 min of silence is not a quiet market.
+    // SOL prints continuously on every venue, so 5 min of silence is not a quiet market.
     private static readonly TimeSpan DataIdleLimit = TimeSpan.FromMinutes(5);
 
     private static readonly TimeSpan StartupGrace = DataIdleLimit;

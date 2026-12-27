@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using CryptoDecision.BotService.Exchanges;
 using Npgsql;
 
 namespace CryptoDecision.BotService.ClientApi;
@@ -111,9 +112,7 @@ public sealed class ClientLinkStore
 
     /// <summary>Attaches a key to one account and returns a fresh bearer token for the handset.</summary>
     public async Task<string> LinkAsync(
-        int accountId,
-        string apiKey, string secret, string passphrase,
-        string permissions, string? uid, CancellationToken ct)
+        int accountId, OkxCredentials creds, string permissions, string? uid, CancellationToken ct)
     {
         var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
                            .Replace('+', '-').Replace('/', '_').TrimEnd('=');
@@ -135,9 +134,9 @@ public sealed class ClientLinkStore
         await using var conn = await _db.OpenConnectionAsync(ct);
         await using var cmd = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("id", accountId);
-        cmd.Parameters.AddWithValue("k", apiKey);
-        cmd.Parameters.AddWithValue("s", Encrypt(secret));
-        cmd.Parameters.AddWithValue("p", Encrypt(passphrase));
+        cmd.Parameters.AddWithValue("k", creds.ApiKey);
+        cmd.Parameters.AddWithValue("s", Encrypt(creds.Secret));
+        cmd.Parameters.AddWithValue("p", Encrypt(creds.Passphrase));
         cmd.Parameters.AddWithValue("perm", permissions);
         cmd.Parameters.AddWithValue("uid", (object?)uid ?? DBNull.Value);
         cmd.Parameters.AddWithValue("th", HashToken(token));
@@ -147,12 +146,12 @@ public sealed class ClientLinkStore
     }
 
     /// <summary>Removes one account's key: that account's kill switch.</summary>
-    public async Task<bool> UnlinkAsync(int accountId, CancellationToken ct)
+    public async Task UnlinkAsync(int accountId, CancellationToken ct)
     {
         await using var conn = await _db.OpenConnectionAsync(ct);
         await using var cmd = new NpgsqlCommand("DELETE FROM client_link WHERE id = @id", conn);
         cmd.Parameters.AddWithValue("id", accountId);
-        return await cmd.ExecuteNonQueryAsync(ct) > 0;
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     /// <summary>The link for a bearer token, or null if none matches.</summary>
@@ -179,8 +178,7 @@ public sealed class ClientLinkStore
     }
 
     /// <summary>Decrypted credentials; separate so app-serving code never holds a secret.</summary>
-    public async Task<(string ApiKey, string Secret, string Passphrase)?> GetCredentialsAsync(
-        int accountId, CancellationToken ct)
+    public async Task<OkxCredentials?> GetCredentialsAsync(int accountId, CancellationToken ct)
     {
         const string sql =
             "SELECT api_key, secret_enc, passphrase_enc FROM client_link WHERE id = @id";
@@ -191,6 +189,6 @@ public sealed class ClientLinkStore
         await using var r = await cmd.ExecuteReaderAsync(ct);
         if (!await r.ReadAsync(ct)) return null;
 
-        return (r.GetString(0), Decrypt(r.GetString(1)), Decrypt(r.GetString(2)));
+        return new OkxCredentials(r.GetString(0), Decrypt(r.GetString(1)), Decrypt(r.GetString(2)));
     }
 }

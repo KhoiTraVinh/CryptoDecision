@@ -33,15 +33,7 @@ public sealed record PolyPosition(
     decimal ValueUsd, decimal PnlUsd);
 
 /// <summary>A closed position: <c>At</c> is its last event (fill, sale or redeem), <c>PnlUsd</c> Polymarket's realised figure.</summary>
-public sealed record PolyClosed(DateTime At, string Title, string Outcome, decimal PnlUsd);
-
-/// <summary>
-/// One activity row. <c>UsdcSize</c> on a REDEEM reads 0 for every wallet since ~2026-11-16, so
-/// payouts are never summed from here; realised PnL comes from closed positions instead.
-/// </summary>
-public sealed record PolyActivity(
-    DateTime At, string Type, string Side, string Title, string Outcome,
-    decimal Price, decimal Size, decimal UsdcSize);
+public sealed record PolyClosed(DateTime At, decimal PnlUsd);
 
 /// <summary>
 /// Read-only view of the operator's Polymarket wallet from public sources. Data API v2 only
@@ -110,7 +102,7 @@ public sealed class PolymarketReadClient(
     /// <summary>
     /// Closed positions whose last event is at or after <paramref name="since"/>, newest first.
     /// <c>sort_by=TIMESTAMP</c> orders by last event, descending, which lets the read stop early.
-    /// Null when the first page cannot be read; <paramref name="complete"/> is false when the page cap cut it short.
+    /// Rows is null when the first page cannot be read; Complete is false when the page cap cut it short.
     /// </summary>
     public async Task<(IReadOnlyList<PolyClosed>? Rows, bool Complete)> GetClosedSinceAsync(
         DateTime since, int maxPages, CancellationToken ct)
@@ -132,10 +124,9 @@ public sealed class PolymarketReadClient(
 
                 foreach (var p in data.EnumerateArray())
                 {
-                    var at = p.TryGetProperty("last_event_at", out var ts) && ts.TryGetInt64(out var s)
-                        ? DateTimeOffset.FromUnixTimeSeconds(s).UtcDateTime : default;
+                    var at = UnixTime(p, "last_event_at");
                     if (at < since) return (rows, true);
-                    rows.Add(new PolyClosed(at, Str(p, "title"), Str(p, "outcome"), Dec(p, "realized_pnl")));
+                    rows.Add(new PolyClosed(at, Dec(p, "realized_pnl")));
                 }
 
                 var more = doc.RootElement.TryGetProperty("pagination", out var pg)
@@ -148,45 +139,19 @@ public sealed class PolymarketReadClient(
         return (rows, false);
     }
 
-    /// <summary>
-    /// Activity newest first, back to <paramref name="since"/> or <paramref name="maxPages"/>
-    /// pages of 500, whichever comes first. Null when the first page cannot be read.
-    /// </summary>
-    public async Task<IReadOnlyList<PolyActivity>?> GetActivityAsync(
-        DateTime since, int maxPages, CancellationToken ct)
+    /// <summary>When the wallet last bought, from the newest 500 activity rows; null when none or unreadable.</summary>
+    public async Task<DateTime?> GetLastBuyAsync(CancellationToken ct)
     {
-        var rows = new List<PolyActivity>();
-        string? cursor = null;
+        using var doc = await GetJsonAsync($"/v2/activity?user={settings.Wallet}&limit=500", ct);
+        if (doc is null
+            || !doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            return null;
 
-        for (var page = 0; page < maxPages; page++)
-        {
-            var path = $"/v2/activity?user={settings.Wallet}&limit=500"
-                     + (cursor is null ? "" : $"&cursor={Uri.EscapeDataString(cursor)}");
-            var doc = await GetJsonAsync(path, ct);
-            if (doc is null) return page == 0 ? null : rows;
+        foreach (var a in data.EnumerateArray())   // newest first
+            if (Str(a, "type") == "TRADE" && Str(a, "side") == "BUY")
+                return UnixTime(a, "timestamp");
 
-            using (doc)
-            {
-                if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
-                    return page == 0 ? null : rows;
-
-                foreach (var a in data.EnumerateArray())
-                {
-                    var at = a.TryGetProperty("timestamp", out var ts) && ts.TryGetInt64(out var s)
-                        ? DateTimeOffset.FromUnixTimeSeconds(s).UtcDateTime : default;
-                    rows.Add(new PolyActivity(
-                        at, Str(a, "type"), Str(a, "side"), Str(a, "title"), Str(a, "outcome"),
-                        Dec(a, "price"), Dec(a, "size"), Dec(a, "usdc_size")));
-                }
-
-                cursor = doc.RootElement.TryGetProperty("pagination", out var pg)
-                         && pg.TryGetProperty("next_cursor", out var nc) && nc.ValueKind == JsonValueKind.String
-                    ? nc.GetString() : null;
-
-                if (cursor is null || data.GetArrayLength() == 0 || rows[^1].At < since) break;
-            }
-        }
-        return rows;
+        return null;
     }
 
     private async Task<JsonDocument?> GetJsonAsync(string path, CancellationToken ct)
@@ -210,6 +175,10 @@ public sealed class PolymarketReadClient(
             return null;
         }
     }
+
+    private static DateTime UnixTime(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.TryGetInt64(out var seconds)
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime : default;
 
     private static string Str(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";

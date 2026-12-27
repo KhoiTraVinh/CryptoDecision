@@ -57,15 +57,11 @@ public sealed class OkxOrderEngine(
         return null;
     }
 
-    public bool SupportsShort(BotOptions opts) => true;
-
     // ── Entry ─────────────────────────────────────────────────────────────────
 
     public async Task<BotTrade> OpenPositionAsync(
         string symbol, string strategy, string side, decimal price, decimal capitalUsd,
-        CancellationToken ct,
-        StopGeometry? geometry = null,
-        string? entryPath = null)
+        StopGeometry? geometry, string? entryPath, CancellationToken ct)
     {
         var refusal = DescribeRefusal(state.Options);
         if (refusal is not null)
@@ -183,8 +179,8 @@ public sealed class OkxOrderEngine(
 
         // A linear perp charges fees in quote currency, so the filled size is intact.
         var filledBase   = fill.FilledContracts * instrument.ContractValue;
-        var entryFeeUsd  = fill.FeeAbs;
         var filledNotion = filledBase * fill.AveragePrice;
+        var levels       = geometry?.RebaseTo(fill.AveragePrice, side);
 
         var trade = new BotTrade
         {
@@ -200,13 +196,13 @@ public sealed class OkxOrderEngine(
             EntryPath    = entryPath,
             Exchange     = ExchangeName,
             EntryOrderId = orderId,
-            FeeUsd       = Math.Round(entryFeeUsd, 8),
+            FeeUsd       = Math.Round(fill.FeeAbs, 8),
             Leverage     = okxOptions.Leverage,
             MarginMode   = okxOptions.MarginMode,
 
-            StopPrice     = geometry?.RebaseTo(fill.AveragePrice, side).StopPrice,
-            TargetPrice   = geometry?.RebaseTo(fill.AveragePrice, side).TargetPrice,
-            AtrPctAtEntry = geometry is null ? null : (decimal)geometry.AtrPctUsed,
+            StopPrice     = levels?.StopPrice,
+            TargetPrice   = levels?.TargetPrice,
+            AtrPctAtEntry = (decimal?)levels?.AtrPctUsed,
         };
 
         try
@@ -278,8 +274,7 @@ public sealed class OkxOrderEngine(
                 $"bid {quote.Bid} / ask {quote.Ask}. Not entering.");
 
         var placement = await trading.PlaceSwapPostOnlyOrderAsync(
-            instrument.InstId, entrySide, payloadPos, contracts, limitPrice,
-            reduceOnly: false, ct);
+            instrument.InstId, entrySide, payloadPos, contracts, limitPrice, ct);
 
         if (!placement.Placed)
             throw new InvalidOperationException(
@@ -413,8 +408,7 @@ public sealed class OkxOrderEngine(
             StopPrice:   trade.StopPrice.Value,
             TargetPrice: trade.TargetPrice.Value,
             AtrPctUsed:  (double)(trade.AtrPctAtEntry ?? 0m),
-            RewardRisk:  targetPct / stopPct,
-            Basis:       "restored from the stored levels");
+            RewardRisk:  targetPct / stopPct);
     }
 
     /// <summary>Places and persists the reduce-only OCO for a position. Never throws; failures are critical.</summary>

@@ -46,9 +46,6 @@ public sealed partial class EsportsEntryWorker(
     private DateOnly _spendDay = DateOnly.FromDateTime(DateTime.UtcNow);
     private decimal _committedToday;
 
-    /// <summary>Polymarket rejects orders under 5 shares.</summary>
-    private const decimal MinOrderShares = 5m;
-
     /// <summary>When a take-profit sell for a token was last rejected; retried after two minutes.</summary>
     private readonly Dictionary<string, DateTimeOffset> _takeProfitAt = [];
 
@@ -65,9 +62,6 @@ public sealed partial class EsportsEntryWorker(
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        // Also fills the array defaults; see the binding note on PolymarketOptions.
-        _opt.Validate();
-
         log.LogInformation(
             "Esports entry bot starting. Mode={Mode} Stake={Stake} Levels=[{Levels}] MinVolume=${Volume} Games=[{Games}] DailyCap=${Cap} BothSides={Both} TakeProfit={TakeProfit}",
             _opt.DryRun ? "DRY RUN (no orders sent)" : "LIVE (real money)",
@@ -328,16 +322,14 @@ public sealed partial class EsportsEntryWorker(
     private async Task<bool> TryPlaceAsync(
         EsportsMarket market, string tokenId, string outcome, decimal level, decimal ask, CancellationToken ct)
     {
-        if (_placed.Contains(Key(tokenId, level))) return false;
-
         // Read per order (the night schedule changes it); whole shares, so the stake is a ceiling.
         var stake = _opt.StakeFor(DateTimeOffset.UtcNow, market.Game);
 
         var shares = Math.Floor(stake / level);
-        if (shares < MinOrderShares)
+        if (shares < PolymarketOptions.MinOrderShares)
         {
             log.LogWarning("Stake ${Stake} at {Level} is only {Shares} whole shares, under Polymarket's {Min}-share minimum; skipping",
-                stake, level, shares, MinOrderShares);
+                stake, level, shares, PolymarketOptions.MinOrderShares);
             return false;
         }
 
@@ -528,7 +520,7 @@ public sealed partial class EsportsEntryWorker(
             var soldShares = sold.GetValueOrDefault(p.TokenId);
             // Pair-leg shares on the same token are held to resolution, outside the ladder.
             var own = p.Size - pairBought.GetValueOrDefault(p.TokenId);
-            if (own < MinOrderShares) continue;
+            if (own < PolymarketOptions.MinOrderShares) continue;
 
             var original = own + soldShares;
             var available = Floor2(own - tokenSells.Sum(Remaining));
@@ -547,10 +539,10 @@ public sealed partial class EsportsEntryWorker(
 
                 var covered = Math.Max(ledger.GetValueOrDefault(price), resting + soldHere);
                 var need = Floor2(target - covered);
-                if (need >= MinOrderShares) plan.Add((price, fraction, need, covered));
+                if (need >= PolymarketOptions.MinOrderShares) plan.Add((price, fraction, need, covered));
             }
 
-            if (plan.Count == 0 || available < MinOrderShares) continue;
+            if (plan.Count == 0 || available < PolymarketOptions.MinOrderShares) continue;
 
             var exchange = clob.ExchangeAddressFor(p.TokenId, market.NegRisk);
             if (!await ExchangeMayMoveOutcomeTokensAsync(clob.OutcomeTokenContractFor(p.TokenId), exchange, address, ct)) continue;
@@ -561,7 +553,7 @@ public sealed partial class EsportsEntryWorker(
             foreach (var (price, fraction, need, covered) in plan)
             {
                 var shares = Math.Min(need, available);
-                if (shares < MinOrderShares) break;
+                if (shares < PolymarketOptions.MinOrderShares) break;
 
                 var result = await clob.PlaceRestingSellAsync(p.TokenId, price, shares, market.NegRisk, ct);
                 if (result.Ok)

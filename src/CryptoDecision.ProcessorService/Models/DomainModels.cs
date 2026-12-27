@@ -43,4 +43,3 @@ public sealed record KlineBatch(
     DateTimeOffset BatchTimestamp,
     Kline          Kline
 );
-

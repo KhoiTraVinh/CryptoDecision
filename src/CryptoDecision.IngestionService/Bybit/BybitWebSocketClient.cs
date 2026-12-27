@@ -20,12 +20,6 @@ public sealed class BybitWebSocketClient(
 {
     private static readonly byte[] PingMsg = Encoding.UTF8.GetBytes("""{"op":"ping"}""");
 
-    // Case-sensitive: "s" (symbol) and "S" (side) are distinct keys.
-    private static readonly JsonSerializerOptions JsonOpts = new()
-    {
-        PropertyNameCaseInsensitive = false
-    };
-
     protected override string ExchangeName => "Bybit";
 
     protected override Uri GetConnectionUri()
@@ -38,7 +32,7 @@ public sealed class BybitWebSocketClient(
 
     protected override async Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct)
     {
-        var symbols = subscription.Value.BybitSymbols.ToArray();
+        var symbols = subscription.Value.CompactSymbols.ToArray();
         var args    = string.Join(",", symbols.Select(s => $"\"publicTrade.{s}\""));
         var payload = Encoding.UTF8.GetBytes($"{{\"op\":\"subscribe\",\"args\":[{args}]}}");
 
@@ -81,7 +75,8 @@ public sealed class BybitWebSocketClient(
 
         ms.Position = 0;
         BybitTradeEvent? evt;
-        try { evt = JsonSerializer.Deserialize<BybitTradeEvent>(ms, JsonOpts); }
+        // Case-sensitive (the default): "s" (symbol) and "S" (side) are distinct keys.
+        try { evt = JsonSerializer.Deserialize<BybitTradeEvent>(ms); }
         catch (JsonException ex)
         {
             logger.LogWarning(ex, "Bybit failed to deserialize trade event");

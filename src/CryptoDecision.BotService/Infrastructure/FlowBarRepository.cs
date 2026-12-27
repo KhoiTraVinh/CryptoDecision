@@ -6,8 +6,8 @@ namespace CryptoDecision.BotService.Infrastructure;
 
 public interface IFlowBarRepository
 {
-    /// <summary>Per-venue 15-minute flow buckets, ascending, up to the latest closed bucket.</summary>
-    Task<FlowBarSet> GetRecentAsync(string symbol, int bars, CancellationToken ct = default);
+    /// <summary>Which venues have closed 15-minute flow buckets, and how recent the newest is.</summary>
+    Task<FlowCoverage> GetCoverageAsync(string symbol, CancellationToken ct = default);
 
     /// <summary>Recent 1-minute candles, ascending, for volatility measurement.</summary>
     Task<IReadOnlyList<Candle>> GetRecentCandlesAsync(
@@ -33,16 +33,9 @@ public sealed record LiveFlow(
         ? (double)(BinancePerpUsd / BinanceSpotUsd) : null;
 }
 
-/// <summary>The flow bars for one decision, plus the newest bucket start across venues.</summary>
-public sealed record FlowBarSet(
-    IReadOnlyDictionary<string, IReadOnlyList<FlowBar>> ByVenue,
-    DateTime? LatestBucket)
+/// <summary>Venues with closed flow buckets, plus the newest bucket start across them.</summary>
+public sealed record FlowCoverage(int VenueCount, DateTime? LatestBucket)
 {
-    public static readonly FlowBarSet Empty =
-        new(new Dictionary<string, IReadOnlyList<FlowBar>>(), null);
-
-    public int VenueCount => ByVenue.Count;
-
     /// <summary>How far behind the clock the newest bucket is.</summary>
     public TimeSpan Age(DateTime nowUtc) =>
         LatestBucket is { } latest ? nowUtc - latest.AddMinutes(15) : TimeSpan.MaxValue;
@@ -53,71 +46,25 @@ public sealed record FlowBarSet(
 /// </summary>
 public sealed class FlowBarRepository(NpgsqlDataSource dataSource) : IFlowBarRepository
 {
-    public async Task<FlowBarSet> GetRecentAsync(
-        string symbol, int bars, CancellationToken ct = default)
+    public async Task<FlowCoverage> GetCoverageAsync(string symbol, CancellationToken ct = default)
     {
-        // Newest N buckets per venue (gaps stepped over; freshness is FlowBarSet.Age).
-        // ROW_NUMBER per venue, since a flat LIMIT would favour the busiest venue.
+        // The open bucket is still filling, so only closed ones count.
         const string sql = """
-            SELECT exchange, bucket_start, buy_volume_usd, sell_volume_usd,
-                   buy_count, sell_count, max_buy_usd, max_sell_usd, vwap
-            FROM (
-                SELECT *,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY exchange ORDER BY bucket_start DESC) AS rn
-                FROM flow_bars_15m
-                WHERE symbol = @symbol
-                  AND bucket_start < @openBucket
-            ) ranked
-            WHERE rn <= @bars
-            ORDER BY exchange, bucket_start
+            SELECT COUNT(DISTINCT exchange), MAX(bucket_start)
+            FROM flow_bars_15m
+            WHERE symbol = @symbol
+              AND bucket_start < @openBucket
             """;
-
-        // Excluded in SQL, so the row limit means N closed buckets.
-        var openBucket = Buckets.FloorUtc(DateTime.UtcNow);
-
-        var byVenue = new Dictionary<string, List<FlowBar>>(StringComparer.OrdinalIgnoreCase);
-        DateTime? latest = null;
 
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("symbol", symbol);
-        cmd.Parameters.AddWithValue("bars", bars);
-        cmd.Parameters.AddWithValue("openBucket", new DateTimeOffset(
-            DateTime.SpecifyKind(openBucket, DateTimeKind.Utc)));
+        cmd.Parameters.AddWithValue("openBucket", NpgsqlDbType.TimestampTz, Buckets.FloorUtc(DateTime.UtcNow));
 
         await using var r = await cmd.ExecuteReaderAsync(ct);
+        await r.ReadAsync(ct);   // an aggregate always returns one row
 
-        while (await r.ReadAsync(ct))
-        {
-            var exchange = r.GetString(0);
-            var bucket   = r.GetDateTime(1);
-
-            if (!byVenue.TryGetValue(exchange, out var list))
-                byVenue[exchange] = list = new List<FlowBar>();
-
-            list.Add(new FlowBar(
-                Exchange:      exchange,
-                BucketStart:   bucket,
-                BuyVolumeUsd:  r.GetDecimal(2),
-                SellVolumeUsd: r.GetDecimal(3),
-                BuyCount:      r.GetInt32(4),
-                SellCount:     r.GetInt32(5),
-                MaxBuyUsd:     r.GetDecimal(6),
-                MaxSellUsd:    r.GetDecimal(7),
-                Vwap:          r.GetDecimal(8)));
-
-            if (latest is null || bucket > latest) latest = bucket;
-        }
-
-        if (byVenue.Count == 0) return FlowBarSet.Empty;
-
-        var result = byVenue.ToDictionary(
-            kv => kv.Key,
-            kv => (IReadOnlyList<FlowBar>)kv.Value,
-            StringComparer.OrdinalIgnoreCase);
-
-        return new FlowBarSet(result, latest);
+        return new FlowCoverage((int)r.GetInt64(0), r.IsDBNull(1) ? null : r.GetDateTime(1));
     }
 
     public async Task<LiveFlow> GetLiveFlowAsync(string symbol, int countWindowMinutes, string[] venues, CancellationToken ct = default)

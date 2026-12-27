@@ -21,7 +21,7 @@ public static class Volatility
     /// Median true range of 1-minute candles (oldest first) resampled to <paramref name="barMinutes"/>.
     /// The median keeps one violent bar from widening every stop.
     /// </summary>
-    public static VolatilityRead Measure(IReadOnlyList<Candle> candles, int barMinutes = 15)
+    public static VolatilityRead Measure(IReadOnlyList<Candle> candles, int barMinutes)
     {
         var bars = barMinutes <= 1 ? candles : Resample(candles, barMinutes);
 
@@ -53,12 +53,12 @@ public static class Volatility
     }
 
     /// <summary>Aggregates 1-minute candles onto an epoch-aligned grid; keeps the trailing partial bar.</summary>
-    internal static List<Candle> Resample(IReadOnlyList<Candle> candles, int barMinutes)
+    private static List<Candle> Resample(IReadOnlyList<Candle> candles, int barMinutes)
     {
         var bars = new List<Candle>();
         if (candles.Count == 0) return bars;
 
-        var width = TimeSpan.FromMinutes(Math.Max(1, barMinutes)).Ticks;
+        var width = TimeSpan.FromMinutes(barMinutes).Ticks;
 
         DateTime bucket = default;
         decimal open = 0m, high = 0m, low = 0m, close = 0m;
@@ -114,27 +114,26 @@ public sealed record StopGeometry(
     decimal StopPrice,
     decimal TargetPrice,
     double  AtrPctUsed,
-    decimal RewardRisk,
-    string  Basis)
+    decimal RewardRisk)
 {
     /// <summary>Re-anchors the same distances onto the actual fill price.</summary>
     public StopGeometry RebaseTo(decimal entryPrice, string side)
     {
         if (entryPrice <= 0m) return this;
 
+        var (stopPrice, targetPrice) = PricesFor(entryPrice, side, StopPct, TargetPct);
+        return this with { StopPrice = stopPrice, TargetPrice = targetPrice };
+    }
+
+    internal static (decimal StopPrice, decimal TargetPrice) PricesFor(
+        decimal entryPrice, string side, decimal stopPct, decimal targetPct)
+    {
         var isLong = string.Equals(side, "LONG", StringComparison.OrdinalIgnoreCase)
                   || string.Equals(side, "BUY",  StringComparison.OrdinalIgnoreCase);
 
-        return this with
-        {
-            StopPrice = isLong
-                ? entryPrice * (1m - StopPct)
-                : entryPrice * (1m + StopPct),
-            TargetPrice = isLong
-                ? entryPrice * (1m + TargetPct)
-                : entryPrice * (1m - TargetPct),
-            Basis = $"{Basis}, rebased to fill {entryPrice}",
-        };
+        return isLong
+            ? (entryPrice * (1m - stopPct), entryPrice * (1m + targetPct))
+            : (entryPrice * (1m + stopPct), entryPrice * (1m - targetPct));
     }
 }
 
@@ -153,53 +152,29 @@ public static class VolatilityStops
         string  side,
         VolatilityRead volatility,
         decimal roundTripFeeRate,
-        double  stopAtrMultiple   = 1.5,
-        double  targetRiskMultiple = 2.0,
-        decimal? maxStopPct       = null,
-        decimal? minStopPct       = null)
+        double  stopAtrMultiple,
+        double  targetRiskMultiple,
+        decimal? maxStopPct,
+        decimal? minStopPct)
     {
         if (entryPrice <= 0m)
             throw new ArgumentOutOfRangeException(
                 nameof(entryPrice), entryPrice, "Entry price must be positive.");
 
-        var basis = "atr";
-
         var atrPct = volatility.IsUsable ? volatility.AtrPct : 0.0;
-        if (!volatility.IsUsable) basis = "fee-floor (no volatility reading)";
 
-        var stopPct = (decimal)(atrPct * stopAtrMultiple) / 100m;
-
-        // Floors kept apart so the basis says which one binds.
         var feeFloor   = roundTripFeeRate * MinStopAsFeeMultiple;
         var noiseFloor = minStopPct ?? 0m;
-        var floor      = Math.Max(feeFloor, noiseFloor);
 
-        if (stopPct < floor)
-        {
-            stopPct = floor;
-            basis   = floor == noiseFloor && noiseFloor > feeFloor
-                ? $"{basis}, raised to the {floor:P2} noise floor"
-                : $"{basis}, raised to fee floor";
-        }
+        var stopPct = Math.Max(
+            (decimal)(atrPct * stopAtrMultiple) / 100m,
+            Math.Max(feeFloor, noiseFloor));
 
-        if (maxStopPct is { } cap && stopPct > cap)
-        {
-            stopPct = cap;
-            basis   = $"{basis}, capped at {cap:P2}";
-        }
+        if (maxStopPct is { } cap && stopPct > cap) stopPct = cap;
 
         var targetPct = stopPct * (decimal)targetRiskMultiple;
 
-        var isLong = string.Equals(side, "LONG", StringComparison.OrdinalIgnoreCase)
-                  || string.Equals(side, "BUY",  StringComparison.OrdinalIgnoreCase);
-
-        var stopPrice = isLong
-            ? entryPrice * (1m - stopPct)
-            : entryPrice * (1m + stopPct);
-
-        var targetPrice = isLong
-            ? entryPrice * (1m + targetPct)
-            : entryPrice * (1m - targetPct);
+        var (stopPrice, targetPrice) = StopGeometry.PricesFor(entryPrice, side, stopPct, targetPct);
 
         var netWin  = targetPct - roundTripFeeRate;
         var netLoss = stopPct   + roundTripFeeRate;
@@ -210,7 +185,6 @@ public static class VolatilityStops
             StopPrice:   stopPrice,
             TargetPrice: targetPrice,
             AtrPctUsed:  atrPct,
-            RewardRisk:  netLoss > 0m ? netWin / netLoss : 0m,
-            Basis:       basis);
+            RewardRisk:  netLoss > 0m ? netWin / netLoss : 0m);
     }
 }

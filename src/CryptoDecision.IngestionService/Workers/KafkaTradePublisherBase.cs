@@ -1,7 +1,7 @@
 using System.Threading.Channels;
 using CryptoDecision.IngestionService.Kafka;
 using CryptoDecision.IngestionService.Models;
-using CryptoDecision.IngestionService.Telemetry;
+using CryptoDecision.IngestionService.Serialization;
 using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.IngestionService.Workers;
@@ -13,7 +13,6 @@ namespace CryptoDecision.IngestionService.Workers;
 public abstract class KafkaTradePublisherBase(
     ChannelReader<Trade> reader,
     KafkaProducerService producer,
-    IngestionMetrics metrics,
     IOptions<BatchSettings> batchSettings,
     ILogger logger) : BackgroundService
 {
@@ -95,14 +94,8 @@ public abstract class KafkaTradePublisherBase(
             Trades:         snapshot);
 
         var topic = GetTopic(symbol);
-        await producer.PublishAsync(topic, key: symbol, batch, ct);
-
-        metrics.TradesIngested.Add(snapshot.Count,
-            new("exchange", ExchangeName),
-            new("symbol",   symbol));
-        metrics.BatchSize.Record(snapshot.Count,
-            new("exchange", ExchangeName),
-            new("symbol",   symbol));
+        await producer.PublishAsync(
+            topic, key: symbol, batch, KafkaProducerJsonContext.Default.TradeBatch, ct);
 
         logger.LogDebug(
             "Flushed {Count} {Exchange}/{Symbol} trades to {Topic}",

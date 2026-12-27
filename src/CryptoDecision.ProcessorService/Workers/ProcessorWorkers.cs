@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using CryptoDecision.ProcessorService.Kafka;
 using CryptoDecision.ProcessorService.Models;
 using CryptoDecision.ProcessorService.Persistence;
@@ -10,13 +9,11 @@ namespace CryptoDecision.ProcessorService.Workers;
 public sealed class TradeProcessorWorker(
     TradeRepository repo,
     IOptions<ConsumerSettings> settings,
-    ActivitySource activitySource,
     IMessageDeserializer<TradeBatch> deserializer,
     ILogger<TradeProcessorWorker> logger)
-    : KafkaConsumerBase<TradeBatch>(settings, activitySource, deserializer, settings.Value.TradeTopics, logger)
+    : KafkaConsumerBase<TradeBatch>(settings, deserializer, settings.Value.TradeTopics, logger)
 {
-    protected override async Task ProcessAsync(
-        TradeBatch batch, string topic, CancellationToken ct)
+    protected override async Task ProcessAsync(TradeBatch batch, CancellationToken ct)
     {
         logger.LogDebug(
             "Processing {Symbol} trade batch: {Count} trades, timestamp={Ts}",
@@ -36,13 +33,11 @@ public sealed class TradeProcessorWorker(
 public sealed class KlineProcessorWorker(
     TradeRepository repo,
     IOptions<ConsumerSettings> settings,
-    ActivitySource activitySource,
     IMessageDeserializer<KlineBatch> deserializer,
     ILogger<KlineProcessorWorker> logger)
-    : KafkaConsumerBase<KlineBatch>(settings, activitySource, deserializer, settings.Value.KlineTopics, logger)
+    : KafkaConsumerBase<KlineBatch>(settings, deserializer, settings.Value.KlineTopics, logger)
 {
-    protected override async Task ProcessAsync(
-        KlineBatch batch, string topic, CancellationToken ct)
+    protected override async Task ProcessAsync(KlineBatch batch, CancellationToken ct)
     {
         if (!batch.Kline.IsClosed) return;
 

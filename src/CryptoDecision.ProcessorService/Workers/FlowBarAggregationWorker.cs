@@ -116,7 +116,7 @@ public sealed class FlowBarAggregationWorker(
     /// Floors onto the 15-minute bucket grid. A deliberate copy of Shared's Buckets.FloorUtc
     /// (this project does not reference Shared); change both together.
     /// </summary>
-    internal static DateTime FloorTo15Minutes(DateTime utc)
+    private static DateTime FloorTo15Minutes(DateTime utc)
     {
         var quarter = TimeSpan.FromMinutes(15).Ticks;
         return new DateTime(utc.Ticks - utc.Ticks % quarter, DateTimeKind.Utc);

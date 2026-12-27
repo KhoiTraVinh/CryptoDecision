@@ -1,12 +1,11 @@
 using System.Globalization;
 using CryptoDecision.IngestionService.Binance.Models;
 using CryptoDecision.IngestionService.Models;
-using CryptoDecision.IngestionService.Normalization;
 
 namespace CryptoDecision.IngestionService.Binance;
 
 /// <summary>Binance trade and kline messages to internal models.</summary>
-public sealed class BinanceNormalizer : ITradeNormalizer<BinanceTradeMessage>
+public sealed class BinanceNormalizer
 {
     public Trade Normalize(BinanceTradeMessage msg)
     {

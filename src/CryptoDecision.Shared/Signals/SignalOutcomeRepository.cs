@@ -110,7 +110,7 @@ public sealed class SignalOutcomeRepository(NpgsqlDataSource dataSource)
     /// Resolved rows are revisited only when <paramref name="labelVersion"/> is raised.
     /// </summary>
     public async Task<int> LabelAsync(
-        string symbol, int horizonMinutes, int labelVersion = 1, CancellationToken ct = default)
+        string symbol, int horizonMinutes, int labelVersion, CancellationToken ct = default)
     {
         const string sql = """
             WITH bounds AS (

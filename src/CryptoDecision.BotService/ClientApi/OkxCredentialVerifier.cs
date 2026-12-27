@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CryptoDecision.BotService.Exchanges;
 
 namespace CryptoDecision.BotService.ClientApi;
 
@@ -7,17 +8,15 @@ public sealed record OkxKeyCheck(bool Ok, string? Permissions, string? Uid, stri
 
 /// <summary>
 /// Checks a customer-supplied OKX key by reading /api/v5/account/config with it. Kept off
-/// <see cref="Exchanges.OkxSignedClient"/>, which signs for the traded account on the order path.
+/// <see cref="OkxSignedClient"/>, which signs for the traded account on the order path.
 /// </summary>
 public sealed class OkxCredentialVerifier(
     OkxReadClient okx,
     ILogger<OkxCredentialVerifier> log)
 {
-    public async Task<OkxKeyCheck> CheckAsync(
-        string apiKey, string secret, string passphrase, CancellationToken ct)
+    public async Task<OkxKeyCheck> CheckAsync(OkxCredentials creds, CancellationToken ct)
     {
-        var creds = new OkxCreds(apiKey, secret, passphrase);
-        var res   = await okx.GetAsync(creds, "/api/v5/account/config", ct);
+        var res = await okx.GetAsync(creds, "/api/v5/account/config", ct);
 
         if (!res.Ok)
         {

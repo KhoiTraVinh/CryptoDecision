@@ -14,7 +14,6 @@ public sealed record EsportsMarket(
 
 /// <summary>A BO3/BO5 series: its moneyline (series winner) market and its game-winner markets.</summary>
 public sealed record EsportsSeries(
-    string EventId,
     string Title,
     string Game,
     DateTimeOffset Start,
@@ -24,7 +23,6 @@ public sealed record EsportsSeries(
 
 /// <summary>One game-winner market of a series (Game 1, Game 2, ...).</summary>
 public sealed record SeriesGame(
-    string ConditionId,
     string Question,
     IReadOnlyList<string> Outcomes,
     IReadOnlyList<string> TokenIds,
@@ -32,13 +30,8 @@ public sealed record SeriesGame(
     bool Open,
     DateTimeOffset Start);
 
-public sealed record BookLevel(decimal Price, decimal Size);
-
-/// <summary>Asks sorted cheapest first.</summary>
-public sealed record OrderBook(string TokenId, IReadOnlyList<BookLevel> Asks)
-{
-    public decimal? BestAsk => Asks.Count > 0 ? Asks[0].Price : null;
-}
+/// <summary>What the entry rules read of an order book; no ask means nothing is offered.</summary>
+public sealed record OrderBook(decimal? BestAsk);
 
 /// <summary>CLOB API credentials, derived once from the wallet key.</summary>
 public sealed record ApiCreds(string Key, string Secret, string Passphrase);

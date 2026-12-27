@@ -136,13 +136,7 @@ public sealed class BotStateService
         {
             _totalPnlUsd = 0; _totalTrades = 0; _winCount = 0; _lossCount = 0;
             foreach (var t in history.Where(t => t.Status is "CLOSED" or "STOPPED"))
-            {
-                _totalTrades++;
-                var p = t.PnlUsd ?? 0m;
-                _totalPnlUsd += p;
-                if      (p > 0m) _winCount++;
-                else if (p < 0m) _lossCount++;
-            }
+                RecordClose(t.PnlUsd ?? 0m);
         }
     }
 
@@ -150,19 +144,12 @@ public sealed class BotStateService
     {
         lock (_lock)
         {
-            var cap = Options.CapitalUsd;
-
             // Only the configured symbol is managed, so only it is counted.
             var openCount = _openTrades.Count(t =>
                 string.Equals(t.Symbol, Options.Symbol, StringComparison.OrdinalIgnoreCase));
 
             return new BotStatus(
-                IsRunning      : _isRunning,
-                PaperMode      : Options.PaperMode,
-                Symbol         : Options.Symbol,
-                CapitalUsd     : cap,
                 TotalPnlUsd    : _totalPnlUsd,
-                TotalPnlPct    : cap > 0 ? _totalPnlUsd / cap : 0m,
                 TotalTrades    : _totalTrades,
                 WinCount       : _winCount,
                 LossCount      : _lossCount,

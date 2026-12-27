@@ -1,9 +1,7 @@
-using System.Diagnostics;
 using CryptoDecision.ProcessorService.Health;
 using CryptoDecision.ProcessorService.Kafka;
 using CryptoDecision.ProcessorService.Models;
 using CryptoDecision.ProcessorService.Persistence;
-using CryptoDecision.ProcessorService.Telemetry;
 using CryptoDecision.ProcessorService.Workers;
 using Npgsql;
 using Serilog;
@@ -18,9 +16,7 @@ try
 
     builder.Services.AddSerilog((svc, cfg) =>
         cfg.ReadFrom.Configuration(builder.Configuration)
-           .ReadFrom.Services(svc)
-           .Enrich.FromLogContext()
-           .Enrich.WithMachineName());
+           .ReadFrom.Services(svc));
 
     builder.Services.Configure<ConsumerSettings>(
         builder.Configuration.GetSection(ConsumerSettings.Section));
@@ -38,9 +34,6 @@ try
 
     var ds = new NpgsqlDataSourceBuilder(pgConnStr).Build();
     builder.Services.AddSingleton(ds);
-
-    builder.Services.AddSingleton(new ActivitySource("CryptoDecision.Processor"));
-    builder.Services.AddSingleton<ProcessorMetrics>();
 
     builder.Services.AddSingleton<DatabaseInitializer>();
     builder.Services.AddSingleton<TradeRepository>();
@@ -60,11 +53,7 @@ try
     var host = builder.Build();
 
     // Schema first, before workers start consuming.
-    using (var scope = host.Services.CreateScope())
-    {
-        var init = scope.ServiceProvider.GetRequiredService<DatabaseInitializer>();
-        await init.InitializeAsync();
-    }
+    await host.Services.GetRequiredService<DatabaseInitializer>().InitializeAsync();
 
     await host.RunAsync();
 }

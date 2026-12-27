@@ -1,6 +1,7 @@
 using System.Net;
 using CryptoDecision.PolymarketService;
 using CryptoDecision.PolymarketService.Polymarket;
+using Microsoft.Extensions.Options;
 using Serilog;
 
 Log.Logger = new LoggerConfiguration()
@@ -13,16 +14,12 @@ try
 
     builder.Services.AddSerilog((services, cfg) =>
         cfg.ReadFrom.Configuration(builder.Configuration)
-           .ReadFrom.Services(services)
-           .Enrich.FromLogContext()
-           .Enrich.WithMachineName()
-           .Enrich.WithEnvironmentName());
+           .ReadFrom.Services(services));
 
-    builder.Services.Configure<PolymarketOptions>(builder.Configuration.GetSection(PolymarketOptions.Section));
-
-    // Fail at startup, not mid-match on the first order.
+    // Validated once, here: a bad setting fails at startup, not mid-match on the first order.
     var settings = builder.Configuration.GetSection(PolymarketOptions.Section).Get<PolymarketOptions>() ?? new PolymarketOptions();
     settings.Validate();
+    builder.Services.AddSingleton(Options.Create(settings));
 
     // Short timeouts so a hung call cannot stall the scan loop. Compression is required:
     // Gamma answers /events pages over 50 with 406 {"error":"gzip_required"}.

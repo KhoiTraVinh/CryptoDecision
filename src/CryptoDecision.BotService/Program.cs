@@ -14,10 +14,7 @@ var builder = Host.CreateApplicationBuilder(args);
 
 // ─── Serilog ─────────────────────────────────────────────────────────────────
 builder.Services.AddSerilog((_, cfg) =>
-    cfg.ReadFrom.Configuration(builder.Configuration)
-       .Enrich.FromLogContext()
-       .Enrich.WithMachineName()
-       .Enrich.WithEnvironmentName());
+    cfg.ReadFrom.Configuration(builder.Configuration));
 
 // ─── PostgreSQL ───────────────────────────────────────────────────────────────
 var pgConnStr = builder.Configuration.GetConnectionString("Postgres")
@@ -28,12 +25,11 @@ builder.Services.AddSingleton(ds);
 
 // ─── Repositories ─────────────────────────────────────────────────────────────
 builder.Services.AddSingleton<IFlowBarRepository, FlowBarRepository>();
-
 builder.Services.AddSingleton<SignalOutcomeRepository>();
 
 // ─── Trading strategies ───────────────────────────────────────────────────────
 // bot_config.active_strategies picks which trade; names must be unique.
-builder.Services.AddSingleton<FlowStrategyOptions>(sp =>
+builder.Services.AddSingleton<FlowStrategyOptions>(_ =>
 {
     var options = new FlowStrategyOptions();
     builder.Configuration.GetSection(FlowStrategyOptions.Section).Bind(options);
@@ -70,7 +66,7 @@ builder.Services.AddSingleton<StrategyEvaluator>();
 builder.Services.AddHostedService<TradingBotService>();
 
 // ─── Outcome labelling (research, never in the trading path) ─────────────────
-builder.Services.AddSingleton<SignalLabelOptions>(sp =>
+builder.Services.AddSingleton<SignalLabelOptions>(_ =>
 {
     var options = new SignalLabelOptions();
     builder.Configuration.GetSection(SignalLabelOptions.Section).Bind(options);

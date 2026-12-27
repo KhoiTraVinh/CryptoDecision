@@ -38,8 +38,7 @@ public sealed class LinkedOkxCredentialSource(
     {
         var was = _cached;
 
-        var creds = await store.GetCredentialsAsync(account.Id, ct);
-        _cached   = creds is { } c ? new OkxCredentials(c.ApiKey, c.Secret, c.Passphrase) : null;
+        _cached   = await store.GetCredentialsAsync(account.Id, ct);
         _loadedAt = DateTime.UtcNow;
         _primed   = true;
 

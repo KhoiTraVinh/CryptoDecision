@@ -57,7 +57,7 @@ public sealed class ClobClient(
                 foreach (var raw in doc.RootElement.EnumerateArray())
                 {
                     var assetId = raw.TryGetProperty("asset_id", out var a) ? a.GetString() : null;
-                    if (!string.IsNullOrEmpty(assetId)) books[assetId] = Normalise(assetId, raw);
+                    if (!string.IsNullOrEmpty(assetId)) books[assetId] = new OrderBook(BestAsk(raw));
                 }
             }
             catch (Exception ex)
@@ -69,26 +69,20 @@ public sealed class ClobClient(
         return books;
     }
 
-    private static OrderBook Normalise(string tokenId, JsonElement raw)
+    /// <summary>The cheapest valid ask. Every level is read: the API's order is not to be trusted.</summary>
+    private static decimal? BestAsk(JsonElement book)
     {
-        // Sorted here: the API's level order is not to be trusted, and BestAsk reads the first.
-        var asks = Levels(raw, "asks").OrderBy(l => l.Price).ToList();
-        return new OrderBook(tokenId, asks);
-    }
+        if (!book.TryGetProperty("asks", out var asks) || asks.ValueKind != JsonValueKind.Array) return null;
 
-    private static List<BookLevel> Levels(JsonElement raw, string name)
-    {
-        var result = new List<BookLevel>();
-        if (!raw.TryGetProperty(name, out var arr) || arr.ValueKind != JsonValueKind.Array) return result;
-
-        foreach (var l in arr.EnumerateArray())
+        decimal? best = null;
+        foreach (var level in asks.EnumerateArray())
         {
-            if (!TryDecimal(l, "price", out var price) || !TryDecimal(l, "size", out var size)) continue;
+            if (!TryDecimal(level, "price", out var price) || !TryDecimal(level, "size", out var size)) continue;
             // Valid prices are strictly inside (0, 1).
             if (price <= 0 || price >= 1 || size <= 0) continue;
-            result.Add(new BookLevel(price, size));
+            if (best is null || price < best) best = price;
         }
-        return result;
+        return best;
     }
 
     private static bool TryDecimal(JsonElement parent, string name, out decimal value)
@@ -104,7 +98,7 @@ public sealed class ClobClient(
     }
 
     /// <summary>Cached tick size; off-tick orders are rejected and the tick sets the amount decimals.</summary>
-    public async Task<decimal> GetTickSizeAsync(string tokenId, CancellationToken ct)
+    private async Task<decimal> GetTickSizeAsync(string tokenId, CancellationToken ct)
     {
         if (_tickSizes.TryGetValue(tokenId, out var cached)) return cached;
 
@@ -516,7 +510,7 @@ public sealed class ClobClient(
         return negRisk ? _negRiskDomain! : _regularDomain!;
     }
 
-    internal static bool IsV2Token(string tokenId) =>
+    private static bool IsV2Token(string tokenId) =>
         BigInteger.TryParse(tokenId, NumberStyles.None, CultureInfo.InvariantCulture, out var id)
         && (id & V2TokenMask).IsZero;
 

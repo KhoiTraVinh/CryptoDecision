@@ -9,11 +9,7 @@ public sealed record Trade(
     decimal QuoteQty,       // Price * Quantity
     bool    IsBuyerMaker,   // true = sell-initiated
     DateTimeOffset TradeTime
-)
-{
-    // Serialized into the Kafka payload, so kept although nothing here reads it.
-    public bool IsWhaleTrade => QuoteQty > 100_000m;
-}
+);
 
 /// <summary>Normalized 1-minute OHLCV candle.</summary>
 public sealed record Kline(

@@ -1,9 +1,6 @@
-using System.Diagnostics;
-using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Confluent.Kafka;
-using CryptoDecision.IngestionService.Models;
-using CryptoDecision.IngestionService.Serialization;
 using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.IngestionService.Kafka;
@@ -12,19 +9,12 @@ namespace CryptoDecision.IngestionService.Kafka;
 public sealed class KafkaProducerService : IAsyncDisposable
 {
     private readonly IProducer<string, string> _producer;
-    private readonly ActivitySource _activitySource;
     private readonly ILogger<KafkaProducerService> _logger;
-    private static readonly JsonSerializerOptions JsonOpts = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
 
     public KafkaProducerService(
         IOptions<KafkaProducerSettings> settings,
-        ActivitySource activitySource,
         ILogger<KafkaProducerService> logger)
     {
-        _activitySource = activitySource;
         _logger = logger;
         var cfg = settings.Value;
 
@@ -50,42 +40,17 @@ public sealed class KafkaProducerService : IAsyncDisposable
 
     /// <summary>
     /// Publishes with exponential backoff on transient errors. The key (symbol) keeps a
-    /// symbol on one partition, preserving order; a W3C traceparent header carries the trace.
+    /// symbol on one partition, preserving order.
     /// </summary>
     public async Task PublishAsync<T>(
         string topic,
         string key,
         T payload,
-        CancellationToken ct) where T : class
+        JsonTypeInfo<T> jsonType,
+        CancellationToken ct)
     {
-        string json;
-        if (payload is TradeBatch tb)
-        {
-            json = JsonSerializer.Serialize(tb, KafkaProducerJsonContext.Default.TradeBatch);
-        }
-        else if (payload is KlineBatch kb)
-        {
-            json = JsonSerializer.Serialize(kb, KafkaProducerJsonContext.Default.KlineBatch);
-        }
-        else
-        {
-            json = JsonSerializer.Serialize(payload, JsonOpts);
-        }
-
-        using var activity = _activitySource.StartActivity(
-            $"kafka.publish {topic}", ActivityKind.Producer);
-        activity?.SetTag("messaging.system", "kafka");
-        activity?.SetTag("messaging.destination", topic);
-        activity?.SetTag("messaging.kafka.message_key", key);
-
-        var headers = new Headers();
-        if (activity != null)
-        {
-            var traceparent = $"00-{activity.TraceId}-{activity.SpanId}-01";
-            headers.Add("traceparent", Encoding.UTF8.GetBytes(traceparent));
-        }
-
-        var msg = new Message<string, string> { Key = key, Value = json, Headers = headers };
+        var json = JsonSerializer.Serialize(payload, jsonType);
+        var msg  = new Message<string, string> { Key = key, Value = json };
 
         const int maxAttempts = 5;
         var backoff = TimeSpan.FromMilliseconds(100);
@@ -95,8 +60,6 @@ public sealed class KafkaProducerService : IAsyncDisposable
             try
             {
                 var result = await _producer.ProduceAsync(topic, msg, ct);
-                activity?.SetTag("messaging.kafka.partition", result.Partition.Value);
-                activity?.SetTag("messaging.kafka.offset", result.Offset.Value);
                 _logger.LogDebug(
                     "Published to {Topic} [{Partition}|{Offset}] key={Key} size={Size}b",
                     topic, result.Partition.Value, result.Offset.Value, key, json.Length);

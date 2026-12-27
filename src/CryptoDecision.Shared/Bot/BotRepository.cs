@@ -203,15 +203,11 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("accountId", account.Id);
 
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        var result = new List<BotTrade>();
-        while (await reader.ReadAsync(ct))
-            result.Add(MapRow(reader));
-        return result;
+        return await ReadTradesAsync(cmd, ct);
     }
 
-    public async Task<IReadOnlyList<BotTrade>> GetRecentTradesAsync(
-        int limit = 50, CancellationToken ct = default)
+    /// <summary>The latest trades, open or closed, newest first.</summary>
+    public async Task<IReadOnlyList<BotTrade>> GetRecentTradesAsync(int limit, CancellationToken ct = default)
     {
         const string sql = $"""
             SELECT {TradeColumns}
@@ -221,11 +217,16 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
             LIMIT @limit
             """;
 
-        await using var conn   = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd    = new NpgsqlCommand(sql, conn);
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("accountId", account.Id);
         cmd.Parameters.AddWithValue("limit", limit);
 
+        return await ReadTradesAsync(cmd, ct);
+    }
+
+    private static async Task<IReadOnlyList<BotTrade>> ReadTradesAsync(NpgsqlCommand cmd, CancellationToken ct)
+    {
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var result = new List<BotTrade>();
         while (await reader.ReadAsync(ct))
@@ -233,25 +234,24 @@ public sealed class BotRepository(NpgsqlDataSource dataSource, BotAccount accoun
         return result;
     }
 
-    /// <summary>Today's realised P&amp;L, optionally narrowed to one symbol and mode.</summary>
-    public async Task<decimal> GetTodayPnlAsync(
-        string? symbol = null, string? mode = null, CancellationToken ct = default)
+    /// <summary>Today's realised P&amp;L for one symbol and mode.</summary>
+    public async Task<decimal> GetTodayPnlAsync(string symbol, string mode, CancellationToken ct = default)
     {
         const string sql = """
             SELECT COALESCE(SUM(pnl_usd), 0)
             FROM bot_trades
             WHERE DATE(closed_at AT TIME ZONE 'UTC') = CURRENT_DATE
               AND status IN ('CLOSED','STOPPED')
-              AND (@symbol IS NULL OR symbol = @symbol)
-              AND (@mode   IS NULL OR mode   = @mode)
+              AND symbol = @symbol
+              AND mode = @mode
               AND account_id = @accountId
             """;
 
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd  = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("accountId", account.Id);
-        cmd.Parameters.AddWithValue("symbol", symbol ?? (object)DBNull.Value);
-        cmd.Parameters.AddWithValue("mode",   mode   ?? (object)DBNull.Value);
+        cmd.Parameters.AddWithValue("symbol", symbol);
+        cmd.Parameters.AddWithValue("mode", mode);
         return (decimal)(await cmd.ExecuteScalarAsync(ct))!;
     }
 

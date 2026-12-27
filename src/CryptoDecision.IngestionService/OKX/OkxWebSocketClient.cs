@@ -24,11 +24,6 @@ public sealed class OkxWebSocketClient(
     private static readonly byte[] PingMsg  = Encoding.UTF8.GetBytes("ping");
     private static readonly byte[] PongMsg  = Encoding.UTF8.GetBytes("pong");
 
-    private static readonly JsonSerializerOptions JsonOpts = new()
-    {
-        PropertyNameCaseInsensitive = false
-    };
-
     protected override string ExchangeName => "OKX";
 
     protected override Uri GetConnectionUri()
@@ -94,7 +89,7 @@ public sealed class OkxWebSocketClient(
 
         ms.Position = 0;
         OkxTradeEvent? evt2;
-        try { evt2 = JsonSerializer.Deserialize<OkxTradeEvent>(ms, JsonOpts); }
+        try { evt2 = JsonSerializer.Deserialize<OkxTradeEvent>(ms); }
         catch (JsonException ex)
         {
             logger.LogWarning(ex, "OKX failed to deserialize trade event");

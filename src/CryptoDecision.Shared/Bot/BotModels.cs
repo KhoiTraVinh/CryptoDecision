@@ -149,12 +149,7 @@ public sealed record BotOptions
 
 /// <summary>In-process runtime status of the bot.</summary>
 public sealed record BotStatus(
-    bool      IsRunning,
-    bool      PaperMode,
-    string    Symbol,
-    decimal   CapitalUsd,
     decimal   TotalPnlUsd,
-    decimal   TotalPnlPct,
     int       TotalTrades,
     int       WinCount,
     int       LossCount,

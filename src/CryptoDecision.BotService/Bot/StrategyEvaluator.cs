@@ -9,7 +9,6 @@ public sealed class StrategyEvaluator
 {
     private readonly IReadOnlyDictionary<string, ITradingStrategy> _strategies;
     private readonly PriceFeedResolver _prices;
-    private readonly IOrderEngine _orderEngine;
     private readonly ILogger<StrategyEvaluator> _log;
 
     // Unregistered strategies with open positions, so each is reported once.
@@ -19,22 +18,20 @@ public sealed class StrategyEvaluator
     public StrategyEvaluator(
         IEnumerable<ITradingStrategy> strategies,
         PriceFeedResolver             prices,
-        IOrderEngine                  orderEngine,
         ILogger<StrategyEvaluator>    log)
     {
         // Duplicate names throw here, at startup.
-        _strategies  = strategies.ToDictionary(s => s.Name, StringComparer.OrdinalIgnoreCase);
-        _prices      = prices;
-        _orderEngine = orderEngine;
-        _log         = log;
+        _strategies = strategies.ToDictionary(s => s.Name, StringComparer.OrdinalIgnoreCase);
+        _prices     = prices;
+        _log        = log;
 
         _log.LogInformation("[StrategyEvaluator] Registered strategies: [{Names}]",
             string.Join(", ", _strategies.Keys));
     }
 
     /// <summary>The exit geometry a strategy will place, or null when unregistered or undeclared.</summary>
-    public StrategyRiskProfile? DescribeRisk(string strategy, BotOptions opts) =>
-        _strategies.TryGetValue(strategy, out var impl) ? impl.DescribeRisk(opts) : null;
+    public StrategyRiskProfile? DescribeRisk(string strategy) =>
+        _strategies.TryGetValue(strategy, out var impl) ? impl.DescribeRisk() : null;
 
     public Task<decimal?> GetCurrentPriceAsync(BotOptions opts, CancellationToken ct)
         => _prices.GetPriceAsync(opts, ct);
@@ -51,27 +48,12 @@ public sealed class StrategyEvaluator
             return new EntryDecision(false);
         }
 
-        var ctx      = new StrategyContext(opts, currentPrice);
-        var decision = await impl.EvaluateEntryAsync(ctx, ct);
-
-        // Drop unfillable SHORTs here rather than have the engine refuse each as an error.
-        if (decision.Pass && decision.Side == "SHORT" && !_orderEngine.SupportsShort(opts))
-        {
-            _log.LogInformation(
-                "[StrategyEvaluator] {Strategy} signalled SHORT but {Exchange} cannot short in this " +
-                "mode (spot is long-only). Skipping the entry. [{Rationale}]",
-                strategy, opts.Exchange, decision.Rationale ?? "no rationale");
-
-            return new EntryDecision(false, Rationale: $"SHORT not executable on {opts.Exchange} spot");
-        }
-
-        return decision;
+        return await impl.EvaluateEntryAsync(new StrategyContext(opts, currentPrice), ct);
     }
 
     /// <param name="clockTrusted">False after a wall-clock jump; the timeout is skipped, price exits are not.</param>
-    public async Task<ExitDecision> EvaluateExitAsync(
-        BotTrade trade, decimal currentPrice, BotOptions opts, bool clockTrusted = true,
-        CancellationToken ct = default)
+    public ExitDecision EvaluateExit(
+        BotTrade trade, decimal currentPrice, BotOptions opts, bool clockTrusted)
     {
         var held = DateTime.UtcNow - trade.OpenedAt;
 
@@ -101,7 +83,7 @@ public sealed class StrategyEvaluator
         else if (held.TotalMinutes >= maxHold)
         {
             if (clockTrusted)
-                return new ExitDecision(true, isWave ? "HV_TIMEOUT" : "TIMEOUT", currentPrice);
+                return new ExitDecision(true, isWave ? "HV_TIMEOUT" : "TIMEOUT");
 
             _log.LogError(
                 "[Exit] Trade {Id} would time out at {Held:F1} min against a {Max} min limit, but " +
@@ -122,12 +104,12 @@ public sealed class StrategyEvaluator
                     trade.Id, trade.Strategy, trade.StopPrice, trade.TargetPrice,
                     string.Join(", ", _strategies.Keys));
 
-            return new ExitDecision(false, null, currentPrice);
+            return new ExitDecision(false, null);
         }
 
-        return await impl.EvaluateExitAsync(trade, currentPrice, opts, ct);
+        return impl.EvaluateExit(trade, currentPrice, opts);
     }
 }
 
-/// <summary>Whether to close a position, why, and at what price.</summary>
-public sealed record ExitDecision(bool ShouldExit, string? Reason, decimal CurrentPrice);
+/// <summary>Whether to close a position, and why.</summary>
+public sealed record ExitDecision(bool ShouldExit, string? Reason);

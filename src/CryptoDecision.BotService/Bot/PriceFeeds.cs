@@ -57,7 +57,7 @@ public sealed class OkxPriceFeed(
     {
         try
         {
-            return await trading.GetLastPriceAsync(OkxSymbols.ToSwapInstId(symbol), ct);
+            return (await trading.GetQuoteAsync(OkxSymbols.ToSwapInstId(symbol), ct))?.Last;
         }
         // An HttpClient timeout with ct un-cancelled; uncaught, it would read as a blown cycle budget.
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -120,4 +120,4 @@ public sealed class PriceFeedResolver
     }
 }
 
-internal sealed record BinancePriceTicker(string Symbol, decimal Price);
+internal sealed record BinancePriceTicker(decimal Price);

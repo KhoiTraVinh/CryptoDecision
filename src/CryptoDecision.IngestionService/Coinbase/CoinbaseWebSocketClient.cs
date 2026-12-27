@@ -25,9 +25,6 @@ public sealed class CoinbaseWebSocketClient(
 
     protected override Uri GetConnectionUri() => new(settings.Value.Url);
 
-    protected override void ConfigureWebSocket(ClientWebSocket ws) =>
-        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-
     protected override async Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct)
     {
         var products = string.Join(",", settings.Value.Products.Select(p => $"\"{p}\""));

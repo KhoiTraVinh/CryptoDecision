@@ -61,7 +61,6 @@ public sealed class FavouriteLadderWorker(
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        _opt.Validate();
         if (_opt.LadderGames.Count == 0)
         {
             log.LogInformation("Favourite ladder off (Polymarket__LadderGamesCsv is empty)");
@@ -319,7 +318,7 @@ public sealed class FavouriteLadderWorker(
                 var token = g.TokenIds[i];
 
                 var bought = _bought.GetValueOrDefault(token);
-                if (bought < 5m) continue;
+                if (bought < PolymarketOptions.MinOrderShares) continue;
 
                 var soldAt = _sold.GetValueOrDefault(token) ?? [];
                 decimal Resting(decimal price) => _orders
@@ -333,9 +332,9 @@ public sealed class FavouriteLadderWorker(
                     if (soldAt.GetValueOrDefault(Math.Round(price, 2)) > 0m) continue;   // this level has fired
 
                     var resting = Resting(price);
-                    var want = Math.Max(5m, Math.Floor(bought * fraction * 100m) / 100m);
+                    var want = Math.Max(PolymarketOptions.MinOrderShares, Math.Floor(bought * fraction * 100m) / 100m);
                     var shares = Math.Min(want - resting, Math.Floor(unreserved * 100m) / 100m);
-                    if (shares < 5m) continue;
+                    if (shares < PolymarketOptions.MinOrderShares) continue;
 
                     if (!await MayMoveAsync(token, g.NegRisk, address, ct)) break;
 

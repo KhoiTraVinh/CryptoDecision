@@ -31,7 +31,7 @@ public sealed class BitgetWebSocketClient(
 
     protected override async Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct)
     {
-        var symbols = subscription.Value.BybitSymbols.ToArray();
+        var symbols = subscription.Value.CompactSymbols.ToArray();
         var args    = string.Join(",", symbols.Select(s => $"{{\"instType\":\"SPOT\",\"channel\":\"trade\",\"instId\":\"{s}\"}}"));
         var payload = Encoding.UTF8.GetBytes($"{{\"op\":\"subscribe\",\"args\":[{args}]}}");
         logger.LogInformation("[Bitget] Subscribing to trades: {Symbols}", string.Join(", ", symbols));

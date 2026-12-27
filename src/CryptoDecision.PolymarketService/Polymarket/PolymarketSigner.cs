@@ -122,7 +122,7 @@ public sealed class PolymarketSigner
     /// Deposit Wallet order: ERC-7739 nested typed data (exchange domain outside, wallet domain in
     /// the message), suffixed with domain separator, contents hash, type string and its uint16 length.
     /// </summary>
-    public string SignOrderAsDepositWallet(OrderStruct order, ExchangeDomain exchange)
+    private string SignOrderAsDepositWallet(OrderStruct order, ExchangeDomain exchange)
     {
         var orderHash = Keccak(Concat(
             Keccak(Utf8(ModernOrderType)),

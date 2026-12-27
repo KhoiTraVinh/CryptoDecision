@@ -9,17 +9,13 @@ namespace CryptoDecision.IngestionService.Channels;
 /// </summary>
 public class TradeChannel
 {
-    private readonly Channel<Trade> _channel;
-
-    public TradeChannel(int capacity = 50_000)
-    {
-        _channel = Channel.CreateBounded<Trade>(new BoundedChannelOptions(capacity)
+    private readonly Channel<Trade> _channel =
+        Channel.CreateBounded<Trade>(new BoundedChannelOptions(50_000)
         {
             FullMode = BoundedChannelFullMode.Wait,
             SingleReader = false,
             SingleWriter = false
         });
-    }
 
     public ChannelWriter<Trade>  Writer => _channel.Writer;
     public ChannelReader<Trade>  Reader => _channel.Reader;
@@ -27,30 +23,26 @@ public class TradeChannel
     public int PendingCount => _channel.Reader.Count;
 }
 
-public sealed class OkxTradeChannel() : TradeChannel(50_000);
+public sealed class OkxTradeChannel : TradeChannel;
 
-public sealed class BybitTradeChannel() : TradeChannel(50_000);
+public sealed class BybitTradeChannel : TradeChannel;
 
-public sealed class BinancePerpTradeChannel() : TradeChannel(50_000);
+public sealed class BinancePerpTradeChannel : TradeChannel;
 
-public sealed class CoinbaseTradeChannel() : TradeChannel(50_000);
+public sealed class CoinbaseTradeChannel : TradeChannel;
 
-public sealed class BitgetTradeChannel() : TradeChannel(50_000);
+public sealed class BitgetTradeChannel : TradeChannel;
 
 /// <summary>Bounded kline buffer; klines are low volume, so it is small.</summary>
 public sealed class KlineChannel
 {
-    private readonly Channel<Kline> _channel;
-
-    public KlineChannel(int capacity = 1_000)
-    {
-        _channel = Channel.CreateBounded<Kline>(new BoundedChannelOptions(capacity)
+    private readonly Channel<Kline> _channel =
+        Channel.CreateBounded<Kline>(new BoundedChannelOptions(1_000)
         {
             FullMode = BoundedChannelFullMode.Wait,
             SingleReader = false,
             SingleWriter = false
         });
-    }
 
     public ChannelWriter<Kline>  Writer => _channel.Writer;
     public ChannelReader<Kline>  Reader => _channel.Reader;

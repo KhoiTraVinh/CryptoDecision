@@ -1,7 +1,6 @@
 using CryptoDecision.IngestionService.Bybit;
 using CryptoDecision.IngestionService.Channels;
 using CryptoDecision.IngestionService.Kafka;
-using CryptoDecision.IngestionService.Telemetry;
 using Microsoft.Extensions.Options;
 
 namespace CryptoDecision.IngestionService.Workers;
@@ -25,10 +24,9 @@ public sealed class BybitIngestionWorker(
 public sealed class BybitKafkaBatchPublisherWorker(
     BybitTradeChannel channel,
     KafkaProducerService producer,
-    IngestionMetrics metrics,
     IOptions<BatchSettings> batchSettings,
     ILogger<BybitKafkaBatchPublisherWorker> logger)
-    : KafkaTradePublisherBase(channel.Reader, producer, metrics, batchSettings, logger)
+    : KafkaTradePublisherBase(channel.Reader, producer, batchSettings, logger)
 {
     protected override string ExchangeName => "BYBIT";
 

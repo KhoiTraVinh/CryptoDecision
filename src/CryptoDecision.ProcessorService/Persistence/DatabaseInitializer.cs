@@ -199,7 +199,7 @@ public sealed class DatabaseInitializer(
             """, ct);
     }
 
-    public async Task EnsureDailyPartitionsAsync(NpgsqlConnection conn, CancellationToken ct)
+    private async Task EnsureDailyPartitionsAsync(NpgsqlConnection conn, CancellationToken ct)
     {
         // Yesterday through the day after tomorrow.
         var days = new[] { -1, 0, 1, 2 };

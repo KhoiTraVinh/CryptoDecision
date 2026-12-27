@@ -3,24 +3,23 @@ namespace CryptoDecision.Shared.Bot;
 /// <summary>Pure risk arithmetic over a bot configuration and its realised trade history.</summary>
 public static class RiskEngine
 {
-    /// <summary>The round-trip cost assumed when none is passed.</summary>
-    public const decimal DefaultRoundTripFeeRate = TradingCosts.TakerRoundTrip;
+    private const decimal RoundTripFeeRate = TradingCosts.TakerRoundTrip;
 
     /// <summary>Above this breakeven win rate a configuration is treated as unachievable.</summary>
-    public const decimal ImplausibleWinRate = 0.70m;
+    private const decimal ImplausibleWinRate = 0.70m;
 
     /// <summary>Below this reward:risk ratio a configuration is flagged as inverted.</summary>
-    public const decimal MinHealthyRewardRisk = 0.8m;
+    private const decimal MinHealthyRewardRisk = 0.8m;
+
+    /// <summary>Drop from the realised-equity peak that halts the bot.</summary>
+    private const decimal MaxDrawdownPct = 0.20m;
 
     /// <summary>What a TP/SL pair requires arithmetically to make money, net of fees.</summary>
-    public static ExpectancyProfile Expectancy(
-        decimal takeProfitPct,
-        decimal stopLossPct,
-        decimal roundTripFeeRate = DefaultRoundTripFeeRate)
+    private static ExpectancyProfile Expectancy(decimal takeProfitPct, decimal stopLossPct)
     {
         // Fees shrink the win and widen the loss.
-        var netWinPct  = takeProfitPct - roundTripFeeRate;
-        var netLossPct = stopLossPct  + roundTripFeeRate;
+        var netWinPct  = takeProfitPct - RoundTripFeeRate;
+        var netLossPct = stopLossPct  + RoundTripFeeRate;
 
         var denominator = netWinPct + netLossPct;
 
@@ -34,7 +33,6 @@ public static class RiskEngine
         return new ExpectancyProfile(
             TakeProfitPct:    takeProfitPct,
             StopLossPct:      stopLossPct,
-            RoundTripFeeRate: roundTripFeeRate,
             NetWinPct:        netWinPct,
             NetLossPct:       netLossPct,
             RewardRiskRatio:  rewardRisk,
@@ -46,31 +44,28 @@ public static class RiskEngine
     /// <paramref name="geometry"/>, when given, replaces bot_config's TP/SL percentages.
     /// </summary>
     public static RiskAssessment Validate(
-        BotOptions opts,
-        decimal roundTripFeeRate = DefaultRoundTripFeeRate,
-        StrategyRiskProfile? geometry = null,
-        decimal leverage = 1m)
+        BotOptions opts, StrategyRiskProfile? geometry, decimal leverage)
     {
         var findings = new List<RiskFinding>();
 
         var profile = geometry is { StopPct: > 0m } g
-            ? Expectancy(g.TargetPct, g.StopPct, roundTripFeeRate)
-            : Expectancy(opts.TakeProfitPct, opts.StopLossPct, roundTripFeeRate);
+            ? Expectancy(g.TargetPct, g.StopPct)
+            : Expectancy(opts.TakeProfitPct, opts.StopLossPct);
 
         if (profile.NetWinPct <= 0m)
         {
             findings.Add(new RiskFinding(
                 RiskSeverity.Critical,
                 "TAKE_PROFIT_BELOW_FEES",
-                $"Take profit {profile.TakeProfitPct:P2} does not cover the {roundTripFeeRate:P2} " +
+                $"Take profit {profile.TakeProfitPct:P2} does not cover the {RoundTripFeeRate:P2} " +
                 "round-trip fee. Every winning trade still loses money."));
         }
-        else if (roundTripFeeRate / profile.TakeProfitPct > 0.33m)
+        else if (RoundTripFeeRate / profile.TakeProfitPct > 0.33m)
         {
             findings.Add(new RiskFinding(
                 RiskSeverity.Warning,
                 "FEES_DOMINATE_TARGET",
-                $"Fees consume {roundTripFeeRate / profile.TakeProfitPct:P0} of the " +
+                $"Fees consume {RoundTripFeeRate / profile.TakeProfitPct:P0} of the " +
                 $"{profile.TakeProfitPct:P2} target. Widen the target or trade less often."));
         }
 
@@ -78,7 +73,7 @@ public static class RiskEngine
         // so an unsound one is a warning.
         if (geometry is { StopPct: > 0m })
         {
-            var fallback = Expectancy(opts.TakeProfitPct, opts.StopLossPct, roundTripFeeRate);
+            var fallback = Expectancy(opts.TakeProfitPct, opts.StopLossPct);
 
             if (fallback.NetWinPct <= 0m || fallback.BreakevenWinRate >= ImplausibleWinRate)
                 findings.Add(new RiskFinding(
@@ -166,11 +161,7 @@ public static class RiskEngine
 
     /// <summary>Returns the first breached stop condition over closed trades (newest first), or null.</summary>
     public static CircuitBreak? CheckCircuitBreakers(
-        IReadOnlyList<BotTrade> closedTradesNewestFirst,
-        BotOptions opts,
-        decimal todayPnlUsd,
-        int maxConsecutiveLosses = 5,
-        decimal maxDrawdownPct = 0.20m)
+        IReadOnlyList<BotTrade> closedTradesNewestFirst, BotOptions opts, decimal todayPnlUsd)
     {
         var dailyLimitUsd = opts.CapitalUsd * opts.DailyLossLimitPct;
         if (todayPnlUsd <= -dailyLimitUsd)
@@ -185,7 +176,7 @@ public static class RiskEngine
         // Streaks are per strategy and windowed; the window scales with the entry cap so
         // the breaker stays reachable.
         var perDay      = Math.Max(1, opts.MaxEntriesPerDay);
-        var streakDays  = Math.Max(2, (int)Math.Ceiling((double)maxConsecutiveLosses / perDay) * 2);
+        var streakDays  = Math.Max(2, (int)Math.Ceiling((double)opts.MaxConsecutiveLosses / perDay) * 2);
         var streakSince = DateTime.UtcNow - TimeSpan.FromDays(streakDays);
 
         var strategies = closedTradesNewestFirst
@@ -207,25 +198,25 @@ public static class RiskEngine
                 streak++;
             }
 
-            if (streak >= maxConsecutiveLosses)
+            if (streak >= opts.MaxConsecutiveLosses)
             {
                 return new CircuitBreak(
                     "CONSECUTIVE_LOSSES",
                     $"{streak} losing {strat} trades in a row within {streakDays} days " +
-                    $"(limit {maxConsecutiveLosses}). That signal is likely out of regime. " +
+                    $"(limit {opts.MaxConsecutiveLosses}). That signal is likely out of regime. " +
                     "The breaker halts the whole bot, not just this strategy — one rule " +
                     "losing repeatedly is not a reason to trust the others unattended.");
             }
         }
 
         var drawdown = CurrentDrawdownPct(closedTradesNewestFirst, opts.CapitalUsd, opts.DrawdownSince);
-        if (drawdown >= maxDrawdownPct)
+        if (drawdown >= MaxDrawdownPct)
         {
             return new CircuitBreak(
                 "MAX_DRAWDOWN",
                 $"Realised equity is {drawdown:P1} below its peak" +
                 (opts.DrawdownSince is { } since ? $" since {since:yyyy-MM-dd HH:mm} UTC" : "") +
-                $", at or past the {maxDrawdownPct:P1} limit.");
+                $", at or past the {MaxDrawdownPct:P1} limit.");
         }
 
         return null;
@@ -237,8 +228,8 @@ public static class RiskEngine
     /// equity. Not the worst drop ever: that never shrinks, and a breaker on it re-trips
     /// forever, because a disabled bot cannot trade its way back above an old peak.
     /// </summary>
-    public static decimal CurrentDrawdownPct(
-        IReadOnlyList<BotTrade> closedTradesNewestFirst, decimal startingCapital, DateTime? since = null)
+    private static decimal CurrentDrawdownPct(
+        IReadOnlyList<BotTrade> closedTradesNewestFirst, decimal startingCapital, DateTime? since)
     {
         if (startingCapital <= 0m || closedTradesNewestFirst.Count == 0) return 0m;
 
@@ -273,7 +264,6 @@ public sealed record RiskFinding(RiskSeverity Severity, string Code, string Mess
 
 /// <summary>The narrowest exit geometry a strategy will actually place (fractions).</summary>
 public sealed record StrategyRiskProfile(
-    string  Strategy,
     decimal StopPct,
     decimal TargetPct,
     string  Basis);
@@ -282,7 +272,6 @@ public sealed record StrategyRiskProfile(
 public sealed record ExpectancyProfile(
     decimal TakeProfitPct,
     decimal StopLossPct,
-    decimal RoundTripFeeRate,
     decimal NetWinPct,
     decimal NetLossPct,
     decimal RewardRiskRatio,

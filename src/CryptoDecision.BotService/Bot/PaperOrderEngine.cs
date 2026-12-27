@@ -4,23 +4,6 @@ using CryptoDecision.Shared.Signals;
 
 namespace CryptoDecision.BotService.Bot;
 
-/// <summary>How the bot places and closes orders; RoutingOrderEngine picks the engine per trade.</summary>
-public interface IOrderEngine
-{
-    /// <param name="geometry">Required stop and target; the engine arms the exchange-side OCO from it.</param>
-    Task<BotTrade> OpenPositionAsync(string symbol, string strategy, string side, decimal price, decimal capitalUsd, CancellationToken ct, StopGeometry? geometry = null, string? entryPath = null);
-    Task<BotTrade> CloseTradeAsync(BotTrade trade, decimal exitPrice, string reason, CancellationToken ct);
-
-    /// <summary>Null when this engine can trade the configuration; otherwise why not.</summary>
-    string? DescribeRefusal(BotOptions opts);
-
-    /// <summary>Whether a SHORT entry can actually be executed under this configuration.</summary>
-    bool SupportsShort(BotOptions opts);
-
-    /// <summary>Records a close the venue made on its own; returns the closed trade, or null if still open.</summary>
-    Task<BotTrade?> ReconcileAsync(BotTrade trade, CancellationToken ct);
-}
-
 /// <summary>
 /// Simulates fills at the real top of book with real per-leg fees and the live sizing.
 /// An upper bound: every resting entry fills and stop slippage is not modelled.
@@ -76,17 +59,13 @@ public sealed class PaperOrderEngine(
 
     public string? DescribeRefusal(BotOptions opts) => null;
 
-    public bool SupportsShort(BotOptions opts) => true;
-
     /// <summary>Nothing outside this process can close a simulated position.</summary>
     public Task<BotTrade?> ReconcileAsync(BotTrade trade, CancellationToken ct)
         => Task.FromResult<BotTrade?>(null);
 
     public async Task<BotTrade> OpenPositionAsync(
         string symbol, string strategy, string side, decimal price, decimal capitalUsd,
-        CancellationToken ct,
-        StopGeometry? geometry = null,
-        string? entryPath = null)
+        StopGeometry? geometry, string? entryPath, CancellationToken ct)
     {
         // Same sizing and ceiling as live, so a paper run rehearses the live one.
         var sized = EntrySizing.Resolve(
@@ -107,6 +86,8 @@ public sealed class PaperOrderEngine(
 
         var filledNotional = Math.Round(qty * price, 4);
         var entryFee       = Math.Round(filledNotional * EntryFeeRate, 8);
+        var levels         = geometry?.RebaseTo(price, side);
+
         var trade = new BotTrade
         {
             Symbol      = symbol,
@@ -124,9 +105,9 @@ public sealed class PaperOrderEngine(
             Leverage    = okxOptions.Leverage,
             MarginMode  = okxOptions.MarginMode,
 
-            StopPrice     = geometry?.RebaseTo(price, side).StopPrice,
-            TargetPrice   = geometry?.RebaseTo(price, side).TargetPrice,
-            AtrPctAtEntry = geometry is null ? null : (decimal)geometry.AtrPctUsed,
+            StopPrice     = levels?.StopPrice,
+            TargetPrice   = levels?.TargetPrice,
+            AtrPctAtEntry = (decimal?)levels?.AtrPctUsed,
         };
 
         trade = trade with { Id = await repo.InsertTradeAsync(trade, ct) };

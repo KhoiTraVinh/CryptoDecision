@@ -1,12 +1,11 @@
 using System.Globalization;
 using CryptoDecision.IngestionService.Bybit.Models;
 using CryptoDecision.IngestionService.Models;
-using CryptoDecision.IngestionService.Normalization;
 
 namespace CryptoDecision.IngestionService.Bybit;
 
 /// <summary>Bybit v5 trade to <see cref="Trade"/>. Taker "Sell" means the buyer was the maker.</summary>
-public sealed class BybitNormalizer : ITradeNormalizer<BybitTrade>
+public sealed class BybitNormalizer
 {
     public Trade Normalize(BybitTrade t)
     {

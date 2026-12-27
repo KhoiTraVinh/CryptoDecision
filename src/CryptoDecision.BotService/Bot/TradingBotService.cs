@@ -133,7 +133,7 @@ public sealed class TradingBotService(
                         log.LogWarning(
                             "[TradingBot] A call inside the evaluation cycle cancelled itself after " +
                             "{Elapsed:F0}s; the {Budget} cycle deadline was NOT reached. Usually an " +
-                            "exchange or model client hitting its own timeout. This cycle is lost, " +
+                            "exchange client hitting its own timeout. This cycle is lost, " +
                             "the next one runs normally, and it is not a cycle-budget problem.",
                             elapsed, cycleBudget);
                     }
@@ -289,7 +289,7 @@ public sealed class TradingBotService(
 
         foreach (var strat in opts.ActiveStrategies)
         {
-            var geometry = strategy.DescribeRisk(strat, opts);
+            var geometry = strategy.DescribeRisk(strat);
 
             if (geometry is null)
                 log.LogWarning(
@@ -297,13 +297,8 @@ public sealed class TradingBotService(
                     "{Tp:P2}/{Sl:P2} — which is only correct if that is genuinely what it exits on.",
                     strat, opts.TakeProfitPct, opts.StopLossPct);
 
-            var assessment = RiskEngine.Validate(
-                opts,
-                RiskEngine.DefaultRoundTripFeeRate,
-                geometry,
-                okxOptions.Leverage);
-
-            var profile = assessment.Expectancy;
+            var assessment = RiskEngine.Validate(opts, geometry, okxOptions.Leverage);
+            var profile    = assessment.Expectancy;
 
             log.LogInformation(
                 "[Risk] {Strategy}: target {Tp:P2} / stop {Sl:P2} → net {NetWin:P2} vs {NetLoss:P2}, " +
@@ -364,8 +359,7 @@ public sealed class TradingBotService(
             .Where(t => t.Status is "CLOSED" or "STOPPED")
             .ToList();
 
-        var breach = RiskEngine.CheckCircuitBreakers(
-            closedTrades, opts, todayPnl, opts.MaxConsecutiveLosses);
+        var breach = RiskEngine.CheckCircuitBreakers(closedTrades, opts, todayPnl);
         if (breach is not null)
         {
             // Persisted to bot_config: an in-memory stop is undone by the next poll.
@@ -466,7 +460,7 @@ public sealed class TradingBotService(
     private async Task ManageExitAsync(
         BotTrade trade, decimal price, BotOptions opts, bool clockTrusted, CancellationToken ct)
     {
-        var decision = await strategy.EvaluateExitAsync(trade, price, opts, clockTrusted, ct);
+        var decision = strategy.EvaluateExit(trade, price, opts, clockTrusted);
         if (!decision.ShouldExit) return;
 
         log.LogInformation("[TradingBot] Closing trade {Id} at ${Price} reason={Reason}",
@@ -531,7 +525,7 @@ public sealed class TradingBotService(
             return;
 
         // On HV the side is the flow's sign, so flipping sides means the flow turned over.
-        var lastHv = EntryPaths.IsHighVolume(decision.Flow?.EntryPath) ? LastNewsPrint(accountTrades) : null;
+        var lastHv = EntryPaths.IsHighVolume(decision.Flow?.EntryPath) ? LastHighVolumeTrade(accountTrades) : null;
         var isReversal = lastHv is not null
             && !string.Equals(lastHv.Side, decision.Side, StringComparison.OrdinalIgnoreCase);
 
@@ -542,9 +536,8 @@ public sealed class TradingBotService(
         try
         {
             var trade = await orderEngine.OpenPositionAsync(
-                opts.Symbol, strat, decision.Side, price, opts.CapitalUsd, ct,
-                decision.Geometry,
-                isReversal ? EntryPaths.HighVolumeReversal : decision.Flow?.EntryPath);
+                opts.Symbol, strat, decision.Side, price, opts.CapitalUsd, decision.Geometry,
+                isReversal ? EntryPaths.HighVolumeReversal : decision.Flow?.EntryPath, ct);
 
             state.AddOpenTrade(trade);
             state.SetLastEntryAt(strat, DateTime.UtcNow);
@@ -660,7 +653,7 @@ public sealed class TradingBotService(
 
         // After a target exit the same side is locked until the flow turns over, or for
         // HighVolumeTpLockMinutes (0 = no expiry).
-        var lastHv = LastNewsPrint(accountTrades);
+        var lastHv = LastHighVolumeTrade(accountTrades);
         var tookTarget = lastHv?.CloseReason is "TP" or "EXCHANGE_TP";
         var lockAgeMinutes = lastHv?.ClosedAt is { } closedAt ? (DateTime.UtcNow - closedAt).TotalMinutes : 0.0;
         var lockLive = opts.HighVolumeTpLockMinutes <= 0 || lockAgeMinutes < opts.HighVolumeTpLockMinutes;
@@ -682,9 +675,9 @@ public sealed class TradingBotService(
     }
 
     /// <summary>A close at the stop, by the bot or the exchange OCO; manual and time exits are not.</summary>
-    internal static bool IsStopExit(string? closeReason) => closeReason is "SL" or "EXCHANGE_SL";
+    private static bool IsStopExit(string? closeReason) => closeReason is "SL" or "EXCHANGE_SL";
 
-    private static BotTrade? LastNewsPrint(IReadOnlyList<BotTrade> accountTrades) =>
+    private static BotTrade? LastHighVolumeTrade(IReadOnlyList<BotTrade> accountTrades) =>
         accountTrades
             .Where(t => EntryPaths.IsHighVolume(t.EntryPath))
             .OrderByDescending(t => t.OpenedAt)

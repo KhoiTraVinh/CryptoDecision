@@ -29,9 +29,6 @@ public sealed class BinancePerpWebSocketClient(
         return new Uri($"{cfg.BaseUrl}/stream?streams={string.Join("/", cfg.Streams)}");
     }
 
-    protected override void ConfigureWebSocket(ClientWebSocket ws) =>
-        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-
     protected override async ValueTask ProcessMessageAsync(MemoryStream ms, ClientWebSocket ws, CancellationToken ct)
     {
         CombinedStreamMessage? envelope;

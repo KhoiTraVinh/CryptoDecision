@@ -13,14 +13,13 @@ public interface ITradingStrategy
     string DescribeRule();
 
     /// <summary>Narrowest stop and target placed, or null to use the configured percentages.</summary>
-    StrategyRiskProfile? DescribeRisk(BotOptions opts);
+    StrategyRiskProfile? DescribeRisk();
 
     /// <summary>Evaluate whether to open a new position.</summary>
     Task<EntryDecision> EvaluateEntryAsync(StrategyContext ctx, CancellationToken ct);
 
     /// <summary>Evaluate whether to close an existing position.</summary>
-    Task<ExitDecision> EvaluateExitAsync(
-        BotTrade trade, decimal currentPrice, BotOptions opts, CancellationToken ct);
+    ExitDecision EvaluateExit(BotTrade trade, decimal currentPrice, BotOptions opts);
 }
 
 /// <summary>Immutable context passed to strategy entry evaluation.</summary>

@@ -36,7 +36,7 @@ public sealed class GammaClient(
     /// Canonical game: question prefix, then event tags, then the raw prefix. The prefix wins
     /// because events are sometimes mis-tagged.
     /// </summary>
-    private static string ResolveGame(string question, IReadOnlyList<(int Id, string Label)> tags)
+    private static string ResolveGame(string question, IReadOnlyList<string> tags)
     {
         var prefix = question.Split(':')[0].Trim();
 
@@ -45,39 +45,24 @@ public sealed class GammaClient(
                 return game;
 
         foreach (var (game, aliases) in GameAliases)
-            if (tags.Any(t => aliases.Any(a => t.Label.Equals(a, StringComparison.OrdinalIgnoreCase))))
+            if (tags.Any(t => aliases.Contains(t, StringComparer.OrdinalIgnoreCase)))
                 return game;
 
         return prefix;
     }
 
-    private static IReadOnlyList<(int Id, string Label)> EventTags(JsonElement ev)
+    /// <summary>Labels of the event's tags; they live on the event, not the market.</summary>
+    private static IReadOnlyList<string> EventTags(JsonElement ev)
     {
         if (!ev.TryGetProperty("tags", out var tags) || tags.ValueKind != JsonValueKind.Array) return [];
 
-        var found = new List<(int, string)>();
-        foreach (var t in tags.EnumerateArray())
-        {
-            if (!t.TryGetProperty("id", out var idEl)) continue;
-
-            // Gamma returns tag ids as strings on events and as numbers elsewhere.
-            var id = idEl.ValueKind switch
-            {
-                JsonValueKind.Number => idEl.TryGetInt32(out var n) ? n : 0,
-                JsonValueKind.String => int.TryParse(idEl.GetString(), out var s) ? s : 0,
-                _ => 0,
-            };
-            if (id == 0) continue;
-
-            var label = t.TryGetProperty("label", out var l) && l.ValueKind == JsonValueKind.String
-                ? l.GetString()!
-                : id.ToString();
-
-            found.Add((id, label));
-        }
-
-        return found;
+        return tags.EnumerateArray().Select(t => Str(t, "label")).OfType<string>().ToList();
     }
+
+    /// <summary>One page of 100 open esports events. related_tags=true includes the Esports child tags.</summary>
+    private string EventsUrl(int offset) =>
+        $"{_opt.GammaUrl}/events?tag_id={_opt.EsportsTagId}&related_tags=true&closed=false" +
+        $"&limit=100&offset={offset}&order=startDate&ascending=false";
 
     /// <summary>Skip counters for one scan; a class because async methods cannot take refs.</summary>
     private sealed class Skipped
@@ -85,7 +70,7 @@ public sealed class GammaClient(
         public int Kind, Volume, Window, Game;
     }
 
-    /// <summary>Open esports markets worth watching. related_tags=true includes the Esports child tags.</summary>
+    /// <summary>Open esports markets worth watching.</summary>
     public async Task<IReadOnlyList<EsportsMarket>> FetchMarketsAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
@@ -94,13 +79,10 @@ public sealed class GammaClient(
 
         for (var offset = 0; offset < 2000; offset += 100)
         {
-            var url = $"{_opt.GammaUrl}/events?tag_id={_opt.EsportsTagId}&related_tags=true&closed=false" +
-                      $"&limit=100&offset={offset}&order=startDate&ascending=false";
-
             int onPage;
             try
             {
-                onPage = await ReadPageAsync(url, results, now, skipped, ct);
+                onPage = await ReadPageAsync(EventsUrl(offset), results, now, skipped, ct);
             }
             catch (Exception ex)
             {
@@ -119,7 +101,7 @@ public sealed class GammaClient(
         return results;
     }
 
-    private EsportsMarket? Map(JsonElement m, IReadOnlyList<(int Id, string Label)> leagues, DateTimeOffset now, Skipped skipped)
+    private EsportsMarket? Map(JsonElement m, IReadOnlyList<string> eventTags, DateTimeOffset now, Skipped skipped)
     {
         if (Bool(m, "closed") == true) return null;
         if (Bool(m, "active") == false) return null;
@@ -134,9 +116,7 @@ public sealed class GammaClient(
         var tokenIds = JsonArrayOfStrings(m, "clobTokenIds");
 
         // A mismatch means we cannot say which token is which outcome.
-        if (tokenIds.Count == 0 || tokenIds.Count != outcomes.Count) return null;
-
-        if (tokenIds.Count != 2) return null;
+        if (tokenIds.Count != 2 || outcomes.Count != 2) return null;
 
         if (IsBinaryLabel(outcomes[0]) || IsBinaryLabel(outcomes[1]))
         {
@@ -151,10 +131,10 @@ public sealed class GammaClient(
             return null;
         }
 
-        var game = ResolveGame(question, leagues);
+        var game = ResolveGame(question, eventTags);
 
         // Filter on the resolved game, so an unrecognised one is dropped instead of using fallback thresholds.
-        if (_opt.Games.Length > 0 && !_opt.Games.Contains(game, StringComparer.OrdinalIgnoreCase))
+        if (!_opt.Games.Contains(game, StringComparer.OrdinalIgnoreCase))
         {
             skipped.Game++;
             return null;
@@ -206,14 +186,10 @@ public sealed class GammaClient(
             if (!ev.TryGetProperty("markets", out var markets) || markets.ValueKind != JsonValueKind.Array)
                 continue;
 
-            // Tags live on the event, not the market.
-            var leagues = EventTags(ev);
+            var eventTags = EventTags(ev);
 
             foreach (var m in markets.EnumerateArray())
-            {
-                var outcome = Map(m, leagues, now, skipped);
-                if (outcome is not null) results.Add(outcome);
-            }
+                if (Map(m, eventTags, now, skipped) is { } market) results.Add(market);
         }
 
         return page.GetArrayLength();
@@ -232,10 +208,7 @@ public sealed class GammaClient(
 
         for (var offset = 0; offset < 2000; offset += 100)
         {
-            var url = $"{_opt.GammaUrl}/events?tag_id={_opt.EsportsTagId}&related_tags=true&closed=false" +
-                      $"&limit=100&offset={offset}&order=startDate&ascending=false";
-
-            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var response = await http.GetAsync(EventsUrl(offset), HttpCompletionOption.ResponseHeadersRead, ct);
             response.EnsureSuccessStatusCode();
             await using var stream = await response.Content.ReadAsStreamAsync(ct);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
@@ -281,16 +254,15 @@ public sealed class GammaClient(
         {
             var outs = JsonArrayOfStrings(m, "outcomes");
             var tokens = JsonArrayOfStrings(m, "clobTokenIds");
-            var cid = Str(m, "conditionId");
-            if (string.IsNullOrEmpty(cid) || outs.Count != 2 || tokens.Count != 2) continue;
+            if (string.IsNullOrEmpty(Str(m, "conditionId")) || outs.Count != 2 || tokens.Count != 2) continue;
 
             var open = Bool(m, "closed") != true && Bool(m, "active") != false
                        && Bool(m, "enableOrderBook") != false && Bool(m, "acceptingOrders") != false;
-            gamesOut.Add(new SeriesGame(cid, Str(m, "question") ?? "", outs, tokens,
+            gamesOut.Add(new SeriesGame(Str(m, "question") ?? "", outs, tokens,
                 Bool(m, "negRisk") ?? false, open, StartTime(m) ?? start.Value));
         }
 
-        return new EsportsSeries(Str(ev, "id") ?? conditionId, title, game, start.Value, conditionId, teams, gamesOut);
+        return new EsportsSeries(title, game, start.Value, conditionId, teams, gamesOut);
     }
 
     /// <summary>gameStartTime ("2026-12-19 17:15:00+00"), else startTime.</summary>

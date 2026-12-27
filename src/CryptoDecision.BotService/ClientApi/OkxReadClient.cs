@@ -3,11 +3,9 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using CryptoDecision.BotService.Exchanges;
 
 namespace CryptoDecision.BotService.ClientApi;
-
-/// <summary>The customer's OKX credentials, decrypted, for one call.</summary>
-public sealed record OkxCreds(string ApiKey, string Secret, string Passphrase);
 
 /// <summary>A parsed OKX reply, or the reason there isn't one.</summary>
 public sealed record OkxReadResult(bool Ok, JsonElement Data, string? Code, string? Error);
@@ -23,7 +21,7 @@ public sealed class OkxReadClient(
     public const string HttpClientName = "okx-client-api";
 
     /// <summary>Signed GET. Returns the <c>data</c> element on success.</summary>
-    public async Task<OkxReadResult> GetAsync(OkxCreds creds, string path, CancellationToken ct)
+    public async Task<OkxReadResult> GetAsync(OkxCredentials creds, string path, CancellationToken ct)
     {
         var http = factory.CreateClient(HttpClientName);
 
@@ -77,7 +75,7 @@ public sealed class OkxReadClient(
     }
 
     /// <summary>Distinct messages for the OKX errors a customer can fix.</summary>
-    public static string Friendly(string? code, string? msg) => code switch
+    private static string Friendly(string? code, string? msg) => code switch
     {
         "50110" => $"This server's IP is not on the key's whitelist. Add it on the OKX API "
                  + $"page and try again. (OKX said: {msg})",
@@ -99,7 +97,7 @@ public sealed class OkxReadClient(
     /// netted), not the bot's <c>pnl_usd</c>, to match the customer's statement.
     /// </summary>
     public async Task<ClosedPositionsResult> GetClosedPositionsAsync(
-        OkxCreds creds, int limit, string? instId, CancellationToken ct)
+        OkxCredentials creds, int limit, string? instId, CancellationToken ct)
     {
         // Filtered at OKX so the row limit is spent on the traded pair.
         var query = $"/api/v5/account/positions-history?instType=SWAP&limit={limit}"
@@ -155,7 +153,7 @@ public sealed class OkxReadClient(
     }
 
     /// <summary>Spendable USDT + USDC, so a customer funded in either sees a balance.</summary>
-    public async Task<decimal?> GetAvailableUsdAsync(OkxCreds creds, CancellationToken ct)
+    public async Task<decimal?> GetAvailableUsdAsync(OkxCredentials creds, CancellationToken ct)
     {
         var res = await GetAsync(creds, "/api/v5/account/balance", ct);
         if (!res.Ok || res.Data.ValueKind != JsonValueKind.Array || res.Data.GetArrayLength() == 0)

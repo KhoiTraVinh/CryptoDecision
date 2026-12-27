@@ -350,7 +350,7 @@ services:
       dockerfile: CryptoDecision.PolymarketService/Dockerfile
     container_name: polymarket
     logging: *default-logging
-    # Gamma football pages are 6-8 MB of JSON; 256m silently OOMed mid-scan. ~277 MB steady.
+    # Gamma event pages are 6-8 MB of JSON; 256m silently OOMed mid-scan. ~277 MB steady.
     mem_limit: 1g
     environment:
       DOTNET_ENVIRONMENT:          Production
@@ -432,8 +432,6 @@ services:
       # Ask nam duoi san nghia la map DA KET THUC, gia chua kip settle -> khong dat lenh.
       Polymarket__ArmAboveAsk:          "${POLY_ARM_ABOVE_ASK:-0}"
       Polymarket__ArmAboveAskByGameCsv: "${POLY_ARM_MIN_BY_GAME:-}"
-
-      # Bong da: muc gia tach rieng, khong bao gio dung chung voi esports.
 
       # Contract ky lenh (EIP-712 verifyingContract). Mac dinh = clob-client 5.8.1.
       # Polymarket dang chuyen sang rails pUSD voi contract moi; de o day de doi

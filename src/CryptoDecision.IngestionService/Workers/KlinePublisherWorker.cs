@@ -1,6 +1,7 @@
 using CryptoDecision.IngestionService.Channels;
 using CryptoDecision.IngestionService.Kafka;
 using CryptoDecision.IngestionService.Models;
+using CryptoDecision.IngestionService.Serialization;
 
 namespace CryptoDecision.IngestionService.Workers;
 
@@ -27,7 +28,8 @@ public sealed class KlinePublisherWorker(
 
             var topic = $"binance.kline.1m.{kline.Symbol.ToLowerInvariant()}";
 
-            await producer.PublishAsync(topic, key: kline.Symbol, batch, stoppingToken);
+            await producer.PublishAsync(
+                topic, key: kline.Symbol, batch, KafkaProducerJsonContext.Default.KlineBatch, stoppingToken);
 
             logger.LogInformation(
                 "Published closed kline {Symbol} O={Open} H={High} L={Low} C={Close} V={Volume}",

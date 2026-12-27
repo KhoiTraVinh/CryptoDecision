@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Text;
 using Confluent.Kafka;
 using Microsoft.Extensions.Options;
 
@@ -16,21 +14,18 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
     private readonly ILogger _logger;
     private readonly string[] _topics;
     private readonly ConsumerSettings _settings;
-    private readonly ActivitySource _activitySource;
     private readonly IMessageDeserializer<TMessage> _deserializer;
 
     protected KafkaConsumerBase(
         IOptions<ConsumerSettings> settings,
-        ActivitySource activitySource,
         IMessageDeserializer<TMessage> deserializer,
         string[] topics,
         ILogger logger)
     {
-        _settings       = settings.Value;
-        _activitySource = activitySource;
-        _deserializer   = deserializer;
-        _topics         = topics;
-        _logger         = logger;
+        _settings     = settings.Value;
+        _deserializer = deserializer;
+        _topics       = topics;
+        _logger       = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -76,20 +71,6 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
                 cr = consumer.Consume(TimeSpan.FromMilliseconds(500));
                 if (cr is null) continue;
 
-                ActivityContext parentCtx = default;
-                if (cr.Message.Headers?.TryGetLastBytes("traceparent", out var tpBytes) == true)
-                {
-                    var tpValue = Encoding.UTF8.GetString(tpBytes);
-                    ActivityContext.TryParse(tpValue, null, out parentCtx);
-                }
-
-                using var activity = _activitySource.StartActivity(
-                    $"kafka.consume {cr.Topic}", ActivityKind.Consumer, parentCtx);
-                activity?.SetTag("messaging.system", "kafka");
-                activity?.SetTag("messaging.kafka.topic", cr.Topic);
-                activity?.SetTag("messaging.kafka.partition", cr.Partition.Value);
-                activity?.SetTag("messaging.kafka.offset", cr.Offset.Value);
-
                 var message = _deserializer.Deserialize(cr.Message.Value);
 
                 if (message is null)
@@ -106,7 +87,7 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
                     continue;
                 }
 
-                await ProcessAsync(message, cr.Topic, stoppingToken);
+                await ProcessAsync(message, stoppingToken);
 
                 consumer.Commit(cr);
                 backoff  = TimeSpan.FromSeconds(1);
@@ -191,7 +172,7 @@ public abstract class KafkaConsumerBase<TMessage> : BackgroundService
         _logger.LogInformation("{Consumer} closed", GetType().Name);
     }
 
-    protected abstract Task ProcessAsync(TMessage message, string topic, CancellationToken ct);
+    protected abstract Task ProcessAsync(TMessage message, CancellationToken ct);
 
     private static TimeSpan Cap(TimeSpan t) =>
         t > TimeSpan.FromSeconds(60) ? TimeSpan.FromSeconds(60) : t;

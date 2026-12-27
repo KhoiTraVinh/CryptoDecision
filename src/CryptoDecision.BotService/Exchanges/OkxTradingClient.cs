@@ -1,12 +1,12 @@
+using System.Text.Json;
+
 namespace CryptoDecision.BotService.Exchanges;
 
 /// <summary>What an order did, read back from OKX. Sizes are contracts; fee is unsigned.</summary>
 public sealed record OkxFill(
-    string   OrdId,
     decimal  FilledContracts,
     decimal  AveragePrice,
     decimal  FeeAbs,
-    string?  FeeCcy,
     bool     FullyFilled
 );
 
@@ -93,7 +93,7 @@ public sealed class OkxTradingClient(
 
             if (side is not null) payload["posSide"] = side;
 
-            await client.PostPrivateAsync<OkxLeverageAck>("/api/v5/account/set-leverage", payload, ct);
+            await client.PostPrivateAsync<JsonElement>("/api/v5/account/set-leverage", payload, ct);
         }
 
         lock (_leverageSet)
@@ -143,6 +143,9 @@ public sealed class OkxTradingClient(
             : history.FirstOrDefault();
     }
 
+    /// <summary>Our own id, so a timed-out placement can be looked up instead of re-sent blind.</summary>
+    private static string NewClientOrderId() => "cd" + Guid.NewGuid().ToString("N")[..24];
+
     /// <summary>
     /// Places a market order and returns its id. <paramref name="side"/> is the order's
     /// direction; <paramref name="positionSide"/> is null in net mode.
@@ -151,8 +154,7 @@ public sealed class OkxTradingClient(
         string instId, string side, string? positionSide, decimal contracts, bool reduceOnly,
         CancellationToken ct)
     {
-        // Our own id lets a timed-out placement be looked up instead of re-sent blind.
-        var clientOrderId = "cd" + Guid.NewGuid().ToString("N")[..24];
+        var clientOrderId = NewClientOrderId();
 
         // A dictionary because posSide must be absent in net mode, not null.
         var payload = new Dictionary<string, object>
@@ -205,9 +207,9 @@ public sealed class OkxTradingClient(
     /// <summary>Rests a post-only limit order: a maker fill or no order at all.</summary>
     public async Task<PostOnlyPlacement> PlaceSwapPostOnlyOrderAsync(
         string instId, string side, string? positionSide, decimal contracts,
-        decimal limitPrice, bool reduceOnly, CancellationToken ct)
+        decimal limitPrice, CancellationToken ct)
     {
-        var clientOrderId = "cd" + Guid.NewGuid().ToString("N")[..24];
+        var clientOrderId = NewClientOrderId();
 
         var payload = new Dictionary<string, object>
         {
@@ -220,8 +222,7 @@ public sealed class OkxTradingClient(
             ["clOrdId"] = clientOrderId,
         };
 
-        if (positionSide is not null) payload["posSide"]    = positionSide;
-        if (reduceOnly)               payload["reduceOnly"] = true;
+        if (positionSide is not null) payload["posSide"] = positionSide;
 
         List<OkxOrderAck> acks;
         try
@@ -273,6 +274,32 @@ public sealed class OkxTradingClient(
     public async Task<OkxFill?> WaitForRestingFillAsync(
         string instId, string ordId, int attempts, int delayMs, CancellationToken ct)
     {
+        var detail = await SettleAsync(instId, ordId, attempts, delayMs, ct);
+        var fill   = ReadFill(instId, ordId, detail);
+
+        if (fill is null)
+            log.LogInformation(
+                "[OKX] Resting order {OrdId} on {InstId} ended '{State}' with nothing filled. " +
+                "No position was opened.", ordId, instId, detail.State);
+
+        return fill;
+    }
+
+    /// <summary>Polls an order until terminal, cancelling any remainder, and reports the fill.</summary>
+    public async Task<OkxFill> WaitForFillAsync(string instId, string ordId, CancellationToken ct)
+    {
+        var detail = await SettleAsync(instId, ordId, opts.FillPollAttempts, opts.FillPollDelayMs, ct);
+
+        return ReadFill(instId, ordId, detail)
+            ?? throw new OkxApiException("NOT_FILLED",
+                $"OKX order {ordId} on {instId} ended '{detail.State}' with nothing filled " +
+                $"(accFillSz='{detail.AccFillSzRaw}', avgPx='{detail.AvgPxRaw}').");
+    }
+
+    /// <summary>Polls an order, cancels it if it is still working, and returns its final state.</summary>
+    private async Task<OkxOrderDetail> SettleAsync(
+        string instId, string ordId, int attempts, int delayMs, CancellationToken ct)
+    {
         OkxOrderDetail? detail = null;
         var polls = Math.Max(1, attempts);
 
@@ -289,87 +316,29 @@ public sealed class OkxTradingClient(
 
         if (detail is null)
             throw new OkxApiException("ORDER_NOT_FOUND",
-                $"OKX order {ordId} on {instId} could not be read back. Check the exchange: " +
-                "the order may be resting and unmanaged.");
-
-        if (!detail.IsTerminal)
-        {
-            // An unwatched order could fill into a position with no stop.
-            await TryCancelAsync(instId, ordId, ct);
-
-            // Re-read: cancelling is what settles accFillSz on a partial fill.
-            detail = await ReadOrderAsync(instId, ordId, ct) ?? detail;
-        }
-
-        var filled = detail.FilledSize;
-        var price  = detail.AverageFillPrice ?? 0m;
-
-        if (filled <= 0m || price <= 0m)
-        {
-            log.LogInformation(
-                "[OKX] Resting order {OrdId} on {InstId} ended '{State}' with nothing filled. " +
-                "No position was opened.", ordId, instId, detail.State);
-
-            return null;
-        }
-
-        var requested = OkxNum.Parse(detail.SzRaw);
-
-        if (requested > 0m && filled < requested)
-            log.LogWarning(
-                "[OKX] Resting order {OrdId} on {InstId} filled {Filled} of {Requested} contracts " +
-                "before being cancelled.", ordId, instId, filled, requested);
-
-        return new OkxFill(
-            OrdId:           ordId,
-            FilledContracts: filled,
-            AveragePrice:    price,
-            FeeAbs:          detail.FeeAbs,
-            FeeCcy:          detail.FeeCcy,
-            FullyFilled:     requested <= 0m || filled >= requested);
-    }
-
-    /// <summary>Polls an order until terminal, cancelling any remainder, and reports the fill.</summary>
-    public async Task<OkxFill> WaitForFillAsync(string instId, string ordId, CancellationToken ct)
-    {
-        var attempts = Math.Max(1, opts.FillPollAttempts);
-        OkxOrderDetail? detail = null;
-
-        for (var attempt = 1; attempt <= attempts; attempt++)
-        {
-            detail = await ReadOrderAsync(instId, ordId, ct);
-
-            if (detail is not null && detail.IsTerminal)
-                break;
-
-            if (attempt < attempts)
-                await Task.Delay(Math.Max(50, opts.FillPollDelayMs), ct);
-        }
-
-        if (detail is null)
-            throw new OkxApiException("ORDER_NOT_FOUND",
                 $"OKX order {ordId} on {instId} could not be read back after placement. " +
                 "Check the exchange: the order may be live and unmanaged.");
 
-        if (!detail.IsTerminal)
-        {
-            log.LogWarning(
-                "[OKX] Order {OrdId} on {InstId} still {State} after {Attempts} polls — cancelling the remainder.",
-                ordId, instId, detail.State, attempts);
+        if (detail.IsTerminal) return detail;
 
-            await TryCancelAsync(instId, ordId, ct);
+        log.LogInformation(
+            "[OKX] Order {OrdId} on {InstId} still {State} after {Attempts} polls — cancelling the remainder.",
+            ordId, instId, detail.State, polls);
 
-            // Re-read: cancelling is what settles accFillSz on a partial fill.
-            detail = await ReadOrderAsync(instId, ordId, ct) ?? detail;
-        }
+        // An unwatched order could fill into a position with no stop.
+        await TryCancelAsync(instId, ordId, ct);
 
+        // Re-read: cancelling is what settles accFillSz on a partial fill.
+        return await ReadOrderAsync(instId, ordId, ct) ?? detail;
+    }
+
+    /// <summary>The fill a settled order carries, or null when nothing filled.</summary>
+    private OkxFill? ReadFill(string instId, string ordId, OkxOrderDetail detail)
+    {
         var filled = detail.FilledSize;
         var price  = detail.AverageFillPrice ?? 0m;
 
-        if (filled <= 0m || price <= 0m)
-            throw new OkxApiException("NOT_FILLED",
-                $"OKX order {ordId} on {instId} ended '{detail.State}' with nothing filled " +
-                $"(accFillSz='{detail.AccFillSzRaw}', avgPx='{detail.AvgPxRaw}').");
+        if (filled <= 0m || price <= 0m) return null;
 
         var requested = OkxNum.Parse(detail.SzRaw);
         var complete  = requested <= 0m || filled >= requested;
@@ -380,11 +349,9 @@ public sealed class OkxTradingClient(
                 ordId, instId, filled, requested);
 
         return new OkxFill(
-            OrdId:           ordId,
             FilledContracts: filled,
             AveragePrice:    price,
             FeeAbs:          detail.FeeAbs,
-            FeeCcy:          detail.FeeCcy,
             FullyFilled:     complete);
     }
 
@@ -417,10 +384,10 @@ public sealed class OkxTradingClient(
     /// Both legs fill at market (ordPx -1): a limit stop may never fill in a fast move.
     /// </summary>
     public async Task<string> PlaceOcoExitAsync(
-        string instId, string? positionSide, decimal contracts,
+        string instId, string positionSide, decimal contracts,
         decimal takeProfitTrigger, decimal stopLossTrigger, CancellationToken ct)
     {
-        var clientOrderId = "cd" + Guid.NewGuid().ToString("N")[..24];
+        var clientOrderId = NewClientOrderId();
 
         var exitSide = positionSide switch
         {
@@ -447,7 +414,7 @@ public sealed class OkxTradingClient(
         };
 
         var config = await GetAccountConfigAsync(ct);
-        if (config.IsHedgeMode) payload["posSide"] = positionSide!;
+        if (config.IsHedgeMode) payload["posSide"] = positionSide;
 
         var acks = await client.PostPrivateAsync<OkxAlgoAck>("/api/v5/trade/order-algo", payload, ct);
 
@@ -514,15 +481,7 @@ public sealed class OkxTradingClient(
         }
     }
 
-    /// <summary>Last traded price, or null when the ticker is unavailable.</summary>
-    public async Task<decimal?> GetLastPriceAsync(string instId, CancellationToken ct)
-    {
-        var tickers = await client.GetPublicAsync<OkxTicker>(
-            $"/api/v5/market/ticker?instId={instId}", ct);
-        return tickers.FirstOrDefault()?.Last;
-    }
-
-    /// <summary>Top of book, or null when there is no ticker.</summary>
+    /// <summary>Last price and top of book, or null when there is no ticker.</summary>
     public async Task<OkxTicker?> GetQuoteAsync(string instId, CancellationToken ct)
     {
         var tickers = await client.GetPublicAsync<OkxTicker>(

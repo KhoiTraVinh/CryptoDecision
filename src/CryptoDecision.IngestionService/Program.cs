@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using CryptoDecision.IngestionService.Binance;
 using CryptoDecision.IngestionService.Bybit;
 using CryptoDecision.IngestionService.Bitget;
@@ -22,10 +21,7 @@ try
 
     builder.Services.AddSerilog((services, cfg) =>
         cfg.ReadFrom.Configuration(builder.Configuration)
-           .ReadFrom.Services(services)
-           .Enrich.FromLogContext()
-           .Enrich.WithMachineName()
-           .Enrich.WithEnvironmentName());
+           .ReadFrom.Services(services));
 
     builder.Services.Configure<CoinbaseSettings>(
         builder.Configuration.GetSection(CoinbaseSettings.Section));
@@ -37,6 +33,8 @@ try
         builder.Configuration.GetSection(KafkaProducerSettings.Section));
     builder.Services.Configure<MarketSubscriptionSettings>(
         builder.Configuration.GetSection(MarketSubscriptionSettings.Section));
+    builder.Services.Configure<BatchSettings>(
+        builder.Configuration.GetSection(BatchSettings.Section));
 
     // Fail at startup rather than run healthy with nothing subscribed.
     var subscription = builder.Configuration
@@ -44,25 +42,13 @@ try
         .Get<MarketSubscriptionSettings>() ?? new MarketSubscriptionSettings();
     subscription.Validate();
     Log.Information("Market subscription: {Pairs}", string.Join(", ", subscription.Pairs));
-    builder.Services.Configure<BatchSettings>(
-        builder.Configuration.GetSection(BatchSettings.Section));
 
     builder.Services.AddSingleton<TradeChannel>();
     builder.Services.AddSingleton<KlineChannel>();
     builder.Services.AddSingleton<OkxTradeChannel>();
     builder.Services.AddSingleton<BybitTradeChannel>();
 
-    builder.Services.AddSingleton(new ActivitySource("CryptoDecision.Ingestion"));
     builder.Services.AddSingleton<FeedLiveness>();
-
-    builder.Services.AddSingleton<IngestionMetrics>(sp =>
-    {
-        var m = new IngestionMetrics();
-        m.RegisterChannelDepth("trades", () => sp.GetRequiredService<TradeChannel>().PendingCount);
-        m.RegisterChannelDepth("klines", () => sp.GetRequiredService<KlineChannel>().PendingCount);
-        return m;
-    });
-
     builder.Services.AddSingleton<KafkaProducerService>();
 
     builder.Services.AddSingleton<BinanceNormalizer>();

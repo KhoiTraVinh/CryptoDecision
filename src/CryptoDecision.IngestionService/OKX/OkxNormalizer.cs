@@ -1,6 +1,5 @@
 using System.Globalization;
 using CryptoDecision.IngestionService.Models;
-using CryptoDecision.IngestionService.Normalization;
 using CryptoDecision.IngestionService.OKX.Models;
 
 namespace CryptoDecision.IngestionService.OKX;
@@ -9,7 +8,7 @@ namespace CryptoDecision.IngestionService.OKX;
 /// OKX v5 trade to <see cref="Trade"/>. "BTC-USDT" becomes "BTCUSDT"; taker "sell" means
 /// the buyer was the maker.
 /// </summary>
-public sealed class OkxNormalizer : ITradeNormalizer<OkxTrade>
+public sealed class OkxNormalizer
 {
     public Trade Normalize(OkxTrade t)
     {

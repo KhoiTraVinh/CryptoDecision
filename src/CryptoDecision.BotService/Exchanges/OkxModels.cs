@@ -55,7 +55,7 @@ public sealed record OkxInstrument(
         : !string.IsNullOrWhiteSpace(SettleCcy) ? SettleCcy!
         : InstId.Split('-') is { Length: > 1 } parts ? parts[1] : "USDT";
 
-    /// <summary>Base units per contract (0.01 BTC for BTC-USDT-SWAP); 1 for spot.</summary>
+    /// <summary>Base units per contract (0.01 BTC for BTC-USDT-SWAP).</summary>
     public decimal ContractValue => OkxNum.Parse(CtValRaw) is var v && v > 0m ? v : 1m;
 }
 
@@ -75,21 +75,10 @@ public sealed record OkxAccountConfig(
         && Permissions.Split(',').Any(p => p.Trim().Equals("trade", StringComparison.OrdinalIgnoreCase));
 }
 
-/// <summary>What set-leverage echoes back.</summary>
-public sealed record OkxLeverageAck(
-    [property: JsonPropertyName("instId")]  string? InstId,
-    [property: JsonPropertyName("lever")]   string? LeverRaw,
-    [property: JsonPropertyName("mgnMode")] string? MarginMode,
-    [property: JsonPropertyName("posSide")] string? PosSide
-);
-
 /// <summary>An open position as the exchange sees it: the source of truth.</summary>
 public sealed record OkxPosition(
-    [property: JsonPropertyName("instId")]  string? InstId,
     [property: JsonPropertyName("posSide")] string? PosSide,
-    [property: JsonPropertyName("pos")]     string? PosRaw,
-    [property: JsonPropertyName("avgPx")]   string? AvgPxRaw,
-    [property: JsonPropertyName("lever")]   string? LeverRaw
+    [property: JsonPropertyName("pos")]     string? PosRaw
 )
 {
     /// <summary>Signed contract count: positive long, negative short, zero flat.</summary>
@@ -100,10 +89,9 @@ public sealed record OkxPosition(
 
 /// <summary>Order acknowledgement. <see cref="SCode"/> is the per-order result, independent of the envelope.</summary>
 public sealed record OkxOrderAck(
-    [property: JsonPropertyName("ordId")]   string? OrdId,
-    [property: JsonPropertyName("clOrdId")] string? ClOrdId,
-    [property: JsonPropertyName("sCode")]   string? SCode,
-    [property: JsonPropertyName("sMsg")]    string? SMsg
+    [property: JsonPropertyName("ordId")] string? OrdId,
+    [property: JsonPropertyName("sCode")] string? SCode,
+    [property: JsonPropertyName("sMsg")]  string? SMsg
 )
 {
     public bool Accepted => SCode is null or "" or "0";
@@ -111,15 +99,11 @@ public sealed record OkxOrderAck(
 
 /// <summary>An order as the exchange sees it: the only trustworthy fill price and fee.</summary>
 public sealed record OkxOrderDetail(
-    [property: JsonPropertyName("ordId")]     string? OrdId,
-    [property: JsonPropertyName("instId")]    string? InstId,
-    [property: JsonPropertyName("side")]      string? Side,
     [property: JsonPropertyName("state")]     string? State,
     [property: JsonPropertyName("sz")]        string? SzRaw,
     [property: JsonPropertyName("accFillSz")] string? AccFillSzRaw,
     [property: JsonPropertyName("avgPx")]     string? AvgPxRaw,
-    [property: JsonPropertyName("fee")]       string? FeeRaw,
-    [property: JsonPropertyName("feeCcy")]    string? FeeCcy
+    [property: JsonPropertyName("fee")]       string? FeeRaw
 )
 {
     /// <summary>Contracts filled so far.</summary>
@@ -131,17 +115,17 @@ public sealed record OkxOrderDetail(
     /// <summary>OKX reports fees negative; unsigned so no caller credits itself a fee.</summary>
     public decimal FeeAbs => Math.Abs(OkxNum.Parse(FeeRaw));
 
-    public bool IsFilled    => string.Equals(State, "filled",   StringComparison.OrdinalIgnoreCase);
-    public bool IsCanceled  => string.Equals(State, "canceled", StringComparison.OrdinalIgnoreCase);
-    public bool IsTerminal  => IsFilled || IsCanceled;
+    /// <summary>Filled or cancelled: nothing more will happen to it.</summary>
+    public bool IsTerminal =>
+        string.Equals(State, "filled", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(State, "canceled", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>Algo order acknowledgement; same per-entry sCode rule as <see cref="OkxOrderAck"/>.</summary>
 public sealed record OkxAlgoAck(
-    [property: JsonPropertyName("algoId")]  string? AlgoId,
-    [property: JsonPropertyName("clOrdId")] string? ClOrdId,
-    [property: JsonPropertyName("sCode")]   string? SCode,
-    [property: JsonPropertyName("sMsg")]    string? SMsg
+    [property: JsonPropertyName("algoId")] string? AlgoId,
+    [property: JsonPropertyName("sCode")]  string? SCode,
+    [property: JsonPropertyName("sMsg")]   string? SMsg
 )
 {
     public bool Accepted => SCode is null or "" or "0";
@@ -149,10 +133,8 @@ public sealed record OkxAlgoAck(
 
 /// <summary>An OCO order. Once <c>effective</c>, <see cref="OrdId"/> names the order carrying the fill.</summary>
 public sealed record OkxAlgoOrder(
-    [property: JsonPropertyName("algoId")] string? AlgoId,
-    [property: JsonPropertyName("instId")] string? InstId,
-    [property: JsonPropertyName("ordId")]  string? OrdId,
-    [property: JsonPropertyName("state")]  string? State
+    [property: JsonPropertyName("ordId")] string? OrdId,
+    [property: JsonPropertyName("state")] string? State
 )
 {
     public bool HasTriggered =>
@@ -167,7 +149,6 @@ public sealed record OkxAlgoOrder(
 
 /// <summary>A closed position from positions-history; RealisedPnl includes fees, funding and liquidation.</summary>
 public sealed record OkxPositionHistory(
-    [property: JsonPropertyName("instId")]      string? InstId,
     [property: JsonPropertyName("posSide")]     string? PosSide,
     [property: JsonPropertyName("realizedPnl")] string? RealisedPnlRaw,
     [property: JsonPropertyName("closeAvgPx")]  string? CloseAvgPxRaw,
@@ -193,10 +174,9 @@ public sealed record OkxPositionHistory(
 }
 
 public sealed record OkxTicker(
-    [property: JsonPropertyName("instId")] string? InstId,
-    [property: JsonPropertyName("last")]   string? LastRaw,
-    [property: JsonPropertyName("bidPx")]  string? BidRaw,
-    [property: JsonPropertyName("askPx")]  string? AskRaw
+    [property: JsonPropertyName("last")]  string? LastRaw,
+    [property: JsonPropertyName("bidPx")] string? BidRaw,
+    [property: JsonPropertyName("askPx")] string? AskRaw
 )
 {
     public decimal? Last => OkxNum.ParseOrNull(LastRaw);
@@ -212,9 +192,8 @@ public sealed record OkxBalanceResponse(
 );
 
 public sealed record OkxBalanceDetail(
-    [property: JsonPropertyName("ccy")]     string? Ccy,
-    [property: JsonPropertyName("availBal")] string? AvailBalRaw,
-    [property: JsonPropertyName("eq")]      string? EqRaw
+    [property: JsonPropertyName("ccy")]      string? Ccy,
+    [property: JsonPropertyName("availBal")] string? AvailBalRaw
 )
 {
     /// <summary>Free balance a new order can commit.</summary>

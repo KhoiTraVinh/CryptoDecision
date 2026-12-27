@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 
 namespace CryptoDecision.BotService.Exchanges;
 
-/// <summary>Internal symbols (BTCUSDT) to OKX instrument ids (BTC-USDT, BTC-USDT-SWAP).</summary>
+/// <summary>Internal symbols (BTCUSDT) to OKX instrument ids (BTC-USDT-SWAP).</summary>
 public static class OkxSymbols
 {
     // Splitting needs known quotes; longest first so USDT is not read as USD.
@@ -11,8 +11,8 @@ public static class OkxSymbols
 
     private const string SwapSuffix = "-SWAP";
 
-    /// <summary>Convert an internal symbol (BTCUSDT) to a spot instrument id (BTC-USDT).</summary>
-    public static string ToSpotInstId(string symbol)
+    /// <summary>Convert an internal symbol (BTCUSDT) to the traded perp id (BTC-USDT-SWAP).</summary>
+    public static string ToSwapInstId(string symbol)
     {
         var s = (symbol ?? "").Trim().ToUpperInvariant();
 
@@ -20,30 +20,20 @@ public static class OkxSymbols
             throw new ArgumentException("Symbol is empty.", nameof(symbol));
 
         if (s.EndsWith(SwapSuffix, StringComparison.Ordinal))
-            s = s[..^SwapSuffix.Length];
+            return s;
 
         if (s.Contains('-'))
-            return s;
+            return s + SwapSuffix;
 
         foreach (var quote in QuoteCurrencies)
             if (s.Length > quote.Length && s.EndsWith(quote, StringComparison.Ordinal))
-                return $"{s[..^quote.Length]}-{quote}";
+                return $"{s[..^quote.Length]}-{quote}{SwapSuffix}";
 
         throw new ArgumentException(
             $"Cannot split '{s}' into an OKX instrument id: its quote currency is not one of " +
             $"{string.Join(", ", QuoteCurrencies)}. Add it to OkxSymbols or configure the " +
             "symbol as 'BASE-QUOTE' directly.",
             nameof(symbol));
-    }
-
-    /// <summary>Convert an internal symbol (BTCUSDT) to the traded perp id (BTC-USDT-SWAP).</summary>
-    public static string ToSwapInstId(string symbol)
-    {
-        var s = (symbol ?? "").Trim().ToUpperInvariant();
-
-        return s.EndsWith(SwapSuffix, StringComparison.Ordinal)
-            ? s
-            : ToSpotInstId(s) + SwapSuffix;
     }
 }
 
