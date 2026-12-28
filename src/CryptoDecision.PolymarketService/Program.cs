@@ -36,6 +36,7 @@ try
 
     builder.Services.AddHostedService<EsportsEntryWorker>();
     builder.Services.AddHostedService<FavouriteLadderWorker>();
+    builder.Services.AddHostedService<FootballTrialWorker>();
 
     await builder.Build().RunAsync();
     return 0;

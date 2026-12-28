@@ -414,6 +414,9 @@ services:
       Polymarket__LadderRungsCsv:       "${POLY_LADDER_RUNGS:-0.25:5,0.20:5,0.15:6,0.10:10,0.05:20}"
       Polymarket__LadderTakeProfitCsv:  "${POLY_LADDER_TP:-0.80:0.2,0.85:0.2,0.90:0.2,0.95:0.2}"
       Polymarket__LadderMaxOpenUsd:     "${POLY_LADDER_MAX_OPEN_USD:-60}"
+      # Football paper trial: logs only, cannot place orders. Empty tag = off.
+      Polymarket__FootballTag:     "${POLY_FOOTBALL_TAG-ucl}"
+      Polymarket__FootballMaxPrice: "${POLY_FOOTBALL_MAX_PRICE:-0.20}"
       Polymarket__ScanIntervalSeconds: "${POLY_SCAN_SECONDS:-5}"
       # Chu ky dong bo voi san (lenh mo, vi the, dat lai lenh, CHOT LOI). Mac dinh 300s.
       # Chot loi chi chay trong luc dong bo, nen day la do tre toi da de dat lenh ban.

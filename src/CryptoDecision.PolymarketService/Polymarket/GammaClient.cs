@@ -265,6 +265,68 @@ public sealed class GammaClient(
         return new EsportsSeries(title, game, start.Value, conditionId, teams, gamesOut);
     }
 
+    /// <summary>
+    /// Matches tagged <paramref name="tag"/> that started between <paramref name="from"/> and
+    /// <paramref name="to"/>, open or closed. Throws on a failed page.
+    /// </summary>
+    public async Task<IReadOnlyList<FootballMatch>> FetchFootballAsync(
+        string tag, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
+    {
+        var found = new List<FootballMatch>();
+        if (from >= to) return found;
+
+        static string Iso(DateTimeOffset d) => d.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        for (var offset = 0; offset < 5000; offset += 100)
+        {
+            using var response = await http.GetAsync(
+                $"{_opt.GammaUrl}/events?tag_slug={Uri.EscapeDataString(tag)}&limit=100&offset={offset}" +
+                $"&order=startTime&ascending=true&start_time_min={Iso(from)}&start_time_max={Iso(to)}",
+                HttpCompletionOption.ResponseHeadersRead, ct);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+                throw new InvalidOperationException("Gamma /events did not return an array");
+
+            foreach (var ev in doc.RootElement.EnumerateArray())
+                if (MapFootball(ev) is { } m && m.Start <= to) found.Add(m);
+
+            if (doc.RootElement.GetArrayLength() < 100) break;
+        }
+
+        return found;
+    }
+
+    private static FootballMatch? MapFootball(JsonElement ev)
+    {
+        if (!ev.TryGetProperty("markets", out var markets) || markets.ValueKind != JsonValueKind.Array) return null;
+
+        var teams = new List<FootballTeam>();
+        var resolved = true;
+        DateTimeOffset? start = null;
+        foreach (var m in markets.EnumerateArray().Where(m => Str(m, "sportsMarketType") == "moneyline"))
+        {
+            var name = Str(m, "groupItemTitle") ?? "";
+            if (name.StartsWith("Draw", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var tokens = JsonArrayOfStrings(m, "clobTokenIds");
+            var prices = JsonArrayOfStrings(m, "outcomePrices");
+            var outcomes = JsonArrayOfStrings(m, "outcomes");
+            if (tokens.Count != 2 || outcomes.Count != 2 || !outcomes[0].Equals("Yes", StringComparison.OrdinalIgnoreCase)) return null;
+
+            start ??= StartTime(m);
+            var fee = m.TryGetProperty("feeSchedule", out var f) && f.ValueKind == JsonValueKind.Object ? Dec(f, "rate") ?? 0m : 0m;
+            var closed = Bool(m, "closed") == true;
+            resolved &= closed;
+            bool? won = !closed || prices.Count != 2 ? null : prices[0] switch { "1" => true, "0" => false, _ => null };
+            teams.Add(new FootballTeam(name, tokens[0], fee, won));
+        }
+
+        return teams.Count == 2 && start is { } s && Str(ev, "id") is { Length: > 0 } id
+            ? new FootballMatch(id, Str(ev, "title") ?? "", s, teams[0], teams[1], resolved)
+            : null;
+    }
+
     /// <summary>gameStartTime ("2026-12-19 17:15:00+00"), else startTime.</summary>
     private static DateTimeOffset? StartTime(JsonElement p)
     {

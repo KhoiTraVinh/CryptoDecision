@@ -30,6 +30,13 @@ public sealed record SeriesGame(
     bool Open,
     DateTimeOffset Start);
 
+/// <summary>One team's "will X win" market; <paramref name="Won"/> is null until resolved, or when refunded. A buyer pays FeeRate x price x (1 - price) a share.</summary>
+public sealed record FootballTeam(string Name, string YesToken, decimal FeeRate, bool? Won);
+
+/// <summary>A football match: a win market per team (the draw market is left out).</summary>
+public sealed record FootballMatch(
+    string Id, string Title, DateTimeOffset Start, FootballTeam Home, FootballTeam Away, bool Resolved);
+
 /// <summary>What the entry rules read of an order book; no ask means nothing is offered.</summary>
 public sealed record OrderBook(decimal? BestAsk);
 

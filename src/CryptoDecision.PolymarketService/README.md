@@ -143,6 +143,16 @@ kết quả tăng đều theo ngưỡng. LoL trong mẫu gần như không có (
 Công tắc riêng `POLY_LADDER_DRY_RUN` (mặc định `true`): chỉ ghi `LADDER WOULD REST`. Bot 1¢ bỏ qua
 lệnh mua ở giá nấc thang và không đặt chốt lời lên vị thế mua trên 1.5¢.
 
+### Theo dõi bóng đá, chỉ ghi log (`FootballTrialWorker`)
+
+Với mỗi trận Cúp C1 (`POLY_FOOTBALL_TAG=ucl`, để rỗng = tắt), ghi lại lệnh mua giả định $1 đội yếu
+**5 phút trước giờ bóng lăn**, chỉ khi giá từ 20¢ trở xuống (`POLY_FOOTBALL_MAX_PRICE`), giữ đến hết
+trận, đã tính phí. Trận đã bắt đầu thì không mua. **Không có công tắc nào để đặt lệnh thật.** Mỗi lần
+khởi động, kết quả từ 12-28 được tính lại từ dữ liệu công khai; xem các dòng `FOOTBALL RESULT` và
+`Football trial total`.
+
+Đo 12-28 trên 141 trận C1: thắng 19 (13,5%), +3,6% tiền mua; gộp 5 giải khác, 682 trận: −4,1%.
+
 ## 2. Cần chuẩn bị gì
 
 | Thứ | Ghi chú |

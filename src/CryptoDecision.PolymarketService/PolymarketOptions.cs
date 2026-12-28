@@ -69,6 +69,18 @@ public sealed class PolymarketOptions
     public bool IsLadderOrderPrice(decimal price) =>
         LadderGames.Count > 0 && LadderRungs.Any(r => Math.Abs(r.Price - price) < 0.0005m);
 
+    // Football trial (FootballTrialWorker): logs only, there is no switch that makes it trade
+
+    /// <summary>Polymarket tag of the competition to follow, e.g. "ucl"; empty = off.</summary>
+    public string FootballTag { get; set; } = "";
+
+    /// <summary>USD imagined on the weaker team per match, and the most a share may cost (at 0.20, $1 buys 5).</summary>
+    public decimal FootballStakeUsd { get; set; } = 1m;
+    public decimal FootballMaxPrice { get; set; } = 0.20m;
+
+    /// <summary>Matches from this day on count towards the trial's totals.</summary>
+    public DateTimeOffset FootballSince { get; set; } = new(2026, 12, 28, 0, 0, 0, TimeSpan.Zero);
+
     /// <summary>Per-game <see cref="StakeUsd"/>, as <c>"Dota 2=5,LoL=5"</c>.</summary>
     public string StakeByGameCsv { get; set; } = "";
 
@@ -323,6 +335,10 @@ public sealed class PolymarketOptions
         ParseTakeProfit();
         ParseLadder();
         ParsePairs();
+
+        if (FootballMaxPrice is <= 0m or >= 1m || FootballStakeUsd <= 0m)
+            throw new InvalidOperationException(
+                $"Polymarket:FootballMaxPrice {FootballMaxPrice} must be in (0, 1) and FootballStakeUsd {FootballStakeUsd} above 0");
 
         ReArmGames.UnionWith(Items(ReArmGamesCsv));
         RequireKnownGames(nameof(ReArmGamesCsv), ReArmGames);

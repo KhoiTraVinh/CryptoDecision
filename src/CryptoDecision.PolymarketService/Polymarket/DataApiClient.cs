@@ -122,6 +122,27 @@ public sealed class DataApiClient(
         return last.Count < 3 || size <= 0m ? null : last.Sum(t => t.Price * t.Size) / size;
     }
 
+    /// <summary>A token's price as of <paramref name="at"/>; null when there is none or it cannot be read.</summary>
+    public async Task<decimal?> GetPriceAtAsync(string token, DateTimeOffset at, CancellationToken ct)
+    {
+        try
+        {
+            var url = $"{_opt.DataApiUrl}/v2/prices-history?token_id={Uri.EscapeDataString(token)}&as_of={at.ToUnixTimeSeconds()}";
+            using var response = await http.GetAsync(url, ct);
+            response.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            return doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array
+                   && data.GetArrayLength() > 0 && data[0].TryGetProperty("price", out _)
+                ? Dec(data[0], "price")
+                : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            log.LogWarning(ex, "Price read failed");
+            return null;
+        }
+    }
+
     /// <summary>
     /// Shares BOUGHT per token at prices in [<paramref name="minPrice"/>, <paramref name="maxPrice"/>]
     /// over the latest activity page; null when unreadable, so the caller never buys twice.
