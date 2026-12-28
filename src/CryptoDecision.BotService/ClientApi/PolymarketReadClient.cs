@@ -26,14 +26,46 @@ public sealed class PolymarketReadSettings
 
     /// <summary>Day boundary for daily figures; matches the bot's LocalUtcOffsetHours.</summary>
     public int UtcOffsetHours { get; set; } = 7;
+
+    /// <summary>First local day counted: when the 1c bot was switched on. Positions opened earlier are left out.</summary>
+    public DateOnly StatsSince { get; set; } = new(2026, 10, 13);
+
+    /// <summary>The start of <see cref="StatsSince"/> in UTC.</summary>
+    public DateTime StatsSinceUtc => DateTime.SpecifyKind(
+        StatsSince.ToDateTime(TimeOnly.MinValue).AddHours(-UtcOffsetHours), DateTimeKind.Utc);
+
+    public bool HasWallet => System.Text.RegularExpressions.Regex.IsMatch(Wallet, "^0x[0-9a-fA-F]{40}$");
+
+    /// <summary>When the favourite ladder went live; esports buys above 1c before it were other tests.</summary>
+    public DateTimeOffset FavouritesSince { get; set; } = new(2026, 12, 21, 17, 20, 0, TimeSpan.Zero);
 }
 
 public sealed record PolyPosition(
-    string Title, string Outcome, decimal Size, decimal AvgPrice, decimal CurPrice,
+    string Token, DateTime EntryAt, string Title, string Outcome, decimal Size, decimal AvgPrice, decimal CurPrice,
     decimal ValueUsd, decimal PnlUsd);
 
 /// <summary>A closed position: <c>At</c> is its last event (fill, sale or redeem), <c>PnlUsd</c> Polymarket's realised figure.</summary>
-public sealed record PolyClosed(DateTime At, decimal PnlUsd);
+public sealed record PolyClosed(
+    string Token, DateTime At, DateTime EntryAt, string Title, string Outcome,
+    decimal Shares, decimal AvgPrice, decimal PnlUsd)
+{
+    private static readonly string[] Esports = ["Dota 2", "LoL", "Valorant", "Counter-Strike"];
+
+    /// <summary>The esports game named by the title's prefix, or "Other".</summary>
+    public string Game => Esports.FirstOrDefault(g => Title.StartsWith(g, StringComparison.OrdinalIgnoreCase)) ?? "Other";
+
+    /// <summary>
+    /// "1c", "favourites" or "other", from the average price. A token bought both ways counts
+    /// once, as a favourite, because Polymarket keeps one position per token.
+    /// </summary>
+    public string Strategy(DateTimeOffset favouritesSince) =>
+        AvgPrice <= 0.02m ? "1c"
+        : Game != "Other" && EntryAt >= favouritesSince.UtcDateTime ? "favourites"
+        : "other";
+
+    /// <summary>Esports count on the day they were bought (the match day), not the day the ticket was redeemed.</summary>
+    public DateTime CountedAt => Game == "Other" ? At : EntryAt;
+}
 
 /// <summary>
 /// Read-only view of the operator's Polymarket wallet from public sources. Data API v2 only
@@ -92,19 +124,44 @@ public sealed class PolymarketReadClient(
             return data.EnumerateArray()
                 .Where(p => Dec(p, "current_size") > 0m)
                 .Select(p => new PolyPosition(
-                    Str(p, "title"), Str(p, "outcome"), Dec(p, "current_size"), Dec(p, "avg_price"),
+                    Str(p, "token_id"), UnixTime(p, "first_entry_at"), Str(p, "title"), Str(p, "outcome"), Dec(p, "current_size"), Dec(p, "avg_price"),
                     Dec(p, "current_price"), Dec(p, "current_value"), Dec(p, "total_pnl")))
                 .OrderByDescending(p => p.ValueUsd)
                 .ToList();
         }
     }
 
+    /// <summary>Closed positions already read, by token. Empty until one read reached the start date.</summary>
+    private readonly Dictionary<string, PolyClosed> _closed = [];
+    private readonly SemaphoreSlim _closedGate = new(1, 1);
+
     /// <summary>
-    /// Closed positions whose last event is at or after <paramref name="since"/>, newest first.
-    /// <c>sort_by=TIMESTAMP</c> orders by last event, descending, which lets the read stop early.
-    /// Rows is null when the first page cannot be read; Complete is false when the page cap cut it short.
+    /// Closed positions whose last event is on or after <see cref="PolymarketReadSettings.StatsSince"/>, newest first.
+    /// <c>sort_by=TIMESTAMP</c> orders by last event, descending, which lets the read stop early:
+    /// the first call reads everything, later ones only back to a day before the newest row held.
+    /// Rows is null when the first page cannot be read; Complete is false when the read was cut short.
     /// </summary>
-    public async Task<(IReadOnlyList<PolyClosed>? Rows, bool Complete)> GetClosedSinceAsync(
+    public async Task<(IReadOnlyList<PolyClosed>? Rows, bool Complete)> GetClosedAsync(CancellationToken ct)
+    {
+        const int maxPages = 60;
+        var since = settings.StatsSinceUtc;
+
+        await _closedGate.WaitAsync(ct);
+        try
+        {
+            var stopAt = _closed.Count > 0 ? _closed.Values.Max(c => c.At).AddDays(-1) : since;
+            if (stopAt < since) stopAt = since;
+
+            var (fresh, complete) = await ReadClosedAsync(stopAt, maxPages, ct);
+            if (fresh is null || !complete) return (fresh, false);
+
+            foreach (var c in fresh) _closed[c.Token] = c;
+            return (_closed.Values.OrderByDescending(c => c.At).ToList(), true);
+        }
+        finally { _closedGate.Release(); }
+    }
+
+    private async Task<(List<PolyClosed>? Rows, bool Complete)> ReadClosedAsync(
         DateTime since, int maxPages, CancellationToken ct)
     {
         var rows = new List<PolyClosed>();
@@ -126,7 +183,9 @@ public sealed class PolymarketReadClient(
                 {
                     var at = UnixTime(p, "last_event_at");
                     if (at < since) return (rows, true);
-                    rows.Add(new PolyClosed(at, Dec(p, "realized_pnl")));
+                    rows.Add(new PolyClosed(
+                        Str(p, "token_id"), at, UnixTime(p, "first_entry_at"), Str(p, "title"), Str(p, "outcome"),
+                        Dec(p, "total_size"), Dec(p, "avg_price"), Dec(p, "realized_pnl")));
                 }
 
                 var more = doc.RootElement.TryGetProperty("pagination", out var pg)
