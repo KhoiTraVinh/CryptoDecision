@@ -8,7 +8,7 @@ namespace CryptoDecision.PolymarketService;
 /// Rests a 1c buy on the collapsing side of a liquid esports match, optionally with a
 /// take-profit ladder. Resting, not taking: the price usually gaps straight through the band.
 /// </summary>
-public sealed partial class EsportsEntryWorker(
+public sealed class EsportsEntryWorker(
     GammaClient gamma,
     ClobClient clob,
     ChainClient chain,
@@ -73,10 +73,6 @@ public sealed partial class EsportsEntryWorker(
                   string.Join(" + ", _opt.TakeProfitLadder.Select(r => $"{r.Fraction:P0} @ {r.Price}")));
 
         log.LogInformation("Arming thresholds: {Arm}", _opt.ArmSummary());
-
-        if (_opt.PairGames.Count > 0)
-            log.LogInformation("Both-sides TEST on [{Games}]: {Shares} shares a leg at one of [{Levels}] per market",
-                string.Join(", ", _opt.PairGames), _opt.PairShares, string.Join(", ", _opt.PairLevels));
 
         // Throws, not returns: a returned BackgroundService leaves the container "Up" with a dead bot.
         await PreflightAsync(ct);
@@ -206,8 +202,6 @@ public sealed partial class EsportsEntryWorker(
             await SyncWithExchangeAsync(ct);
 
         if (_markets.Count == 0) return;
-
-        await RunPairsAsync(ct);
 
         // Only markets with at least one unplaced level can produce an order.
         var open = _markets.Where(HasWorkLeft).ToList();
@@ -420,7 +414,6 @@ public sealed partial class EsportsEntryWorker(
                 // The favourite ladder's bids: not ours to track, re-arm or cancel.
                 if (_opt.IsLadderOrderPrice(o.Price)) continue;
                 _restingOrders[o.Id] = o.TokenId;
-                if (IsPairOrder(o)) _pairOrderTokens.Add(o.TokenId);
                 _placed.Add(Key(o.TokenId, o.Price));
 
                 _missingOnce.Remove(o.Id);
@@ -441,13 +434,6 @@ public sealed partial class EsportsEntryWorker(
         {
             foreach (var p in await dataApi.GetPositionsAsync(address, ct))
             {
-                // Pair legs only mark the market as paired; they are invisible to the 1c path.
-                if (_opt.IsPairLeg(p.AvgPrice))
-                {
-                    _pairConditions.Add(p.ConditionId);
-                    continue;
-                }
-
                 _committedSide[p.ConditionId] = p.TokenId;
                 held.Add(p.TokenId);
                 positions.Add(p);
@@ -505,9 +491,8 @@ public sealed partial class EsportsEntryWorker(
 
         if (candidates.Count == 0) return 0;
 
-        var totals = await dataApi.GetTradeTotalsAsync(address, _opt.PairFloor, ct);
-        if (totals is null) return 0;
-        var (sold, pairBought) = totals.Value;
+        var sold = await dataApi.GetSoldByTokenAsync(address, ct);
+        if (sold is null) return 0;
 
         static decimal Floor2(decimal v) => Math.Floor(v * 100m) / 100m;
         static decimal Remaining(OpenOrder o) => Math.Max(0m, o.OriginalSize - o.SizeMatched);
@@ -518,12 +503,10 @@ public sealed partial class EsportsEntryWorker(
         {
             var tokenSells = sells.Where(o => o.TokenId == p.TokenId).ToList();
             var soldShares = sold.GetValueOrDefault(p.TokenId);
-            // Pair-leg shares on the same token are held to resolution, outside the ladder.
-            var own = p.Size - pairBought.GetValueOrDefault(p.TokenId);
-            if (own < PolymarketOptions.MinOrderShares) continue;
+            if (p.Size < PolymarketOptions.MinOrderShares) continue;
 
-            var original = own + soldShares;
-            var available = Floor2(own - tokenSells.Sum(Remaining));
+            var original = p.Size + soldShares;
+            var available = Floor2(p.Size - tokenSells.Sum(Remaining));
             var ledger = _takeProfitPlaced.TryGetValue(p.TokenId, out var l) ? l : _takeProfitPlaced[p.TokenId] = [];
 
             // Plan every rung first, so the approval read is only paid when something is needed.

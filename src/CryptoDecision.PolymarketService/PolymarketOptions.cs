@@ -183,29 +183,6 @@ public sealed class PolymarketOptions
     public HashSet<string> ReArmGames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Both-sides test games: buy at level x on both sides while the price is inside (x, 1-x).
-    /// Backtested with no edge; empty turns it off.
-    /// </summary>
-    public string PairGamesCsv { get; set; } = "";
-
-    public HashSet<string> PairGames { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>Pair levels; each market gets one, chosen by condition-id hash so restarts agree.</summary>
-    public string PairLevelsCsv { get; set; } = "0.49,0.48,0.47,0.45";
-
-    public List<decimal> PairLevels { get; } = [];
-
-    /// <summary>Shares per leg; Polymarket's minimum is 5.</summary>
-    public decimal PairShares { get; set; } = 5m;
-
-    /// <summary>Whether an average price marks a pair leg (held to resolution, outside the 1c path).</summary>
-    public bool IsPairLeg(decimal avgPrice) => avgPrice >= PairFloor;
-
-    /// <summary>Price from which a buy counts as a pair leg; unreachable when the test is off.</summary>
-    public decimal PairFloor =>
-        PairGames.Count > 0 && PairLevels.Count > 0 ? PairLevels.Min() - 0.05m : decimal.MaxValue;
-
-    /// <summary>
     /// Games that get a take-profit ladder; empty means buy-and-hold. Backtest: break-even vs
     /// holding at 0.80+ (lower variance only), and holding wins clearly below 0.80.
     /// </summary>
@@ -334,7 +311,6 @@ public sealed class PolymarketOptions
         ParseStakes();
         ParseTakeProfit();
         ParseLadder();
-        ParsePairs();
 
         if (FootballMaxPrice is <= 0m or >= 1m || FootballStakeUsd <= 0m)
             throw new InvalidOperationException(
@@ -476,25 +452,6 @@ public sealed class PolymarketOptions
             throw new InvalidOperationException("Polymarket:LadderGamesCsv is set but LadderRungsCsv is empty");
         if (LadderMinSeriesPrice is < 0.5m or >= 1m)
             throw new InvalidOperationException($"Polymarket:LadderMinSeriesPrice is {LadderMinSeriesPrice}; must be in [0.5, 1)");
-    }
-
-    private void ParsePairs()
-    {
-        PairGames.UnionWith(Items(PairGamesCsv));
-        RequireKnownGames(nameof(PairGamesCsv), PairGames);
-
-        foreach (var item in Items(PairLevelsCsv))
-        {
-            var level = Number(nameof(PairLevelsCsv), item, item);
-            if (level is < 0.20m or >= 0.50m)
-                throw new InvalidOperationException($"Polymarket:PairLevelsCsv has {level}; each level must be in [0.20, 0.50)");
-            PairLevels.Add(level);
-        }
-
-        if (PairGames.Count > 0 && PairLevels.Count == 0)
-            throw new InvalidOperationException("Polymarket:PairGamesCsv is set but PairLevelsCsv is empty");
-        if (PairGames.Count > 0 && PairShares < MinOrderShares)
-            throw new InvalidOperationException($"Polymarket:PairShares is {PairShares}; Polymarket's minimum is 5");
     }
 
     // CSV parsing

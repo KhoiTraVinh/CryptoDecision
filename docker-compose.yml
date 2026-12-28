@@ -400,11 +400,6 @@ services:
       # Lenh ban can san duoc quyen chuyen token ket qua (khac lenh mua) - bot tu kiem tra.
       Polymarket__TakeProfitGamesCsv:  "${POLY_TP_GAMES:-}"
       Polymarket__TakeProfitLadderCsv: "${POLY_TP_LADDER:-}"
-      # TEST mua ca 2 phe cung muc (vd 0.49/0.49), giu toi khi tran ket thuc.
-      # De trong POLY_PAIR_GAMES = tat. Moi tran lay 1 muc trong POLY_PAIR_LEVELS.
-      Polymarket__PairGamesCsv:    "${POLY_PAIR_GAMES:-}"
-      Polymarket__PairLevelsCsv:   "${POLY_PAIR_LEVELS:-0.49,0.48,0.47,0.45}"
-      Polymarket__PairShares:      "${POLY_PAIR_SHARES:-5}"
       # Favourite ladder: per BO3/BO5, the team the series market priced >= MIN_SERIES before the
       # start; rest buys on it at each rung in every game market. Empty games = off. Own dry-run
       # switch (default true), independent of POLY_DRY_RUN.

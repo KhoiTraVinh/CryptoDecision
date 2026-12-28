@@ -46,27 +46,20 @@ public sealed class DataApiClient(
     }
 
     /// <summary>
-    /// Shares SOLD per token, and shares BOUGHT at or above <paramref name="pairFloor"/> (pair
-    /// legs), from the latest activity page. Null when unreadable, so the caller never sells twice.
+    /// Shares SOLD per token, from the latest activity page. Null when unreadable, so the caller
+    /// never sells twice.
     /// </summary>
-    public async Task<(Dictionary<string, decimal> Sold, Dictionary<string, decimal> PairBought)?> GetTradeTotalsAsync(
-        string address, decimal pairFloor, CancellationToken ct)
+    public async Task<Dictionary<string, decimal>?> GetSoldByTokenAsync(string address, CancellationToken ct)
     {
         try
         {
             if (await ReadTradesAsync(address, ct) is not { } trades) return null;
 
             var sold = new Dictionary<string, decimal>();
-            var pairBought = new Dictionary<string, decimal>();
-            foreach (var t in trades)
-            {
-                if (t.Side == "SELL")
-                    sold[t.Token] = sold.GetValueOrDefault(t.Token) + t.Size;
-                else if (t.Side == "BUY" && t.Price >= pairFloor)
-                    pairBought[t.Token] = pairBought.GetValueOrDefault(t.Token) + t.Size;
-            }
+            foreach (var t in trades.Where(t => t.Side == "SELL"))
+                sold[t.Token] = sold.GetValueOrDefault(t.Token) + t.Size;
 
-            return (sold, pairBought);
+            return sold;
         }
         catch (Exception ex)
         {
