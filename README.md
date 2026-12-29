@@ -23,7 +23,7 @@ OKX     ┘                                              │  trades → flow_ba
 | Service | Runtime | Role |
 |---|---|---|
 | **Ingestion** | .NET 9 worker | 5 spot WebSockets (Binance, OKX, Bybit, Coinbase, Bitget) + Binance futures → Kafka |
-| **Processor** | .NET 9 worker | Kafka → `COPY` → `trades`, `flow_bars_15m`, `klines_1m`; owns the base schema |
+| **Processor** | .NET 9 worker | Kafka → `COPY` → `trades`, `flow_bars_15m`, `klines_1m`; owns the base schema. Also polls depth, funding, open interest and liquidations (`MarketContext:Coins`, empty = off) |
 | **Bot** (`bot`, `bot-customer`) | .NET 9 worker | HV → risk engine → OKX orders (or paper). One container per trading account |
 | **Polymarket** | .NET 9 worker | Separate esports bot; see `src/CryptoDecision.PolymarketService/README.md` |
 | **Kafka** | KRaft | Trade + kline transport |
@@ -155,6 +155,9 @@ the checksum mismatch fails the deploy. `MIGRATE_BASELINE=1` records without exe
 | `trades` | Raw taker trades, RANGE-partitioned by day, 60-day retention |
 | `flow_bars_15m` | Per-venue 15-minute taker buckets: the strategy's input. Binance perp sits under `SOLUSDT_PERP`, for research |
 | `klines_1m` | 1-minute OHLCV; feeds the ATR reading |
+| `perp_context` | Funding, open interest, mark/index price per futures venue (Binance, OKX, Bybit), every minute. Research only |
+| `order_book_depth` | USD resting within 10/50/100 bps of the price on Binance spot and futures, every 20 s. Research only |
+| `liquidations` | Forced closes on OKX, Bybit and Binance futures (Binance publishes only a sample). Research only |
 | `bot_config` | One row per account: commands, limits, heartbeat, last refusal |
 | `bot_trades` | Every trade with stop/target, entry path, rationale and realised P&L |
 | `strategy_verdicts` | The current verdict per strategy |

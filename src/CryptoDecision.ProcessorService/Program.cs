@@ -1,5 +1,6 @@
 using CryptoDecision.ProcessorService.Health;
 using CryptoDecision.ProcessorService.Kafka;
+using CryptoDecision.ProcessorService.MarketContext;
 using CryptoDecision.ProcessorService.Models;
 using CryptoDecision.ProcessorService.Persistence;
 using CryptoDecision.ProcessorService.Workers;
@@ -24,6 +25,8 @@ try
         builder.Configuration.GetSection(PartitionSettings.Section));
     builder.Services.Configure<FlowBarSettings>(
         builder.Configuration.GetSection(FlowBarSettings.Section));
+    builder.Services.Configure<MarketContextSettings>(
+        builder.Configuration.GetSection(MarketContextSettings.Section));
 
     // A missing section would leave Symbols empty and idle the pipeline while healthy.
     builder.Configuration.GetSection(FlowBarSettings.Section).Get<FlowBarSettings>()
@@ -37,6 +40,7 @@ try
 
     builder.Services.AddSingleton<DatabaseInitializer>();
     builder.Services.AddSingleton<TradeRepository>();
+    builder.Services.AddSingleton<MarketContextRepository>();
 
     builder.Services.AddHealthChecks()
         .AddCheck<PostgresHealthCheck>("postgres");
@@ -48,6 +52,8 @@ try
     builder.Services.AddHostedService<KlineProcessorWorker>();
     builder.Services.AddHostedService<PartitionMaintenanceWorker>();
     builder.Services.AddHostedService<FlowBarAggregationWorker>();
+    builder.Services.AddHostedService<MarketContextWorker>();
+    builder.Services.AddHostedService<LiquidationStreamWorker>();
     builder.Services.AddHostedService<HealthCheckHttpServer>();
 
     var host = builder.Build();
