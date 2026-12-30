@@ -143,20 +143,6 @@ kết quả tăng đều theo ngưỡng. LoL trong mẫu gần như không có (
 Công tắc riêng `POLY_LADDER_DRY_RUN` (mặc định `true`): chỉ ghi `LADDER WOULD REST`. Bot 1¢ bỏ qua
 lệnh mua ở giá nấc thang và không đặt chốt lời lên vị thế mua trên 1.5¢.
 
-### Mua cả hai bên ở 5¢ (cùng `FavouriteLadderWorker`)
-
-Chỉ LoL (`POLY_BOTH_GAMES`, rỗng = tắt; dùng chung công tắc `POLY_LADDER_DRY_RUN`). Trên mỗi market
-Game 1..5 đã bắt đầu, đặt 20 cổ phần @ 5¢ ($1) cho từng đội, khớp thì bán hết ở 71¢. Không cần biết
-đội nào mạnh. Đội đang có thang giá đội mạnh thì bỏ qua, vì nấc 5¢ của thang chính là lệnh đó. Chỉ
-đặt khi giá bán còn trên 5¢. Tiền chờ tối đa `POLY_BOTH_MAX_OPEN_USD` ($40), tính riêng với thang giá.
-
-Giá bán là 71¢ chứ không phải 70¢ vì lệnh 1¢ chốt lời ở 70¢ trên cùng token: giá bán là thứ duy nhất
-cho biết lệnh bán của ai. `POLY_BOTH_EXIT` trùng một mức trong `POLY_TP_LADDER` thì bot không khởi động.
-
-Đo 12-30 trên cả mùa 2026 (5.851 ván LoL, bán ở 70¢): 5.742 lệnh $1, +$1.544, bỏ các giá lẻ loi còn
-+$606. Gần như toàn bộ từ tháng 1 đến tháng 8; từ tháng 9 là −$29 / −$97. Có chuỗi thua hơn 60 lệnh,
-sụt vốn $120–181. Dota 2 và Valorant lỗ, đừng bật.
-
 ### Theo dõi bóng đá, chỉ ghi log (`FootballTrialWorker`)
 
 Với mỗi trận Cúp C1 (`POLY_FOOTBALL_TAG=ucl`, để rỗng = tắt), ghi lại lệnh mua giả định $1 đội yếu
