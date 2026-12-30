@@ -65,9 +65,34 @@ public sealed class PolymarketOptions
     /// <summary>Series that started longer ago than this are left alone.</summary>
     public double LadderMaxSeriesHours { get; set; } = 10;
 
-    /// <summary>A resting buy at a ladder rung; the 1c entry logic leaves these alone.</summary>
+    /// <summary>A resting buy of <see cref="FavouriteLadderWorker"/>; the 1c entry logic leaves these alone.</summary>
     public bool IsLadderOrderPrice(decimal price) =>
-        LadderGames.Count > 0 && LadderRungs.Any(r => Math.Abs(r.Price - price) < 0.0005m);
+        IsBothSidesPrice(price) || (LadderGames.Count > 0 && LadderRungs.Any(r => Math.Abs(r.Price - price) < 0.0005m));
+
+    // Both sides (FavouriteLadderWorker, armed by LadderDryRun): one cheap buy on each team of every game
+
+    /// <summary>Games that get one buy per team at <see cref="BothSidesPrice"/>, e.g. "LoL"; empty = off.</summary>
+    public string BothSidesGamesCsv { get; set; } = "";
+    public HashSet<string> BothSidesGames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public decimal BothSidesPrice { get; set; } = 0.05m;
+    public decimal BothSidesShares { get; set; } = 20m;
+
+    /// <summary>
+    /// Everything bought is sold here. Must differ from every 1c take-profit price: the price is
+    /// what tells the two strategies' sales on one token apart.
+    /// </summary>
+    public decimal BothSidesExitPrice { get; set; } = 0.71m;
+
+    /// <summary>Most these bids keep resting at once, in USD, apart from <see cref="LadderMaxOpenUsd"/>. 0 = no cap.</summary>
+    public decimal BothSidesMaxOpenUsd { get; set; } = 40m;
+
+    public bool IsBothSidesPrice(decimal price) =>
+        BothSidesGames.Count > 0 && Math.Abs(price - BothSidesPrice) < 0.0005m;
+
+    /// <summary>A sale at a 1c take-profit price: the 1c entries', not the both-sides buys'.</summary>
+    public bool IsOneCentSalePrice(decimal price) =>
+        TakeProfitLadder.Any(r => Math.Abs(r.Price - price) < 0.005m);
 
     // Football trial (FootballTrialWorker): logs only, there is no switch that makes it trade
 
@@ -311,6 +336,7 @@ public sealed class PolymarketOptions
         ParseStakes();
         ParseTakeProfit();
         ParseLadder();
+        ParseBothSides();
 
         if (FootballMaxPrice is <= 0m or >= 1m || FootballStakeUsd <= 0m)
             throw new InvalidOperationException(
@@ -452,6 +478,21 @@ public sealed class PolymarketOptions
             throw new InvalidOperationException("Polymarket:LadderGamesCsv is set but LadderRungsCsv is empty");
         if (LadderMinSeriesPrice is < 0.5m or >= 1m)
             throw new InvalidOperationException($"Polymarket:LadderMinSeriesPrice is {LadderMinSeriesPrice}; must be in [0.5, 1)");
+    }
+
+    private void ParseBothSides()
+    {
+        BothSidesGames.UnionWith(Items(BothSidesGamesCsv));
+        if (BothSidesGames.Count == 0) return;
+        RequireKnownGames(nameof(BothSidesGamesCsv), BothSidesGames);
+
+        if (BothSidesPrice <= EntryPrices.Max() + 0.005m || BothSidesPrice >= 0.5m)
+            throw new InvalidOperationException($"Polymarket:BothSidesPrice is {BothSidesPrice}; must be above the 1c entry levels and under 0.50");
+        if (BothSidesShares < MinOrderShares)
+            throw new InvalidOperationException($"Polymarket:BothSidesShares is {BothSidesShares}; Polymarket's minimum is 5");
+        if (BothSidesExitPrice <= BothSidesPrice || BothSidesExitPrice >= 1m || IsOneCentSalePrice(BothSidesExitPrice))
+            throw new InvalidOperationException(
+                $"Polymarket:BothSidesExitPrice is {BothSidesExitPrice}; must be above BothSidesPrice, under 1 and not a TakeProfitLadderCsv price");
     }
 
     // CSV parsing

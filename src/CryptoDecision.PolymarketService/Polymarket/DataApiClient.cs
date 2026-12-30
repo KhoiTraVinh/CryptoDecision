@@ -19,9 +19,6 @@ public sealed class DataApiClient(
     /// <summary>Guard against a cursor that never terminates (10 pages = 5,000 positions).</summary>
     private const int MaxPages = 10;
 
-    /// <summary>One fill of ours: maker or taker, buy or sell.</summary>
-    private sealed record Trade(string Token, string? Side, decimal Price, decimal Size);
-
     /// <summary>
     /// Our trades from the latest activity page; null when the reply has no rows array, and throws
     /// on a failed read. Activity, not the trade tape: the tape omits maker fills, and a
@@ -45,21 +42,12 @@ public sealed class DataApiClient(
         return trades;
     }
 
-    /// <summary>
-    /// Shares SOLD per token, from the latest activity page. Null when unreadable, so the caller
-    /// never sells twice.
-    /// </summary>
-    public async Task<Dictionary<string, decimal>?> GetSoldByTokenAsync(string address, CancellationToken ct)
+    /// <summary>Our latest trades by token. Null when unreadable, so the caller never sells twice.</summary>
+    public async Task<ILookup<string, Trade>?> GetTradesByTokenAsync(string address, CancellationToken ct)
     {
         try
         {
-            if (await ReadTradesAsync(address, ct) is not { } trades) return null;
-
-            var sold = new Dictionary<string, decimal>();
-            foreach (var t in trades.Where(t => t.Side == "SELL"))
-                sold[t.Token] = sold.GetValueOrDefault(t.Token) + t.Size;
-
-            return sold;
+            return (await ReadTradesAsync(address, ct))?.ToLookup(t => t.Token);
         }
         catch (Exception ex)
         {

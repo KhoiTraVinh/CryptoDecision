@@ -479,9 +479,6 @@ public sealed class EsportsEntryWorker(
         {
             if (_takeProfitAt.TryGetValue(p.TokenId, out var at) && now - at < TimeSpan.FromMinutes(2)) continue;
 
-            // Bought above the 1c levels (favourite ladder): it runs its own take-profit.
-            if (p.AvgPrice > _opt.EntryPrices.Max() + 0.005m) continue;
-
             // A market no longer in the scan is over; nothing to sell into.
             var market = _markets.FirstOrDefault(m => m.TokenIds.Contains(p.TokenId));
             if (market is null || !_opt.TakeProfitGames.Contains(market.Game)) continue;
@@ -491,8 +488,8 @@ public sealed class EsportsEntryWorker(
 
         if (candidates.Count == 0) return 0;
 
-        var sold = await dataApi.GetSoldByTokenAsync(address, ct);
-        if (sold is null) return 0;
+        var trades = await dataApi.GetTradesByTokenAsync(address, ct);
+        if (trades is null) return 0;
 
         static decimal Floor2(decimal v) => Math.Floor(v * 100m) / 100m;
         static decimal Remaining(OpenOrder o) => Math.Max(0m, o.OriginalSize - o.SizeMatched);
@@ -501,12 +498,12 @@ public sealed class EsportsEntryWorker(
 
         foreach (var (p, market) in candidates)
         {
-            var tokenSells = sells.Where(o => o.TokenId == p.TokenId).ToList();
-            var soldShares = sold.GetValueOrDefault(p.TokenId);
-            if (p.Size < PolymarketOptions.MinOrderShares) continue;
+            if (OwnShares(p, trades[p.TokenId]) is not { } own || own.Held < PolymarketOptions.MinOrderShares) continue;
 
-            var original = p.Size + soldShares;
-            var available = Floor2(p.Size - tokenSells.Sum(Remaining));
+            var tokenSells = sells.Where(o => o.TokenId == p.TokenId && (!own.Shared || _opt.IsOneCentSalePrice(o.Price))).ToList();
+            var soldShares = own.Sold;
+            var original = own.Held + soldShares;
+            var available = Floor2(own.Held - tokenSells.Sum(Remaining));
             var ledger = _takeProfitPlaced.TryGetValue(p.TokenId, out var l) ? l : _takeProfitPlaced[p.TokenId] = [];
 
             // Plan every rung first, so the approval read is only paid when something is needed.
@@ -546,7 +543,7 @@ public sealed class EsportsEntryWorker(
                     ledger[price] = covered + shares;
                     log.LogInformation(
                         "TAKE-PROFIT SELL {Shares} x {Outcome} @ {Price} (rung {Fraction:P0} of {Original} original, {Held} held) | {Game} | order {OrderId} | {Question}",
-                        shares, outcome, price, fraction, original, p.Size, market.Game, result.OrderId, market.Question);
+                        shares, outcome, price, fraction, original, own.Held, market.Game, result.OrderId, market.Question);
                 }
                 else
                 {
@@ -559,6 +556,36 @@ public sealed class EsportsEntryWorker(
         }
 
         return placed;
+    }
+
+    /// <summary>
+    /// The part of a position the 1c entries bought: held now, and sold so far. On a token the
+    /// both-sides buy also filled (Shared), that buy and its sales are left out;
+    /// <see cref="FavouriteLadderWorker"/> sells them. Null when the favourite ladder bought the
+    /// token, as it runs its own take-profit on all of it.
+    /// </summary>
+    private (decimal Held, decimal Sold, bool Shared)? OwnShares(ExchangePosition p, IEnumerable<Trade> trades)
+    {
+        var aboveEntry = _opt.EntryPrices.Max() + 0.005m;
+        decimal sold = 0m, otherBought = 0m, otherSold = 0m;
+
+        foreach (var t in trades)
+        {
+            if (t.Side == "SELL")
+            {
+                if (_opt.IsOneCentSalePrice(t.Price)) sold += t.Size; else otherSold += t.Size;
+            }
+            else if (t.Side == "BUY" && t.Price > aboveEntry)
+            {
+                if (!_opt.IsBothSidesPrice(t.Price)) return null;
+                otherBought += t.Size;
+            }
+        }
+
+        if (otherBought == 0m)
+            return p.AvgPrice > aboveEntry ? null : (p.Size, sold + otherSold, false);
+
+        return (p.Size - Math.Max(0m, otherBought - otherSold), sold, true);
     }
 
     /// <summary>

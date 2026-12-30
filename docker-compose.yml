@@ -409,6 +409,13 @@ services:
       Polymarket__LadderRungsCsv:       "${POLY_LADDER_RUNGS:-0.25:5,0.20:5,0.15:6,0.10:10,0.05:20}"
       Polymarket__LadderTakeProfitCsv:  "${POLY_LADDER_TP:-0.80:0.2,0.85:0.2,0.90:0.2,0.95:0.2}"
       Polymarket__LadderMaxOpenUsd:     "${POLY_LADDER_MAX_OPEN_USD:-60}"
+      # Both sides: in every game market, one buy per team at PRICE, all of it sold at EXIT (must not be a
+      # POLY_TP_LADDER price). Skips a team the ladder is already on. Empty games = off; armed by POLY_LADDER_DRY_RUN.
+      Polymarket__BothSidesGamesCsv:    "${POLY_BOTH_GAMES:-}"
+      Polymarket__BothSidesPrice:       "${POLY_BOTH_PRICE:-0.05}"
+      Polymarket__BothSidesShares:      "${POLY_BOTH_SHARES:-20}"
+      Polymarket__BothSidesExitPrice:   "${POLY_BOTH_EXIT:-0.71}"
+      Polymarket__BothSidesMaxOpenUsd:  "${POLY_BOTH_MAX_OPEN_USD:-40}"
       # Football paper trial: logs only, cannot place orders. Empty tag = off.
       Polymarket__FootballTag:     "${POLY_FOOTBALL_TAG-ucl}"
       Polymarket__FootballMaxPrice: "${POLY_FOOTBALL_MAX_PRICE:-0.20}"

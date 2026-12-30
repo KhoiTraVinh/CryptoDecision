@@ -126,4 +126,7 @@ public sealed record OrderResult(bool Ok, decimal FilledShares, decimal Notional
 
 public sealed record OpenOrder(string Id, string TokenId, string Side, decimal Price, decimal OriginalSize, decimal SizeMatched);
 
+/// <summary>One fill of ours: maker or taker, buy or sell.</summary>
+public sealed record Trade(string Token, string? Side, decimal Price, decimal Size);
+
 public sealed record ExchangePosition(string TokenId, string ConditionId, string Outcome, decimal Size, decimal AvgPrice);

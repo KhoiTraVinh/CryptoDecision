@@ -55,13 +55,15 @@ public sealed record PolyClosed(
     public string Game => Esports.FirstOrDefault(g => Title.StartsWith(g, StringComparison.OrdinalIgnoreCase)) ?? "Other";
 
     /// <summary>
-    /// "1c", "favourites" or "other", from the average price. A token bought both ways counts
-    /// once, as a favourite, because Polymarket keeps one position per token.
+    /// "1c", "bothsides", "favourites" or "other", from the average price: the favourite ladder fills
+    /// from 30c down, so it never averages 5c. A token bought two ways counts once, under the
+    /// dearer one, because Polymarket keeps one position per token.
     /// </summary>
     public string Strategy(DateTimeOffset favouritesSince) =>
         AvgPrice <= 0.02m ? "1c"
-        : Game != "Other" && EntryAt >= favouritesSince.UtcDateTime ? "favourites"
-        : "other";
+        : Game == "Other" || EntryAt < favouritesSince.UtcDateTime ? "other"
+        : AvgPrice <= 0.055m ? "bothsides"
+        : "favourites";
 
     /// <summary>Esports count on the day they were bought (the match day), not the day the ticket was redeemed.</summary>
     public DateTime CountedAt => Game == "Other" ? At : EntryAt;
